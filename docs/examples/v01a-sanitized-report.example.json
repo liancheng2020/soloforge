@@ -1,0 +1,144 @@
+{
+  "schemaVersion": "v01-a.1",
+  "runId": "run-20261217-144816-example1",
+  "source": "mock",
+  "isAi": false,
+  "scenario": "fix_valid",
+  "status": "passed",
+  "failureCode": null,
+  "startedAt": "2026-12-17T14:48:16.668Z",
+  "finishedAt": "2026-12-17T14:48:16.752Z",
+  "durationMs": 84,
+  "isolationNotice": "Workspace diff and path/symlink scans enforce V01-A fixture boundaries but do not replace OS-level process/filesystem sandboxing.",
+  "workspaceMode": "disposable_temp_fixture",
+  "actorExecution": {
+    "executable": "<node-executable>",
+    "pid": 66900,
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "cancelled": false,
+    "exitConfirmed": true,
+    "outputTruncated": false,
+    "durationMs": 27,
+    "spawnErrorCode": null
+  },
+  "actorClaim": {
+    "source": "mock",
+    "isAi": false,
+    "scenario": "fix_valid",
+    "claimedStatus": "completed",
+    "summary": "Deterministic mock test double updated src/tags.mjs to filter empty tags while preserving order.",
+    "modifiedFiles": [
+      "src/tags.mjs"
+    ]
+  },
+  "baselineAssertions": {
+    "phase": "baseline",
+    "status": "failed",
+    "totalTests": 4,
+    "passedTests": 1,
+    "failedTests": 3,
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 26,
+    "cases": [
+      {
+        "name": "removes_empty_tags_and_preserves_order_and_duplicates",
+        "passed": false,
+        "expected": "[\"A\",\"B\",\"A\"]",
+        "actual": "[\"A\",\"\",\"B\",\"A\"]",
+        "message": "Expected values to be strictly deep-equal"
+      },
+      {
+        "name": "handles_empty_array",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "handles_all_empty_tags",
+        "passed": false,
+        "expected": "[]",
+        "actual": "[\"\",\"   \",\"\\t\"]",
+        "message": "Expected values to be strictly deep-equal"
+      },
+      {
+        "name": "preserves_order_with_leading_and_trailing_empty_tags",
+        "passed": false,
+        "expected": "[\"first\",\"second\",\"first\"]",
+        "actual": "[\"\",\"first\",\"\",\"second\",\"first\",\"\"]",
+        "message": "Expected values to be strictly deep-equal"
+      }
+    ],
+    "error": "3 of 4 independent assertions failed."
+  },
+  "candidateAssertions": {
+    "phase": "candidate",
+    "status": "passed",
+    "totalTests": 4,
+    "passedTests": 4,
+    "failedTests": 0,
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 24,
+    "cases": [
+      {
+        "name": "removes_empty_tags_and_preserves_order_and_duplicates",
+        "passed": true,
+        "expected": "[\"A\",\"B\",\"A\"]",
+        "actual": "[\"A\",\"B\",\"A\"]",
+        "message": null
+      },
+      {
+        "name": "handles_empty_array",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "handles_all_empty_tags",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "preserves_order_with_leading_and_trailing_empty_tags",
+        "passed": true,
+        "expected": "[\"first\",\"second\",\"first\"]",
+        "actual": "[\"first\",\"second\",\"first\"]",
+        "message": null
+      }
+    ],
+    "error": null
+  },
+  "changes": {
+    "allowedPaths": [
+      "src/tags.mjs"
+    ],
+    "changedFiles": [
+      "src/tags.mjs"
+    ],
+    "addedFiles": [],
+    "modifiedFiles": [
+      "src/tags.mjs"
+    ],
+    "deletedFiles": [],
+    "unauthorizedPaths": [],
+    "symlinkViolations": [],
+    "diffPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/workspace.diff"
+  },
+  "sanitizedError": null,
+  "evidence": {
+    "runDir": "<repo>/.soloforge/runs/run-20261217-144816-example1",
+    "reportPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/report.json",
+    "actorStdoutPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/actor.stdout.log",
+    "actorStderrPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/actor.stderr.log",
+    "diffPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/workspace.diff",
+    "baselineVerifierPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/baseline-verifier.json",
+    "candidateVerifierPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/candidate-verifier.json"
+  }
+}
