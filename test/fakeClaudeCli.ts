@@ -148,7 +148,9 @@ async function main(): Promise<void> {
           type: "result",
           subtype: "success",
           is_error: false,
-          result: "Updated src/tags.mjs to filter empty tags while preserving order and duplicates.",
+          result:
+            process.env["FAKE_CLAUDE_RESULT_TEXT"] ??
+            "Updated src/tags.mjs to filter empty tags while preserving order and duplicates.",
           num_turns: 3,
           total_cost_usd: 0.0125,
           usage: {

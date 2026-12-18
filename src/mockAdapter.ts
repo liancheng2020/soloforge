@@ -10,15 +10,25 @@ import type {
   IsolationAssessment,
   PreflightIssue,
 } from "./adapter.js";
+import { buildUnlaunchedAdapterOutput } from "./adapterCommon.js";
 import type { ExecutionProfile } from "./executionConfig.js";
 import { FIXTURE_ALLOWED_FILE } from "./fixture.js";
 import { executeProcess, type ProcessExecutionOptions } from "./processExecutor.js";
 import { sanitizeActorClaim } from "./redaction.js";
+import { isReadOnlyRole, validateRoleExecutionPolicy } from "./rolePermissions.js";
 import { parseActorProtocolOutput, type MockScenario } from "./types.js";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const MOCK_ACTOR_SCRIPT = path.join(CURRENT_DIR, "mockActor.js");
 export const MOCK_ADAPTER_VERSION = "mock-v01";
+
+const WRITABLE_MOCK_SCENARIOS: ReadonlySet<MockScenario> = new Set<MockScenario>([
+  "fix_valid",
+  "wrong_implementation",
+  "extra_file",
+  "symlink_escape",
+  "secret_in_logs",
+]);
 
 function buildMockIsolationAssessment(profile: ExecutionProfile): IsolationAssessment {
   const osGaps = [
@@ -90,6 +100,39 @@ export class MockAdapter implements ExecutionAdapter {
             code: "preflight_cancelled",
             severity: "error",
             message: "Offline preflight was cancelled before completion.",
+          },
+        ],
+        offlineOnly: true,
+      };
+    }
+
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
+    if (!rolePolicyCheck.ok) {
+      return {
+        adapterName: "mock",
+        executionMode: "mock",
+        status: "blocked",
+        executablePath: null,
+        executableIdentity: null,
+        cliVersion: null,
+        capabilities: {
+          nonInteractivePrint: "unverified",
+          structuredJsonOutput: "unverified",
+          permissionControls: "unverified",
+          isolationFlags: "unverified",
+        },
+        credentialCheck: { required: false, envVarName: null, present: true },
+        isolationAssessment: {
+          ...isolationAssessment,
+          effectiveMode: "blocked",
+          gaps: [rolePolicyCheck.message, ...isolationAssessment.gaps],
+        },
+        unconfirmedExit: null,
+        issues: [
+          {
+            code: rolePolicyCheck.issueCode,
+            severity: "error",
+            message: rolePolicyCheck.message,
           },
         ],
         offlineOnly: true,
@@ -201,8 +244,38 @@ export class MockAdapter implements ExecutionAdapter {
   }
 
   async execute(input: AdapterExecutionInput): Promise<AdapterExecutionOutput> {
-    const scenario: MockScenario = input.mockScenario ?? "fix_valid";
+    const rolePolicyCheck = validateRoleExecutionPolicy(input.profile);
+    if (!rolePolicyCheck.ok) {
+      return buildUnlaunchedAdapterOutput({
+        adapterName: "mock",
+        executionMode: "mock",
+        cliVersion: MOCK_ADAPTER_VERSION,
+        profile: input.profile,
+        outcome: "failed",
+        executable: process.execPath,
+        message: rolePolicyCheck.message,
+        runtimeSecrets: [],
+      });
+    }
+    const readOnlyRole = isReadOnlyRole(input.profile.role);
+    const scenario: MockScenario = input.mockScenario ?? (readOnlyRole ? "no_change" : "fix_valid");
     const hooks = input.internalHooks;
+    if (
+      readOnlyRole &&
+      WRITABLE_MOCK_SCENARIOS.has(scenario) &&
+      hooks?.allowReadOnlyWriteCounterexample !== true
+    ) {
+      return buildUnlaunchedAdapterOutput({
+        adapterName: "mock",
+        executionMode: "mock",
+        cliVersion: MOCK_ADAPTER_VERSION,
+        profile: input.profile,
+        outcome: "permission_denied",
+        executable: process.execPath,
+        message: `Refusing to execute writable mock scenario "${scenario}" under read-only role "${input.profile.role}". Only explicit internal test counterexample hooks may simulate unauthorized writes.`,
+        runtimeSecrets: [],
+      });
+    }
     const executable =
       hooks?.simulateMissingExecutable === true
         ? path.join(input.workspaceDir, "__soloforge_nonexistent_mock_actor__")

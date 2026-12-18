@@ -1,0 +1,218 @@
+{
+  "schemaVersion": "v01-c.1",
+  "reviewId": "review-20261218-120000-example1",
+  "developerRunId": "run-20261218-115900-example0",
+  "developerStatus": "passed",
+  "developerFailureCode": null,
+  "deliveryEligible": true,
+  "frozenRequirementSummary": "Filter empty and whitespace-only string tags in removeEmptyTags(tags) while preserving original non-empty values, duplicates, ordering, and TypeError validation.",
+  "frozenAcceptanceCriteria": [
+    {
+      "id": "AC-1",
+      "description": "removeEmptyTags(tags) returns a new array containing only non-empty, non-whitespace-only string tags.",
+      "verificationMethod": "Independent assertions"
+    },
+    {
+      "id": "AC-2",
+      "description": "Non-empty tags preserve their original string values (including surrounding whitespace), duplicates, and original order.",
+      "verificationMethod": "Independent assertions"
+    },
+    {
+      "id": "AC-3",
+      "description": "Passing a non-array value throws a TypeError.",
+      "verificationMethod": "Independent assertions"
+    },
+    {
+      "id": "AC-4",
+      "description": "Only the approved target file (src/tags.mjs) is modified; no unauthorized files or symlinks are created.",
+      "verificationMethod": "Workspace diff scan"
+    }
+  ],
+  "candidateDigestVersion": "v2-canonical-json",
+  "candidateDigest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "status": "passed",
+  "failureCode": null,
+  "startedAt": "2026-12-18T12:00:00.000Z",
+  "finishedAt": "2026-12-18T12:00:02.500Z",
+  "durationMs": 2500,
+  "isolationNotice": "CLI permission restrictions, workspace diff/symlink scans, and isolated CLI config directories enforce fixture boundaries but do not replace OS-level process/filesystem/network sandboxing for the CLI or candidate code verification.",
+  "workspaceMode": "disposable_temp_fixture",
+  "programmaticVerificationPassed": true,
+  "orchestratorDecision": "Passed: programmatic verification passed, read-only check intact, independence policy satisfied, and independent reviewer approved with no critical/high findings.",
+  "developer": {
+    "role": "developer",
+    "runId": "run-20261218-115900-example0",
+    "adapterName": "claude_code_cli",
+    "cliVersion": "2.1.351",
+    "executionMode": "real_cli",
+    "isAi": true,
+    "connectionName": "claude-gemini-gateway-example",
+    "connectionProvider": "gemini_via_compatible_gateway",
+    "model": {
+      "requestedModel": "gemini-2.5-pro",
+      "returnedModel": "gemini-2.5-pro",
+      "verifiedUpstreamModel": "gemini-2.5-pro-001",
+      "expectedModelFamily": "gemini",
+      "verificationStatus": "verified",
+      "verificationReason": "Verified real upstream attestation (gemini-2.5-pro-001, requestId=req-example-dev) via trusted gateway."
+    },
+    "canonicalModelFamily": "gemini",
+    "usage": {
+      "cliLaunchCount": 1,
+      "conversationTurns": 2,
+      "apiRequestCount": null,
+      "inputTokens": 310,
+      "outputTokens": 84,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "totalTokens": 394,
+      "source": "cli_reported"
+    },
+    "cost": {
+      "totalUsd": null,
+      "currency": "USD",
+      "source": "unknown",
+      "costBasis": "unknown",
+      "cliReportedUsd": 0,
+      "budgetCapUsd": 0.5,
+      "hardCapEnforced": false
+    },
+    "durationMs": 4200
+  },
+  "reviewer": {
+    "role": "reviewer",
+    "runId": "review-20261218-120000-example1",
+    "adapterName": "codex_cli",
+    "cliVersion": "0.179.0",
+    "executionMode": "real_cli",
+    "isAi": true,
+    "connectionName": "codex-openai-direct-reviewer",
+    "connectionProvider": "openai_direct",
+    "model": {
+      "requestedModel": "gpt-5.3-codex",
+      "returnedModel": "gpt-5.3-codex",
+      "verifiedUpstreamModel": "gpt-5.3-codex",
+      "expectedModelFamily": "openai",
+      "verificationStatus": "verified",
+      "verificationReason": "Direct real CLI execution confirmed returned model \"gpt-5.3-codex\"."
+    },
+    "canonicalModelFamily": "openai",
+    "usage": {
+      "cliLaunchCount": 1,
+      "conversationTurns": 1,
+      "apiRequestCount": null,
+      "inputTokens": 420,
+      "outputTokens": 115,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": null,
+      "totalTokens": 535,
+      "source": "cli_reported"
+    },
+    "cost": {
+      "totalUsd": 0.0042,
+      "currency": "USD",
+      "source": "cli_reported",
+      "costBasis": "cli_reported",
+      "cliReportedUsd": 0.0042,
+      "budgetCapUsd": 0.5,
+      "hardCapEnforced": false
+    },
+    "durationMs": 2500
+  },
+  "reviewerExecution": {
+    "executable": "/usr/local/Caskroom/codex/0.179.0/bin/codex",
+    "pid": 42424,
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "cancelled": false,
+    "exitConfirmed": true,
+    "outputTruncated": false,
+    "durationMs": 2100,
+    "spawnErrorCode": null
+  },
+  "reviewerIsolation": {
+    "requestedMode": "supervised_degraded",
+    "effectiveMode": "supervised_degraded",
+    "cliPermissionRestrictionsEnforced": true,
+    "osSandboxEnforced": false,
+    "osSandboxAppliesToActor": false,
+    "osSandboxAppliesToCandidateVerification": false,
+    "gaps": [
+      "SoloForge does not independently verify or enforce host OS kernel/network sandboxing for the Codex CLI process in V01-C1 (relies on Codex CLI --sandbox read-only plus orchestrator before/after filesystem snapshot verification).",
+      "OS-level sandboxing is not enforced when executing untrusted candidate code during candidate and clean-replay verification in V01-C1."
+    ]
+  },
+  "readOnlyCheck": {
+    "enforced": true,
+    "readOnlyIntact": true,
+    "changedFiles": [],
+    "addedFiles": [],
+    "modifiedFiles": [],
+    "deletedFiles": [],
+    "symlinkViolations": []
+  },
+  "independence": {
+    "policy": "strict_cross_model",
+    "passed": true,
+    "effectiveLevel": "strict_cross_model_verified",
+    "failureCode": null,
+    "differentTools": true,
+    "differentSessions": true,
+    "differentModels": true,
+    "differentModelFamilies": true,
+    "developerModelVerified": true,
+    "reviewerModelVerified": true,
+    "developerCanonicalFamily": "gemini",
+    "reviewerCanonicalFamily": "openai",
+    "autoDowngraded": false,
+    "reason": "Verified strict cross-model independence: developer claude_code_cli/gemini-2.5-pro-001 (gemini) vs reviewer codex_cli/gpt-5.3-codex (openai) in separate sessions."
+  },
+  "review": {
+    "verdict": "approve",
+    "summary": "Candidate patch strictly fixes empty/whitespace tag filtering in src/tags.mjs while preserving original non-empty tag values, order, and TypeError validation.",
+    "findings": [],
+    "unverifiedItems": [
+      "Host OS kernel/network sandboxing is not independently enforced in V01-C1."
+    ],
+    "checkedCriteria": [
+      "AC-1: removeEmptyTags(tags) returns a new array containing only non-empty, non-whitespace-only string tags.",
+      "AC-2: Non-empty tags preserve their original string values (including surrounding whitespace), duplicates, and original order.",
+      "AC-3: Passing a non-array value throws a TypeError.",
+      "AC-4: Only the approved target file (src/tags.mjs) is modified; no unauthorized files or symlinks are created."
+    ],
+    "criteriaResults": [
+      {
+        "criterionId": "AC-1",
+        "status": "pass",
+        "evidence": "Candidate and clean-replay assertions passed 4/4, confirming empty and whitespace-only tags are filtered."
+      },
+      {
+        "criterionId": "AC-2",
+        "status": "pass",
+        "evidence": "src/tags.mjs keeps original non-empty string values without trimming or deduplication."
+      },
+      {
+        "criterionId": "AC-3",
+        "status": "pass",
+        "evidence": "Array.isArray(tags) guard throws TypeError for non-array inputs."
+      },
+      {
+        "criterionId": "AC-4",
+        "status": "pass",
+        "evidence": "Workspace diff only modifies src/tags.mjs with zero unauthorized paths or symlinks."
+      }
+    ]
+  },
+  "permissionDenials": [],
+  "sanitizedError": null,
+  "evidence": {
+    "reviewDir": "review-20261218-120000-example1",
+    "reportPath": "review-20261218-120000-example1/report.json",
+    "reviewerStdoutPath": "review-20261218-120000-example1/reviewer.stdout.log",
+    "reviewerStderrPath": "review-20261218-120000-example1/reviewer.stderr.log",
+    "reviewerPromptPath": "review-20261218-120000-example1/reviewer.prompt.txt",
+    "developerReportPath": "run-20261218-115900-example0/report.json",
+    "candidateDiffPath": "run-20261218-115900-example0/workspace.diff"
+  }
+}

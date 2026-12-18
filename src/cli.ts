@@ -1,11 +1,28 @@
 import type { AdapterPreflightResult } from "./adapter.js";
 import {
+  listDesignIds,
+  readDesignReport,
+  runDesignAnalysis,
+} from "./designRunner.js";
+import {
   applyExecutionProfileOverrides,
   collectRuntimeSensitiveValues,
   loadExecutionProfileFromFile,
   type ExecutionProfile,
 } from "./executionConfig.js";
-import { redactText, sanitizeRunReport } from "./redaction.js";
+import {
+  redactText,
+  sanitizeCrossReviewReport,
+  sanitizeDesignReport,
+  sanitizeRunReport,
+} from "./redaction.js";
+import {
+  evaluateCrossReviewFreshness,
+  listReviewIds,
+  readCrossReviewReport,
+  runIndependentReview,
+  type ReviewReusabilityStatus,
+} from "./reviewRunner.js";
 import {
   buildRealExecutionDisclosure,
   getDefaultEvidenceBaseDir,
@@ -16,33 +33,57 @@ import {
   runOfflineTask,
   type RealExecutionDisclosure,
 } from "./runner.js";
-import { isMockScenario, MOCK_SCENARIOS, type MockScenario, type RunReport } from "./types.js";
+import {
+  INDEPENDENCE_POLICIES,
+  isIndependencePolicy,
+  isMockScenario,
+  MOCK_SCENARIOS,
+  type CrossReviewReport,
+  type DesignReport,
+  type IndependencePolicy,
+  type MockScenario,
+  type RunReport,
+} from "./types.js";
 
 let activeRuntimeSecrets: readonly string[] = [];
 
-const USAGE = `SoloForge V01-B2 Executor & Offline Preflight CLI
+const USAGE = `SoloForge V01-C1 Executor, Offline Preflight, Designer & Independent Review CLI
 
 Usage:
   node dist/src/cli.js demo [--evidence-dir <dir>] [--json]
   node dist/src/cli.js preflight --config <profile.json> [--disclosure] [--timeout-ms <ms>] [--evidence-dir <dir>] [--json]
+  node dist/src/cli.js design --config <designer.json> [--requirement <text>] [--guidelines <text>] [options]
   node dist/src/cli.js run [options]
-  node dist/src/cli.js report <runId|runId/report.json|path.json> [--evidence-dir <dir>] [--json]
+  node dist/src/cli.js review --developer-report <runId|path> --config <reviewer.json> [--design-report <designId|path>] [options]
+  node dist/src/cli.js report <runId|designId|reviewId|path.json> [--check-freshness] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js list [--evidence-dir <dir>]
 
-Run / Preflight options:
-  --config <file>          Execution profile JSON (enables adapter mode; real CLI disabled by default)
-  --disclosure             With preflight: display exact fixture payload, model, permissions, timeout & cost bounds
-  --allow-real-execution   Explicitly authorize real AI CLI execution (must also be enabled in profile)
-  --scenario <name>        Mock scenario (${MOCK_SCENARIOS.join(", ")})
-  --evidence-dir <dir>     Directory for per-run reports/logs (default: .soloforge/runs)
-  --timeout-ms <ms>        Execution timeout in milliseconds (default: 15000 for mock)
-  --repo <path>            Rejected in V01-A/V01-B (demonstrates real-repo boundary)
-  --simulate-zero-tests    Simulate verifier exiting 0 with 0 assertions
-  --json                   Output structured JSON
+Run / Preflight / Design / Review options:
+  --config <file>                Execution profile JSON (real CLI disabled by default)
+  --requirement <text>           Raw product requirement for design analysis
+  --guidelines <text>            Project guidelines text for design analysis
+  --developer-report <id|path>   Developer runId or report.json path for independent review
+  --design-report <id|path>      Ready designId or report.json path supplying frozen requirement & AC-N criteria
+  --independence-policy <mode>   Cross-model policy (${INDEPENDENCE_POLICIES.join(", ")}; default: strict_cross_model)
+  --check-freshness              With report <reviewId|path>: evaluate current freshness & reusability vs historical status
+  --disclosure                   With preflight: display exact fixture payload, model, permissions, timeout & cost bounds
+  --allow-real-execution         Explicitly authorize real AI CLI execution (must also be enabled in profile)
+  --scenario <name>              Mock scenario (${MOCK_SCENARIOS.join(", ")})
+  --evidence-dir <dir>           Directory for per-run/design/review reports/logs (default: .soloforge/runs)
+  --timeout-ms <ms>              Execution timeout in milliseconds (default: 15000 for mock)
+  --repo <path>                  Rejected in V01-A/B/C1 (demonstrates real-repo boundary)
+  --simulate-zero-tests          Simulate verifier exiting 0 with 0 assertions
+  --json                         Output structured JSON
 `;
 
 interface ParsedFlags {
   readonly configPath?: string;
+  readonly requirement?: string;
+  readonly guidelines?: string;
+  readonly developerReportPath?: string;
+  readonly designReportPath?: string;
+  readonly independencePolicy: IndependencePolicy;
+  readonly checkFreshness: boolean;
   readonly allowRealExecution: boolean;
   readonly disclosure: boolean;
   readonly scenario: MockScenario;
@@ -56,6 +97,12 @@ interface ParsedFlags {
 
 function parseFlags(argv: readonly string[]): ParsedFlags {
   let configPath: string | undefined;
+  let requirement: string | undefined;
+  let guidelines: string | undefined;
+  let developerReportPath: string | undefined;
+  let designReportPath: string | undefined;
+  let independencePolicy: IndependencePolicy = "strict_cross_model";
+  let checkFreshness = false;
   let allowRealExecution = false;
   let disclosure = false;
   let scenario: MockScenario = "fix_valid";
@@ -78,6 +125,40 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
       }
       configPath = next;
       i += 1;
+    } else if (token === "--requirement") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --requirement.");
+      }
+      requirement = next;
+      i += 1;
+    } else if (token === "--guidelines") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --guidelines.");
+      }
+      guidelines = next;
+      i += 1;
+    } else if (token === "--developer-report") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --developer-report.");
+      }
+      developerReportPath = next;
+      i += 1;
+    } else if (token === "--design-report") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --design-report.");
+      }
+      designReportPath = next;
+      i += 1;
+    } else if (token === "--independence-policy") {
+      if (next === undefined || !isIndependencePolicy(next)) {
+        throw new Error(
+          `Invalid --independence-policy value "${String(next)}". Allowed: ${INDEPENDENCE_POLICIES.join(", ")}`,
+        );
+      }
+      independencePolicy = next;
+      i += 1;
+    } else if (token === "--check-freshness") {
+      checkFreshness = true;
     } else if (token === "--allow-real-execution") {
       allowRealExecution = true;
     } else if (token === "--disclosure") {
@@ -122,6 +203,12 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
 
   return {
     ...(configPath !== undefined ? { configPath } : {}),
+    ...(requirement !== undefined ? { requirement } : {}),
+    ...(guidelines !== undefined ? { guidelines } : {}),
+    ...(developerReportPath !== undefined ? { developerReportPath } : {}),
+    ...(designReportPath !== undefined ? { designReportPath } : {}),
+    independencePolicy,
+    checkFreshness,
     allowRealExecution,
     disclosure,
     scenario,
@@ -310,6 +397,111 @@ function emitReport(report: RunReport, asJson: boolean): void {
   }
 }
 
+function formatCrossReviewSummary(
+  report: CrossReviewReport,
+  reusability?: ReviewReusabilityStatus,
+): string {
+  const lines: string[] = [
+    `Review ID:     ${report.reviewId}`,
+    `Developer Run: ${report.developerRunId}${report.developerStatus !== undefined ? ` (status=${report.developerStatus}${report.developerFailureCode !== null && report.developerFailureCode !== undefined ? `/${report.developerFailureCode}` : ""})` : ""}`,
+    `Candidate SHA: ${report.candidateDigest.slice(0, 16)}... (version=${report.candidateDigestVersion ?? "v1-legacy"})`,
+    `Status:        ${report.status}${report.failureCode !== null ? ` (${report.failureCode})` : ""}`,
+    `Delivery:      ${report.deliveryEligible === true ? "eligible" : "NOT eligible (diagnostic/non-deliverable)"}`,
+    `Duration:      ${String(report.durationMs)}ms`,
+    `Programmatic:  ${report.programmaticVerificationPassed ? "passed" : "failed"}`,
+    `Developer:     ${report.developer.adapterName} (mode=${report.developer.executionMode}, conn=${report.developer.connectionName ?? "(none)"}, provider=${report.developer.connectionProvider ?? "(none)"}, req=${report.developer.model.requestedModel ?? "(none)"}, ret=${report.developer.model.returnedModel ?? "(unknown)"}, up=${report.developer.model.verifiedUpstreamModel ?? "(unverified)"}, family=${report.developer.canonicalModelFamily ?? "(unknown)"}, verify=${report.developer.model.verificationStatus})`,
+    `Reviewer:      ${report.reviewer.adapterName} (mode=${report.reviewer.executionMode}, conn=${report.reviewer.connectionName ?? "(none)"}, provider=${report.reviewer.connectionProvider ?? "(none)"}, req=${report.reviewer.model.requestedModel ?? "(none)"}, ret=${report.reviewer.model.returnedModel ?? "(unknown)"}, up=${report.reviewer.model.verifiedUpstreamModel ?? "(unverified)"}, family=${report.reviewer.canonicalModelFamily ?? "(unknown)"}, verify=${report.reviewer.model.verificationStatus})`,
+    `Independence:  policy=${report.independence.policy} passed=${String(report.independence.passed)} level=${report.independence.effectiveLevel} tools=${String(report.independence.differentTools)} sessions=${String(report.independence.differentSessions)} models=${String(report.independence.differentModels)} families=${String(report.independence.differentModelFamilies)} autoDowngraded=${String(report.independence.autoDowngraded)}`,
+  ];
+  if (report.readOnlyCheck !== null) {
+    lines.push(
+      `Read-Only:     enforced=${String(report.readOnlyCheck.enforced)} intact=${String(report.readOnlyCheck.readOnlyIntact)} changed=[${report.readOnlyCheck.changedFiles.join(", ")}] symlinks=[${report.readOnlyCheck.symlinkViolations.join("; ")}]`,
+    );
+  }
+  lines.push(
+    `Isolation:     requested=${report.reviewerIsolation.requestedMode} effective=${report.reviewerIsolation.effectiveMode} cliRestrict=${String(report.reviewerIsolation.cliPermissionRestrictionsEnforced)} osSandbox=${String(report.reviewerIsolation.osSandboxEnforced)}`,
+  );
+  if (report.review !== null) {
+    const passCount = report.review.criteriaResults.filter((c) => c.status === "pass").length;
+    const failCount = report.review.criteriaResults.filter((c) => c.status === "fail").length;
+    const unverifiedCount = report.review.criteriaResults.filter((c) => c.status === "unverified").length;
+    lines.push(
+      `Review:        verdict=${report.review.verdict} findings=${String(report.review.findings.length)} criteria=${String(passCount)}/${String(report.review.criteriaResults.length)} pass (fail=${String(failCount)}, unverified=${String(unverifiedCount)}) unverifiedItems=${String(report.review.unverifiedItems.length)}`,
+    );
+    lines.push(`Summary:       ${report.review.summary}`);
+  }
+  if (reusability !== undefined) {
+    lines.push(
+      `Reusability:   historical=${reusability.historicalStatus} fresh=${String(reusability.fresh)} reusable=${String(reusability.reusable)}${reusability.failureCode !== null ? ` (${reusability.failureCode})` : ""}`,
+    );
+    lines.push(`FreshnessMsg:  ${reusability.reason}`);
+  }
+  lines.push(`Decision:      ${report.orchestratorDecision}`);
+  if (report.sanitizedError !== null) {
+    lines.push(`Error:         ${report.sanitizedError}`);
+  }
+  lines.push(`Report Path:   ${report.evidence.reportPath}`);
+  lines.push(`Notice:        ${report.isolationNotice}`);
+  return `${lines.join("\n")}\n`;
+}
+
+function emitCrossReviewReport(
+  report: CrossReviewReport,
+  asJson: boolean,
+  reusability?: ReviewReusabilityStatus,
+): void {
+  const sanitized = sanitizeCrossReviewReport(report, activeRuntimeSecrets);
+  if (asJson) {
+    if (reusability !== undefined) {
+      process.stdout.write(`${JSON.stringify({ report: sanitized, reusability }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${JSON.stringify(sanitized, null, 2)}\n`);
+    }
+  } else {
+    process.stdout.write(formatCrossReviewSummary(sanitized, reusability));
+  }
+}
+
+function formatDesignSummary(report: DesignReport): string {
+  const lines: string[] = [
+    `Design ID:     ${report.designId}`,
+    `Status:        ${report.status}${report.failureCode !== null ? ` (${report.failureCode})` : ""}`,
+    `Readiness:     ${report.designReadiness}`,
+    `Duration:      ${String(report.durationMs)}ms`,
+    `Designer:      ${report.designer.adapterName} (mode=${report.designer.executionMode}, conn=${report.designer.connectionName ?? "(none)"}, provider=${report.designer.connectionProvider ?? "(none)"}, req=${report.designer.model.requestedModel ?? "(none)"}, ret=${report.designer.model.returnedModel ?? "(unknown)"}, up=${report.designer.model.verifiedUpstreamModel ?? "(unverified)"}, family=${report.designer.canonicalModelFamily ?? "(unknown)"}, verify=${report.designer.model.verificationStatus})`,
+  ];
+  if (report.readOnlyCheck !== null) {
+    lines.push(
+      `Read-Only:     enforced=${String(report.readOnlyCheck.enforced)} intact=${String(report.readOnlyCheck.readOnlyIntact)} changed=[${report.readOnlyCheck.changedFiles.join(", ")}] symlinks=[${report.readOnlyCheck.symlinkViolations.join("; ")}]`,
+    );
+  }
+  lines.push(
+    `Isolation:     requested=${report.designerIsolation.requestedMode} effective=${report.designerIsolation.effectiveMode} cliRestrict=${String(report.designerIsolation.cliPermissionRestrictionsEnforced)} osSandbox=${String(report.designerIsolation.osSandboxEnforced)}`,
+  );
+  if (report.design !== null) {
+    lines.push(
+      `Design Output: status=${report.design.status} scope=[${report.design.modificationScope.join(", ")}] criteria=${String(report.design.acceptanceCriteria.length)} openQuestions=${String(report.design.openQuestions.length)} risks=${String(report.design.risks.length)}`,
+    );
+    lines.push(`Summary:       ${report.design.requirementSummary}`);
+  }
+  lines.push(`Decision:      ${report.orchestratorDecision}`);
+  if (report.sanitizedError !== null) {
+    lines.push(`Error:         ${report.sanitizedError}`);
+  }
+  lines.push(`Report Path:   ${report.evidence.reportPath}`);
+  lines.push(`Notice:        ${report.isolationNotice}`);
+  return `${lines.join("\n")}\n`;
+}
+
+function emitDesignReport(report: DesignReport, asJson: boolean): void {
+  const sanitized = sanitizeDesignReport(report, activeRuntimeSecrets);
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(sanitized, null, 2)}\n`);
+  } else {
+    process.stdout.write(formatDesignSummary(sanitized));
+  }
+}
+
 async function resolveEffectiveCliProfile(
   configPath: string,
   flags: ParsedFlags,
@@ -412,24 +604,123 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "design") {
+    if (flags.configPath === undefined) {
+      throw new Error("Missing required --config <designer.json> for design command.");
+    }
+    const controller = new AbortController();
+    const onSignal = (): void => {
+      controller.abort();
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    try {
+      const designerProfile = await resolveEffectiveCliProfile(flags.configPath, flags);
+      const report = await runDesignAnalysis({
+        designerProfile,
+        ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+        ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
+        evidenceBaseDir: flags.evidenceBaseDir,
+        ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+        explicitRealExecutionAuthorized: flags.allowRealExecution,
+        signal: controller.signal,
+      });
+      emitDesignReport(report, flags.json);
+      process.exitCode = report.status === "passed" ? 0 : 1;
+    } finally {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    }
+    return;
+  }
+
+  if (command === "review") {
+    if (flags.configPath === undefined) {
+      throw new Error("Missing required --config <reviewer.json> for review command.");
+    }
+    if (flags.developerReportPath === undefined) {
+      throw new Error("Missing required --developer-report <runId|path> for review command.");
+    }
+    const controller = new AbortController();
+    const onSignal = (): void => {
+      controller.abort();
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    try {
+      const reviewerProfile = await resolveEffectiveCliProfile(flags.configPath, flags);
+      const report = await runIndependentReview({
+        reviewerProfile,
+        developerReportPath: flags.developerReportPath,
+        ...(flags.designReportPath !== undefined
+          ? { designReportPath: flags.designReportPath }
+          : {}),
+        independencePolicy: flags.independencePolicy,
+        evidenceBaseDir: flags.evidenceBaseDir,
+        ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+        explicitRealExecutionAuthorized: flags.allowRealExecution,
+        signal: controller.signal,
+      });
+      emitCrossReviewReport(report, flags.json);
+      process.exitCode = report.status === "passed" ? 0 : 1;
+    } finally {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    }
+    return;
+  }
+
   if (command === "report") {
     const target = flags.positional[0];
     if (target === undefined) {
-      throw new Error("Missing <runId|runId/report.json|path.json> argument for report command.");
+      throw new Error("Missing <runId|designId|reviewId|path.json> argument for report command.");
     }
-    const report = await readRunReport(target, flags.evidenceBaseDir);
-    emitReport(report, flags.json);
-    return;
+    try {
+      const report = await readRunReport(target, flags.evidenceBaseDir);
+      emitReport(report, flags.json);
+      return;
+    } catch (runErr: unknown) {
+      try {
+        const reviewReport = await readCrossReviewReport(target, flags.evidenceBaseDir);
+        if (flags.checkFreshness) {
+          const reusability = await evaluateCrossReviewFreshness(reviewReport, {
+            evidenceBaseDir: flags.evidenceBaseDir,
+            ...(flags.developerReportPath !== undefined
+              ? { developerReportPath: flags.developerReportPath }
+              : {}),
+            ...(flags.designReportPath !== undefined
+              ? { designReportPath: flags.designReportPath }
+              : {}),
+          });
+          emitCrossReviewReport(reviewReport, flags.json, reusability);
+          process.exitCode = reusability.reusable ? 0 : 1;
+        } else {
+          emitCrossReviewReport(reviewReport, flags.json);
+        }
+        return;
+      } catch {
+        try {
+          const designReport = await readDesignReport(target, flags.evidenceBaseDir);
+          emitDesignReport(designReport, flags.json);
+          return;
+        } catch {
+          throw runErr;
+        }
+      }
+    }
   }
 
   if (command === "list") {
     const runIds = await listRunIds(flags.evidenceBaseDir);
+    const designIds = await listDesignIds(flags.evidenceBaseDir);
+    const reviewIds = await listReviewIds(flags.evidenceBaseDir);
+    const allIds = [...runIds, ...designIds, ...reviewIds].sort();
     if (flags.json) {
-      process.stdout.write(`${JSON.stringify(runIds, null, 2)}\n`);
-    } else if (runIds.length === 0) {
-      process.stdout.write("No runs recorded.\n");
+      process.stdout.write(`${JSON.stringify(allIds, null, 2)}\n`);
+    } else if (allIds.length === 0) {
+      process.stdout.write("No runs, designs, or reviews recorded.\n");
     } else {
-      process.stdout.write(`${runIds.join("\n")}\n`);
+      process.stdout.write(`${allIds.join("\n")}\n`);
     }
     return;
   }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { executeProcess } from "./processExecutor.js";
@@ -25,7 +26,7 @@ export interface ComputedWorkspaceDiff {
 export interface PatchReplayOptions {
   readonly cleanRootDir: string;
   readonly patchText: string;
-  readonly afterSnapshot: WorkspaceSnapshot;
+  readonly afterSnapshot?: WorkspaceSnapshot;
   readonly trustedAllowedPaths: readonly string[];
   readonly timeoutMs?: number;
   readonly killGraceMs?: number;
@@ -139,6 +140,22 @@ export async function captureWorkspaceSnapshot(rootDir: string): Promise<Workspa
     binaryFiles,
     symlinkViolations,
   };
+}
+
+export function computeWorkspaceSnapshotDigest(snapshot: WorkspaceSnapshot): string {
+  const hash = createHash("sha256");
+  const paths = [...snapshot.files.keys()].sort();
+  for (const relPath of paths) {
+    const rawBuf = snapshot.rawFiles?.get(relPath);
+    const contentHash = createHash("sha256")
+      .update(rawBuf ?? Buffer.from(snapshot.files.get(relPath) ?? "", "utf8"))
+      .digest("hex");
+    hash.update(`file:${relPath}:${contentHash}\n`);
+  }
+  for (const violation of [...snapshot.symlinkViolations].sort()) {
+    hash.update(`symlink:${violation}\n`);
+  }
+  return hash.digest("hex");
 }
 
 function needsGitPathQuoting(value: string): boolean {
@@ -824,18 +841,20 @@ export async function applyDeliveredPatchToCleanWorkspace(
     };
   }
 
-  const mismatches = compareWorkspaceSnapshots(options.afterSnapshot, replayedSnapshot);
-  if (mismatches.length > 0) {
-    return {
-      ok: false,
-      exitConfirmed: true,
-      pid: applyExec.summary.pid,
-      cancelled: false,
-      reason: redactText(
-        `Delivered workspace.diff applied cleanly, but replayed file contents differ from the verified candidate (${mismatches.join(", ")}); patch is not faithfully reproducible (e.g. altered by redaction or corruption).`,
-        options.extraSecrets,
-      ),
-    };
+  if (options.afterSnapshot !== undefined) {
+    const mismatches = compareWorkspaceSnapshots(options.afterSnapshot, replayedSnapshot);
+    if (mismatches.length > 0) {
+      return {
+        ok: false,
+        exitConfirmed: true,
+        pid: applyExec.summary.pid,
+        cancelled: false,
+        reason: redactText(
+          `Delivered workspace.diff applied cleanly, but replayed file contents differ from the verified candidate (${mismatches.join(", ")}); patch is not faithfully reproducible (e.g. altered by redaction or corruption).`,
+          options.extraSecrets,
+        ),
+      };
+    }
   }
 
   return { ok: true };

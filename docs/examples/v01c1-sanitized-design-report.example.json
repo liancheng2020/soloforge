@@ -1,0 +1,137 @@
+{
+  "schemaVersion": "v01-c.1",
+  "designId": "design-20261218-120000-example0",
+  "status": "passed",
+  "designReadiness": "ready",
+  "failureCode": null,
+  "startedAt": "2026-12-18T12:00:00.000Z",
+  "finishedAt": "2026-12-18T12:00:02.100Z",
+  "durationMs": 2100,
+  "isolationNotice": "CLI permission restrictions, workspace diff/symlink scans, and isolated CLI config directories enforce fixture boundaries but do not replace OS-level process/filesystem/network sandboxing for the CLI or candidate code verification.",
+  "workspaceMode": "disposable_temp_fixture",
+  "requirement": "Fix removeEmptyTags(tags) in src/tags.mjs so it drops empty and whitespace-only string tags while keeping original non-empty string values, order, and TypeError validation.",
+  "projectGuidelines": "1. Keep changes strictly scoped to src/tags.mjs. 2. Preserve original order and TypeError validation. 3. Define numbered acceptance criteria (AC-1..AC-N).",
+  "baselineFiles": [
+    "src/tags.mjs"
+  ],
+  "orchestratorDecision": "Design ready: read-only check intact, 4 numbered acceptance criteria defined.",
+  "designer": {
+    "role": "designer",
+    "runId": "design-20261218-120000-example0",
+    "adapterName": "codex_cli",
+    "cliVersion": "0.179.0",
+    "executionMode": "real_cli",
+    "isAi": true,
+    "connectionName": "codex-openai-direct-designer",
+    "connectionProvider": "openai_direct",
+    "model": {
+      "requestedModel": "gpt-5.3-codex",
+      "returnedModel": "gpt-5.3-codex",
+      "verifiedUpstreamModel": "gpt-5.3-codex",
+      "expectedModelFamily": "openai",
+      "verificationStatus": "verified",
+      "verificationReason": "Direct connection reported concrete model \"gpt-5.3-codex\" matching requested model."
+    },
+    "canonicalModelFamily": "openai",
+    "usage": {
+      "cliLaunchCount": 1,
+      "conversationTurns": 1,
+      "apiRequestCount": null,
+      "inputTokens": 680,
+      "outputTokens": 240,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "totalTokens": 920,
+      "source": "cli_reported"
+    },
+    "cost": {
+      "totalUsd": 0.0042,
+      "currency": "USD",
+      "source": "cli_reported",
+      "costBasis": "cli_reported",
+      "cliReportedUsd": 0.0042,
+      "budgetCapUsd": 0.2,
+      "hardCapEnforced": false
+    },
+    "durationMs": 2100
+  },
+  "designerExecution": {
+    "pid": 42101,
+    "executable": "/usr/local/bin/codex",
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "cancelled": false,
+    "exitConfirmed": true,
+    "durationMs": 1890,
+    "outputTruncated": false,
+    "spawnErrorCode": null
+  },
+  "designerIsolation": {
+    "requestedMode": "supervised_degraded",
+    "effectiveMode": "supervised_degraded",
+    "cliPermissionRestrictionsEnforced": true,
+    "osSandboxEnforced": false,
+    "osSandboxAppliesToActor": false,
+    "osSandboxAppliesToCandidateVerification": false,
+    "gaps": [
+      "SoloForge does not independently verify or enforce host OS kernel/network sandboxing for the Codex CLI process in V01-C1 (relies on Codex CLI --sandbox read-only plus orchestrator before/after filesystem snapshot verification)."
+    ]
+  },
+  "readOnlyCheck": {
+    "enforced": true,
+    "readOnlyIntact": true,
+    "changedFiles": [],
+    "addedFiles": [],
+    "modifiedFiles": [],
+    "deletedFiles": [],
+    "symlinkViolations": []
+  },
+  "design": {
+    "status": "ready",
+    "requirementSummary": "Update removeEmptyTags(tags) in src/tags.mjs to filter out empty and whitespace-only string items while preserving original non-empty tag values, duplicates, ordering, and TypeError validation on non-array inputs.",
+    "technicalPlan": "Keep the existing Array.isArray guard throwing TypeError, and replace the pass-through return with tags.filter((item) => typeof item === 'string' && item.trim().length > 0) without mutating the input array or trimming kept values.",
+    "modificationScope": [
+      "src/tags.mjs"
+    ],
+    "nonGoals": [
+      "Do not deduplicate tags or normalize/trim surrounding whitespace of non-empty tags.",
+      "Do not add external dependencies or modify files outside src/tags.mjs."
+    ],
+    "risks": [
+      "Accidentally trimming non-empty string values would break callers expecting original whitespace preservation."
+    ],
+    "openQuestions": [],
+    "acceptanceCriteria": [
+      {
+        "id": "AC-1",
+        "description": "removeEmptyTags(tags) returns a new array containing only non-empty, non-whitespace-only string tags.",
+        "verificationMethod": "Independent unit assertions"
+      },
+      {
+        "id": "AC-2",
+        "description": "Non-empty tags preserve their original string values (including surrounding whitespace), duplicates, and original order.",
+        "verificationMethod": "Independent unit assertions"
+      },
+      {
+        "id": "AC-3",
+        "description": "Passing a non-array value throws a TypeError.",
+        "verificationMethod": "Independent unit assertions"
+      },
+      {
+        "id": "AC-4",
+        "description": "Only src/tags.mjs is modified; no unauthorized files or symlinks are created.",
+        "verificationMethod": "Workspace diff and symlink scan"
+      }
+    ]
+  },
+  "permissionDenials": [],
+  "sanitizedError": null,
+  "evidence": {
+    "designDir": "design-20261218-120000-example0",
+    "reportPath": "design-20261218-120000-example0/report.json",
+    "designerStdoutPath": "design-20261218-120000-example0/designer.stdout.log",
+    "designerStderrPath": "design-20261218-120000-example0/designer.stderr.log",
+    "designerPromptPath": "design-20261218-120000-example0/designer.prompt.txt"
+  }
+}

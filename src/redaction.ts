@@ -8,8 +8,15 @@ import {
   type ActorProtocolOutput,
   type AssertionCaseResult,
   type AssertionRunResult,
+  type CrossReviewReport,
+  type DesignReport,
   type EvidencePaths,
+  type IsolationReportSummary,
+  type ModelVerificationSummary,
+  type RoleParticipantSummary,
   type RunReport,
+  type StructuredDesignOutput,
+  type StructuredReviewOutput,
   type WorkspaceDiffSummary,
 } from "./types.js";
 
@@ -692,6 +699,22 @@ export function sanitizeRunReport(
       report.changes === null
         ? null
         : sanitizeWorkspaceDiffSummary(report.changes, evidenceContext, extraSecrets),
+    ...(report.candidateArtifact !== undefined
+      ? {
+          candidateArtifact:
+            report.candidateArtifact === null
+              ? null
+              : {
+                  diffSha256: report.candidateArtifact.diffSha256,
+                  candidateSnapshotSha256: report.candidateArtifact.candidateSnapshotSha256,
+                  allowedPaths: [...report.candidateArtifact.allowedPaths],
+                  changedFiles: [...report.candidateArtifact.changedFiles],
+                  verifiedByCandidateAssertions:
+                    report.candidateArtifact.verifiedByCandidateAssertions,
+                  verifiedByCleanReplay: report.candidateArtifact.verifiedByCleanReplay,
+                },
+        }
+      : {}),
     sanitizedError:
       report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
     evidence: sanitizeEvidencePaths(report.evidence, report.runId, extraSecrets),
@@ -789,5 +812,277 @@ export function sanitizeRunReport(
               : sanitizeAssertionRunResult(report.cleanReplayAssertions, extraSecrets),
         }
       : {}),
+  };
+}
+
+function sanitizeModelVerificationSummary(
+  model: ModelVerificationSummary,
+  extraSecrets?: readonly string[],
+): ModelVerificationSummary {
+  return {
+    requestedModel:
+      model.requestedModel === null ? null : redactText(model.requestedModel, extraSecrets),
+    returnedModel:
+      model.returnedModel === null ? null : redactText(model.returnedModel, extraSecrets),
+    verifiedUpstreamModel:
+      model.verifiedUpstreamModel === null
+        ? null
+        : redactText(model.verifiedUpstreamModel, extraSecrets),
+    expectedModelFamily:
+      model.expectedModelFamily === null
+        ? null
+        : redactText(model.expectedModelFamily, extraSecrets),
+    verificationStatus: model.verificationStatus,
+    verificationReason: redactText(model.verificationReason, extraSecrets),
+  };
+}
+
+function sanitizeIsolationReportSummary(
+  isolation: IsolationReportSummary,
+  extraSecrets?: readonly string[],
+): IsolationReportSummary {
+  return {
+    requestedMode: isolation.requestedMode,
+    effectiveMode: isolation.effectiveMode,
+    cliPermissionRestrictionsEnforced: isolation.cliPermissionRestrictionsEnforced,
+    osSandboxEnforced: isolation.osSandboxEnforced,
+    osSandboxAppliesToActor: isolation.osSandboxAppliesToActor,
+    osSandboxAppliesToCandidateVerification: isolation.osSandboxAppliesToCandidateVerification,
+    gaps: isolation.gaps.map((gap) => redactText(gap, extraSecrets)),
+  };
+}
+
+function sanitizeRoleParticipantSummary(
+  participant: RoleParticipantSummary,
+  extraSecrets?: readonly string[],
+): RoleParticipantSummary {
+  return {
+    role: participant.role,
+    runId: participant.runId,
+    adapterName: participant.adapterName,
+    cliVersion:
+      participant.cliVersion === null ? null : redactText(participant.cliVersion, extraSecrets),
+    executionMode: participant.executionMode,
+    isAi: participant.isAi,
+    connectionName:
+      participant.connectionName === null
+        ? null
+        : redactText(participant.connectionName, extraSecrets),
+    connectionProvider:
+      participant.connectionProvider === null
+        ? null
+        : redactText(participant.connectionProvider, extraSecrets),
+    model: sanitizeModelVerificationSummary(participant.model, extraSecrets),
+    canonicalModelFamily:
+      participant.canonicalModelFamily === null
+        ? null
+        : redactText(participant.canonicalModelFamily, extraSecrets),
+    usage: { ...participant.usage },
+    cost: { ...participant.cost },
+    durationMs: participant.durationMs,
+  };
+}
+
+function sanitizeStructuredReviewOutput(
+  review: StructuredReviewOutput,
+  extraSecrets?: readonly string[],
+): StructuredReviewOutput {
+  return {
+    verdict: review.verdict,
+    summary: redactText(review.summary, extraSecrets),
+    findings: review.findings.map((finding) => ({
+      severity: finding.severity,
+      filePath: finding.filePath === null ? null : redactText(finding.filePath, extraSecrets),
+      line: finding.line,
+      description: redactText(finding.description, extraSecrets),
+      reproductionBasis: redactText(finding.reproductionBasis, extraSecrets),
+      recommendation: redactText(finding.recommendation, extraSecrets),
+    })),
+    unverifiedItems: review.unverifiedItems.map((item) => redactText(item, extraSecrets)),
+    checkedCriteria: review.checkedCriteria.map((item) => redactText(item, extraSecrets)),
+    criteriaResults: review.criteriaResults.map((item) => ({
+      criterionId: redactText(item.criterionId, extraSecrets),
+      status: item.status,
+      evidence: redactText(item.evidence, extraSecrets),
+    })),
+  };
+}
+
+export function sanitizeCrossReviewReport(
+  report: CrossReviewReport,
+  extraSecrets?: readonly string[],
+): CrossReviewReport {
+  return {
+    schemaVersion: report.schemaVersion,
+    reviewId: report.reviewId,
+    developerRunId: report.developerRunId,
+    ...(report.developerStatus !== undefined ? { developerStatus: report.developerStatus } : {}),
+    ...(report.developerFailureCode !== undefined
+      ? { developerFailureCode: report.developerFailureCode }
+      : {}),
+    ...(report.deliveryEligible !== undefined ? { deliveryEligible: report.deliveryEligible } : {}),
+    ...(report.frozenDesignId !== undefined ? { frozenDesignId: report.frozenDesignId } : {}),
+    ...(report.frozenRequirementSummary !== undefined
+      ? { frozenRequirementSummary: redactText(report.frozenRequirementSummary, extraSecrets) }
+      : {}),
+    ...(report.frozenAcceptanceCriteria !== undefined
+      ? {
+          frozenAcceptanceCriteria: report.frozenAcceptanceCriteria.map((criterion) => ({
+            id: redactText(criterion.id, extraSecrets),
+            description: redactText(criterion.description, extraSecrets),
+            ...(criterion.verificationMethod !== undefined
+              ? { verificationMethod: redactText(criterion.verificationMethod, extraSecrets) }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(report.candidateDigestVersion !== undefined
+      ? { candidateDigestVersion: report.candidateDigestVersion }
+      : {}),
+    candidateDigest: report.candidateDigest,
+    status: report.status,
+    failureCode: report.failureCode,
+    startedAt: report.startedAt,
+    finishedAt: report.finishedAt,
+    durationMs: report.durationMs,
+    isolationNotice: redactText(report.isolationNotice, extraSecrets),
+    workspaceMode: report.workspaceMode,
+    programmaticVerificationPassed: report.programmaticVerificationPassed,
+    orchestratorDecision: redactText(report.orchestratorDecision, extraSecrets),
+    developer: sanitizeRoleParticipantSummary(report.developer, extraSecrets),
+    reviewer: sanitizeRoleParticipantSummary(report.reviewer, extraSecrets),
+    reviewerExecution:
+      report.reviewerExecution === null
+        ? null
+        : {
+            ...report.reviewerExecution,
+            executable: redactText(report.reviewerExecution.executable, extraSecrets),
+          },
+    reviewerIsolation: sanitizeIsolationReportSummary(report.reviewerIsolation, extraSecrets),
+    readOnlyCheck:
+      report.readOnlyCheck === null
+        ? null
+        : {
+            enforced: report.readOnlyCheck.enforced,
+            readOnlyIntact: report.readOnlyCheck.readOnlyIntact,
+            changedFiles: report.readOnlyCheck.changedFiles.map((p) => redactText(p, extraSecrets)),
+            addedFiles: report.readOnlyCheck.addedFiles.map((p) => redactText(p, extraSecrets)),
+            modifiedFiles: report.readOnlyCheck.modifiedFiles.map((p) =>
+              redactText(p, extraSecrets),
+            ),
+            deletedFiles: report.readOnlyCheck.deletedFiles.map((p) => redactText(p, extraSecrets)),
+            symlinkViolations: report.readOnlyCheck.symlinkViolations.map((p) =>
+              redactText(p, extraSecrets),
+            ),
+          },
+    independence: {
+      ...report.independence,
+      developerCanonicalFamily:
+        report.independence.developerCanonicalFamily === null
+          ? null
+          : redactText(report.independence.developerCanonicalFamily, extraSecrets),
+      reviewerCanonicalFamily:
+        report.independence.reviewerCanonicalFamily === null
+          ? null
+          : redactText(report.independence.reviewerCanonicalFamily, extraSecrets),
+      reason: redactText(report.independence.reason, extraSecrets),
+    },
+    review:
+      report.review === null
+        ? null
+        : sanitizeStructuredReviewOutput(report.review, extraSecrets),
+    permissionDenials: report.permissionDenials.map((item) => redactText(item, extraSecrets)),
+    sanitizedError:
+      report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
+    evidence: {
+      reviewDir: report.evidence.reviewDir,
+      reportPath: report.evidence.reportPath,
+      reviewerStdoutPath: report.evidence.reviewerStdoutPath,
+      reviewerStderrPath: report.evidence.reviewerStderrPath,
+      reviewerPromptPath: report.evidence.reviewerPromptPath,
+      developerReportPath: report.evidence.developerReportPath,
+      candidateDiffPath: report.evidence.candidateDiffPath,
+    },
+  };
+}
+
+function sanitizeStructuredDesignOutput(
+  design: StructuredDesignOutput,
+  extraSecrets?: readonly string[],
+): StructuredDesignOutput {
+  return {
+    status: design.status,
+    requirementSummary: redactText(design.requirementSummary, extraSecrets),
+    technicalPlan: redactText(design.technicalPlan, extraSecrets),
+    modificationScope: design.modificationScope.map((item) => redactText(item, extraSecrets)),
+    nonGoals: design.nonGoals.map((item) => redactText(item, extraSecrets)),
+    risks: design.risks.map((item) => redactText(item, extraSecrets)),
+    openQuestions: design.openQuestions.map((item) => redactText(item, extraSecrets)),
+    acceptanceCriteria: design.acceptanceCriteria.map((criterion) => ({
+      id: redactText(criterion.id, extraSecrets),
+      description: redactText(criterion.description, extraSecrets),
+      ...(criterion.verificationMethod !== undefined
+        ? { verificationMethod: redactText(criterion.verificationMethod, extraSecrets) }
+        : {}),
+    })),
+  };
+}
+
+export function sanitizeDesignReport(
+  report: DesignReport,
+  extraSecrets?: readonly string[],
+): DesignReport {
+  return {
+    schemaVersion: report.schemaVersion,
+    designId: report.designId,
+    status: report.status,
+    designReadiness: report.designReadiness,
+    failureCode: report.failureCode,
+    startedAt: report.startedAt,
+    finishedAt: report.finishedAt,
+    durationMs: report.durationMs,
+    isolationNotice: redactText(report.isolationNotice, extraSecrets),
+    workspaceMode: report.workspaceMode,
+    requirement: redactText(report.requirement, extraSecrets),
+    projectGuidelines: redactText(report.projectGuidelines, extraSecrets),
+    baselineFiles: report.baselineFiles.map((item) => redactText(item, extraSecrets)),
+    orchestratorDecision: redactText(report.orchestratorDecision, extraSecrets),
+    designer: sanitizeRoleParticipantSummary(report.designer, extraSecrets),
+    designerExecution:
+      report.designerExecution === null
+        ? null
+        : {
+            ...report.designerExecution,
+            executable: redactText(report.designerExecution.executable, extraSecrets),
+          },
+    designerIsolation: sanitizeIsolationReportSummary(report.designerIsolation, extraSecrets),
+    readOnlyCheck:
+      report.readOnlyCheck === null
+        ? null
+        : {
+            enforced: report.readOnlyCheck.enforced,
+            readOnlyIntact: report.readOnlyCheck.readOnlyIntact,
+            changedFiles: report.readOnlyCheck.changedFiles.map((p) => redactText(p, extraSecrets)),
+            addedFiles: report.readOnlyCheck.addedFiles.map((p) => redactText(p, extraSecrets)),
+            modifiedFiles: report.readOnlyCheck.modifiedFiles.map((p) =>
+              redactText(p, extraSecrets),
+            ),
+            deletedFiles: report.readOnlyCheck.deletedFiles.map((p) => redactText(p, extraSecrets)),
+            symlinkViolations: report.readOnlyCheck.symlinkViolations.map((p) =>
+              redactText(p, extraSecrets),
+            ),
+          },
+    design:
+      report.design === null ? null : sanitizeStructuredDesignOutput(report.design, extraSecrets),
+    permissionDenials: report.permissionDenials.map((item) => redactText(item, extraSecrets)),
+    sanitizedError:
+      report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
+    evidence: {
+      designDir: report.evidence.designDir,
+      reportPath: report.evidence.reportPath,
+      designerStdoutPath: report.evidence.designerStdoutPath,
+      designerStderrPath: report.evidence.designerStderrPath,
+      designerPromptPath: report.evidence.designerPromptPath,
+    },
   };
 }

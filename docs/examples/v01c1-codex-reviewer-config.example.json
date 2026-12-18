@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "v01-b.1",
+  "role": "reviewer",
+  "tool": {
+    "kind": "codex_cli",
+    "executable": "codex",
+    "minVersion": "0.100.0"
+  },
+  "connection": {
+    "name": "codex-openai-direct-reviewer",
+    "provider": "openai_direct",
+    "protocol": "openai_responses_compatible",
+    "baseUrl": null,
+    "authType": "api_key_env",
+    "credentialEnvVar": "SOLOFORGE_CODEX_API_KEY",
+    "viaGateway": false,
+    "gatewayName": null,
+    "declaredUpstream": "OpenAI",
+    "trustsUpstreamModelHeader": false
+  },
+  "model": {
+    "requestedModel": "gpt-5.3-codex",
+    "expectedModelFamily": "openai",
+    "strictModelVerification": true,
+    "trustedAliasTarget": null
+  },
+  "policy": {
+    "allowRealExecution": false,
+    "allowSendRepoContent": false,
+    "isolationMode": "supervised_degraded",
+    "permissionMode": "plan",
+    "allowedTools": ["Read"],
+    "disallowedTools": ["Edit", "Write", "Bash", "WebFetch", "WebSearch"],
+    "timeoutMs": 90000,
+    "killGraceMs": 1000,
+    "confirmExitTimeoutMs": 3000,
+    "maxOutputBytes": 1048576,
+    "maxCliLaunches": 1,
+    "maxBudgetUsd": 0.5
+  }
+}

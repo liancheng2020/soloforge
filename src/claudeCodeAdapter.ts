@@ -1,6 +1,3 @@
-import { createHash } from "node:crypto";
-import { constants as fsConstants, createReadStream } from "node:fs";
-import { access, readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -11,7 +8,6 @@ import type {
   AdapterPreflightResult,
   CapabilityStatus,
   ExecutableIdentity,
-  ExecutableTrustSource,
   ExecutionAdapter,
   IsolationAssessment,
   PreflightIssue,
@@ -19,12 +15,25 @@ import type {
   UnconfirmedExitDetails,
 } from "./adapter.js";
 import {
+  buildUnlaunchedAdapterOutput,
+  compareSemver,
+  evaluateModelVerification,
+  hasFlag,
+  isSameModelOrVersionSnapshot,
+  parseCliVersion,
+  readNonNegInt,
+  readNonNegNumber,
+  resolveAndVerifyTrustedCli,
+  verifyExecutableIdentity,
+  type TrustedCliResolution,
+  type TrustedCliSpec,
+} from "./adapterCommon.js";
+import {
   collectRuntimeSensitiveValues,
   DEFAULT_CLAUDE_CODE_MIN_VERSION,
   FIXED_FIXTURE_ALLOWED_TOOLS,
   inspectCredentialReference,
   inspectEndpointReference,
-  isShortModelAlias,
   resolveBaseUrlForIsolatedChild,
   resolveCredentialValueForIsolatedChild,
   TRUSTED_CLAUDE_BASENAME_PATTERN,
@@ -33,6 +42,7 @@ import {
 } from "./executionConfig.js";
 import { executeProcess, type ProcessExecutionOptions } from "./processExecutor.js";
 import { redactText } from "./redaction.js";
+import { validateRoleExecutionPolicy } from "./rolePermissions.js";
 import {
   isRecord,
   type CostBasis,
@@ -43,20 +53,17 @@ import {
   type UsageSummary,
 } from "./types.js";
 
-const VERSION_PATTERN = /\b(\d+\.\d+\.\d+)\b/;
-const NUMERIC_OR_DATE_SNAPSHOT_PATTERN = /^(?:\d{3,}|\d{8}|v\d+)$/;
+export {
+  compareSemver,
+  evaluateModelVerification,
+  isSameModelOrVersionSnapshot,
+  verifyExecutableIdentity,
+  type TrustedCliResolution,
+};
 
-const TIER_MODEL_ALIASES: ReadonlySet<string> = new Set([
-  "pro",
-  "flash",
-  "sonnet",
-  "opus",
-  "haiku",
-  "fable",
-  "mini",
-  "lite",
-  "nano",
-]);
+export function parseClaudeCodeVersion(rawOutput: string): string | null {
+  return parseCliVersion(rawOutput);
+}
 
 const BASE_ISOLATION_FLAGS = [
   "--restricted",
@@ -73,288 +80,22 @@ function getRequiredIsolationFlags(profile: ExecutionProfile): readonly string[]
   return [minimalModeFlag, ...BASE_ISOLATION_FLAGS];
 }
 
-const KNOWN_MODEL_FAMILIES = ["gemini", "claude", "gpt", "deepseek", "qwen", "llama"] as const;
-
 const OS_SANDBOX_GAPS: readonly string[] = [
   "OS-level process/filesystem/network sandboxing is not enforced for the Claude Code CLI process in V01-B1.",
   "OS-level sandboxing is not enforced when executing untrusted candidate code during candidate and clean-replay verification in V01-B1.",
 ] as const;
 
-const SYSTEM_TRUSTED_INSTALL_ROOTS: readonly string[] = [
-  "/usr/local",
-  "/opt/homebrew",
-  "/usr",
-  "/opt",
-] as const;
-
-const SYSTEM_TRUSTED_BIN_DIRS: readonly string[] = [
-  "/usr/local/bin",
-  "/opt/homebrew/bin",
-  "/usr/bin",
-  "/opt/claude/bin",
-] as const;
-
-const USER_TRUSTED_INSTALL_REL_ROOTS: readonly string[] = [
-  ".nvm",
-  ".fnm",
-  ".volta",
-  ".asdf",
-  ".mise",
-  ".nodenv",
-  ".n",
-  ".npm-global",
-  ".npm",
-  ".pnpm",
-  ".local",
-  ".claude",
-  path.join("Library", "Application Support", "Claude"),
-] as const;
-
-const USER_TRUSTED_BIN_REL_DIRS: readonly string[] = [
-  path.join(".local", "bin"),
-  path.join(".claude", "local"),
-  path.join(".claude", "bin"),
-] as const;
-
-export function parseClaudeCodeVersion(rawOutput: string): string | null {
-  const match = VERSION_PATTERN.exec(rawOutput.trim());
-  return match?.[1] ?? null;
-}
-
-export function compareSemver(left: string, right: string): number {
-  const leftParts = left.split(".").map((part) => Number.parseInt(part, 10));
-  const rightParts = right.split(".").map((part) => Number.parseInt(part, 10));
-  for (let i = 0; i < 3; i += 1) {
-    const a = leftParts[i] ?? 0;
-    const b = rightParts[i] ?? 0;
-    if (a !== b) {
-      return a < b ? -1 : 1;
-    }
-  }
-  return 0;
-}
-
-function isPathWithin(parentDir: string, candidatePath: string): boolean {
-  const rel = path.relative(parentDir, candidatePath);
-  if (rel === "") {
-    return true;
-  }
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-function isWorldWritable(mode: number): boolean {
-  return process.platform !== "win32" && (mode & 0o002) !== 0;
-}
-
-async function findGitRepoRoot(startDir: string): Promise<string | null> {
-  let current = path.resolve(startDir);
-  while (true) {
-    try {
-      await stat(path.join(current, ".git"));
-      return await realpath(current).catch(() => current);
-    } catch {
-      // walk upward
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return null;
-    }
-    current = parent;
-  }
-}
-
-async function computeFileSha256(filePath: string): Promise<string> {
-  const hash = createHash("sha256");
-  await new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk) => {
-      hash.update(chunk);
-    });
-    stream.on("end", () => resolve());
-    stream.on("error", (err) => reject(err));
-  });
-  return hash.digest("hex");
-}
-
-async function buildExecutableIdentity(
-  filePath: string,
-  trustSource: ExecutableTrustSource,
-  secondaryHashInput?: string,
-): Promise<ExecutableIdentity> {
-  const real = await realpath(filePath);
-  const info = await stat(real);
-  const fileDigest = await computeFileSha256(real);
-  const sha256 =
-    secondaryHashInput !== undefined
-      ? createHash("sha256").update(`${secondaryHashInput}:${fileDigest}`).digest("hex")
-      : fileDigest;
-  return {
-    realPath: real,
-    trustSource,
-    sha256,
-    sizeBytes: info.size,
-    deviceId: info.dev,
-    inode: info.ino,
-    mtimeMs: Math.trunc(info.mtimeMs),
-  };
-}
-
-export function verifyExecutableIdentity(
-  expected: ExecutableIdentity,
-  actual: ExecutableIdentity,
-): { readonly match: boolean; readonly reason: string | null } {
-  if (expected.realPath !== actual.realPath) {
-    return {
-      match: false,
-      reason: `Executable realPath changed between preflight and execution (${expected.realPath} -> ${actual.realPath}).`,
-    };
-  }
-  if (expected.trustSource !== actual.trustSource) {
-    return {
-      match: false,
-      reason: `Executable trustSource changed between preflight and execution (${expected.trustSource} -> ${actual.trustSource}).`,
-    };
-  }
-  if (
-    expected.sha256 !== actual.sha256 ||
-    expected.sizeBytes !== actual.sizeBytes ||
-    expected.deviceId !== actual.deviceId ||
-    expected.inode !== actual.inode ||
-    expected.mtimeMs !== actual.mtimeMs
-  ) {
-    return {
-      match: false,
-      reason: `Executable file identity/digest changed between preflight and execution for ${actual.realPath}.`,
-    };
-  }
-  return { match: true, reason: null };
-}
-
-async function hasVerifiedClaudeCodePackageMetadata(resolvedRealPath: string): Promise<boolean> {
-  const dir = path.dirname(resolvedRealPath);
-  const candidatePkgPaths = [
-    path.resolve(dir, "package.json"),
-    path.resolve(dir, "..", "package.json"),
-    path.resolve(dir, "..", "..", "package.json"),
-  ];
-  for (const pkgPath of candidatePkgPaths) {
-    try {
-      const raw = await readFile(pkgPath, "utf8");
-      const parsed: unknown = JSON.parse(raw);
-      if (isRecord(parsed) && parsed["name"] === "@anthropic-ai/claude-code") {
-        return true;
-      }
-    } catch {
-      // check next candidate
-    }
-  }
-  return false;
-}
-
-async function buildUntrustedDirs(workspaceDir: string | null): Promise<readonly string[]> {
-  const rawDirs: string[] = [os.tmpdir(), process.cwd()];
-  if (workspaceDir !== null) {
-    rawDirs.push(workspaceDir);
-  }
-  const repoRoot = await findGitRepoRoot(process.cwd());
-  if (repoRoot !== null) {
-    rawDirs.push(repoRoot);
-  }
-  const resolvedSet = new Set<string>();
-  for (const dir of rawDirs) {
-    resolvedSet.add(path.resolve(dir));
-    try {
-      resolvedSet.add(await realpath(dir));
-    } catch {
-      // ignore if directory does not exist
-    }
-  }
-  return [...resolvedSet];
-}
-
-async function isInTrustedInstallSource(
-  resolvedRealPath: string,
-  envSource: NodeJS.ProcessEnv,
-  untrustedDirs: readonly string[],
-): Promise<boolean> {
-  const home = os.homedir();
-  const trustedRoots: string[] = [...SYSTEM_TRUSTED_INSTALL_ROOTS];
-  const trustedBinDirs: string[] = [...SYSTEM_TRUSTED_BIN_DIRS];
-
-  if (home.length > 0 && path.isAbsolute(home)) {
-    const resolvedHome = await realpath(home).catch(() => path.resolve(home));
-    for (const rel of USER_TRUSTED_INSTALL_REL_ROOTS) {
-      trustedRoots.push(path.join(resolvedHome, rel));
-    }
-    for (const rel of USER_TRUSTED_BIN_REL_DIRS) {
-      trustedBinDirs.push(path.join(resolvedHome, rel));
-    }
-  }
-
-  const nvmDir = envSource["NVM_DIR"] ?? process.env["NVM_DIR"];
-  if (typeof nvmDir === "string" && nvmDir.trim().length > 0 && path.isAbsolute(nvmDir.trim())) {
-    const resolvedNvm = await realpath(nvmDir.trim()).catch(() => path.resolve(nvmDir.trim()));
-    if (!untrustedDirs.some((dir) => isPathWithin(dir, resolvedNvm))) {
-      trustedRoots.push(resolvedNvm);
-    }
-  }
-
-  const resolvedRoots = new Set<string>();
-  for (const root of trustedRoots) {
-    resolvedRoots.add(path.resolve(root));
-    try {
-      resolvedRoots.add(await realpath(root));
-    } catch {
-      // root may not exist on this host
-    }
-  }
-  const resolvedBins = new Set<string>();
-  for (const binDir of trustedBinDirs) {
-    resolvedBins.add(path.resolve(binDir));
-    try {
-      resolvedBins.add(await realpath(binDir));
-    } catch {
-      // bin dir may not exist on this host
-    }
-  }
-
-  const baseName = path.basename(resolvedRealPath);
-  if (!TRUSTED_CLAUDE_BASENAME_PATTERN.test(baseName)) {
-    return false;
-  }
-
-  // 1. Verified @anthropic-ai/claude-code package inside a recognized system or user toolchain root (e.g. NVM, Homebrew, npm global)
-  const insideTrustedRoot = [...resolvedRoots].some((root) => isPathWithin(root, resolvedRealPath));
-  if (insideTrustedRoot && (await hasVerifiedClaudeCodePackageMetadata(resolvedRealPath))) {
-    return true;
-  }
-
-  // 2. Native claude/claude.exe binary installed directly in a recognized trusted bin directory
-  const parentDir = path.dirname(resolvedRealPath);
-  const isNativeClaudeName = /^claude(?:\.exe)?$/i.test(baseName);
-  if (isNativeClaudeName && [...resolvedBins].some((binDir) => path.resolve(parentDir) === binDir)) {
-    return true;
-  }
-
-  return false;
-}
-
-export type TrustedCliResolution =
-  | {
-      readonly ok: true;
-      readonly executionMode: "fake_cli" | "real_cli";
-      readonly executable: string;
-      readonly verifiedPath: string;
-      readonly identity: ExecutableIdentity;
-      readonly prefixArgs: readonly string[];
-      readonly extraEnv?: Readonly<Record<string, string>>;
-    }
-  | {
-      readonly ok: false;
-      readonly executionMode: "fake_cli" | "real_cli";
-      readonly reasonCode: "not_installed" | "untrusted_executable";
-      readonly message: string;
-    };
+const CLAUDE_CLI_SPEC: TrustedCliSpec = {
+  displayName: "Claude Code CLI",
+  trustedCommandName: TRUSTED_CLAUDE_CLI_NAME,
+  basenamePattern: TRUSTED_CLAUDE_BASENAME_PATTERN,
+  nativeBinaryPattern: /^claude(?:\.exe)?$/i,
+  trustedPackageNames: ["@anthropic-ai/claude-code"],
+  trustedCaskroomRelPrefixes: ["Caskroom/claude-code"],
+  extraTrustedBinDirs: ["/opt/claude/bin"],
+  extraUserInstallRelRoots: [".claude", path.join("Library", "Application Support", "Claude")],
+  extraUserBinRelDirs: [path.join(".claude", "local"), path.join(".claude", "bin")],
+};
 
 export async function resolveAndVerifyTrustedClaudeCli(
   profile: ExecutionProfile,
@@ -362,226 +103,7 @@ export async function resolveAndVerifyTrustedClaudeCli(
   envSource: NodeJS.ProcessEnv,
   hooks?: AdapterInternalHooks,
 ): Promise<TrustedCliResolution> {
-  if (hooks?.simulateMissingExecutable === true) {
-    return {
-      ok: false,
-      executionMode: "real_cli",
-      reasonCode: "not_installed",
-      message: `Claude Code CLI executable "${TRUSTED_CLAUDE_CLI_NAME}" was simulated as missing.`,
-    };
-  }
-
-  if (hooks?.fakeCliInvocation !== undefined) {
-    const prefixArgs = hooks.fakeCliInvocation.prefixArgs ?? [];
-    const targetForIdentity =
-      prefixArgs.length > 0 && prefixArgs[0] !== undefined ? prefixArgs[0] : hooks.fakeCliInvocation.executable;
-    const execReal = await realpath(hooks.fakeCliInvocation.executable).catch(
-      () => hooks.fakeCliInvocation!.executable,
-    );
-    const identity = await buildExecutableIdentity(targetForIdentity, "test_fake_cli", execReal);
-    return {
-      ok: true,
-      executionMode: "fake_cli",
-      executable: hooks.fakeCliInvocation.executable,
-      verifiedPath: hooks.fakeCliInvocation.executable,
-      identity,
-      prefixArgs,
-      ...(hooks.fakeCliInvocation.extraEnv !== undefined
-        ? { extraEnv: hooks.fakeCliInvocation.extraEnv }
-        : {}),
-    };
-  }
-
-  const configuredExec = profile.tool.executable.trim();
-  if (configuredExec !== TRUSTED_CLAUDE_CLI_NAME) {
-    return {
-      ok: false,
-      executionMode: "real_cli",
-      reasonCode: "untrusted_executable",
-      message: `Refusing to execute untrusted executable "${redactText(configuredExec)}". Only trusted CLI command "${TRUSTED_CLAUDE_CLI_NAME}" or an explicitly approved tool.approvedExecutablePath is allowed outside internal test hooks.`,
-    };
-  }
-
-  const untrustedDirs = await buildUntrustedDirs(workspaceDir);
-
-  const verifyFileSafety = async (
-    candidatePath: string,
-  ): Promise<{ readonly ok: true; readonly realPath: string } | { readonly ok: false; readonly reason: string }> => {
-    let resolvedRealPath: string;
-    try {
-      resolvedRealPath = await realpath(candidatePath);
-      const info = await stat(resolvedRealPath);
-      if (!info.isFile()) {
-        return { ok: false, reason: `Resolved CLI path is not a regular file: ${resolvedRealPath}` };
-      }
-      await access(resolvedRealPath, fsConstants.X_OK);
-      if (isWorldWritable(info.mode)) {
-        return { ok: false, reason: `Refusing to execute world-writable CLI binary: ${resolvedRealPath}` };
-      }
-      const parentInfo = await stat(path.dirname(resolvedRealPath));
-      if (isWorldWritable(parentInfo.mode)) {
-        return {
-          ok: false,
-          reason: `Refusing to execute CLI binary inside world-writable directory: ${path.dirname(resolvedRealPath)}`,
-        };
-      }
-    } catch {
-      return { ok: false, reason: `CLI target is not accessible or executable: ${candidatePath}` };
-    }
-
-    for (const badDir of untrustedDirs) {
-      if (isPathWithin(badDir, resolvedRealPath)) {
-        return {
-          ok: false,
-          reason: `Refusing to execute untrusted CLI binary located inside temporary, workspace, or project directory: ${resolvedRealPath}`,
-        };
-      }
-    }
-
-    const baseName = path.basename(resolvedRealPath);
-    if (!TRUSTED_CLAUDE_BASENAME_PATTERN.test(baseName)) {
-      return {
-        ok: false,
-        reason: `Refusing to execute binary whose resolved filename "${baseName}" is not a recognized Claude Code CLI executable.`,
-      };
-    }
-
-    return { ok: true, realPath: resolvedRealPath };
-  };
-
-  // Path A: User explicitly approved a concrete executable path in configuration.
-  const approvedPath = profile.tool.approvedExecutablePath?.trim() ?? null;
-  if (approvedPath !== null && approvedPath.length > 0) {
-    const segments = approvedPath.split(/[\\/]+/);
-    if (!path.isAbsolute(approvedPath) || approvedPath.includes("\0") || segments.includes("..")) {
-      return {
-        ok: false,
-        executionMode: "real_cli",
-        reasonCode: "untrusted_executable",
-        message: "Configured tool.approvedExecutablePath must be a clean absolute path without '..' segments.",
-      };
-    }
-    const safety = await verifyFileSafety(approvedPath);
-    if (!safety.ok) {
-      return {
-        ok: false,
-        executionMode: "real_cli",
-        reasonCode: "untrusted_executable",
-        message: safety.reason,
-      };
-    }
-    const identity = await buildExecutableIdentity(safety.realPath, "user_approved_path");
-    return {
-      ok: true,
-      executionMode: "real_cli",
-      executable: safety.realPath,
-      verifiedPath: safety.realPath,
-      identity,
-      prefixArgs: [],
-    };
-  }
-
-  // Path B: Auto-discover from absolute PATH entries, requiring a recognized trusted installation source.
-  const pathEnv = envSource["PATH"] ?? process.env["PATH"] ?? "";
-  const pathDirs = pathEnv
-    .split(path.delimiter)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0 && path.isAbsolute(entry));
-
-  for (const dir of pathDirs) {
-    const candidate = path.join(dir, TRUSTED_CLAUDE_CLI_NAME);
-    try {
-      await access(candidate, fsConstants.X_OK);
-    } catch {
-      continue;
-    }
-
-    // Fail-closed on the first matching claude in PATH so PATH hijacking cannot be silently bypassed.
-    const safety = await verifyFileSafety(candidate);
-    if (!safety.ok) {
-      return {
-        ok: false,
-        executionMode: "real_cli",
-        reasonCode: "untrusted_executable",
-        message: safety.reason,
-      };
-    }
-
-    const trustedSource = await isInTrustedInstallSource(safety.realPath, envSource, untrustedDirs);
-    if (!trustedSource) {
-      return {
-        ok: false,
-        executionMode: "real_cli",
-        reasonCode: "untrusted_executable",
-        message: `Refusing to auto-execute CLI from unrecognized installation source (${safety.realPath}). Install Claude Code via a standard trusted source (e.g. NVM/npm/Homebrew/official installer) or explicitly approve the path via tool.approvedExecutablePath.`,
-      };
-    }
-
-    const identity = await buildExecutableIdentity(safety.realPath, "trusted_install_source");
-    return {
-      ok: true,
-      executionMode: "real_cli",
-      executable: safety.realPath,
-      verifiedPath: safety.realPath,
-      identity,
-      prefixArgs: [],
-    };
-  }
-
-  return {
-    ok: false,
-    executionMode: "real_cli",
-    reasonCode: "not_installed",
-    message: `Trusted Claude Code CLI "${TRUSTED_CLAUDE_CLI_NAME}" was not found in absolute PATH directories.`,
-  };
-}
-
-function hasFlag(helpText: string, ...variants: readonly string[]): boolean {
-  return variants.some((flag) => helpText.includes(flag));
-}
-
-function detectModelFamily(modelName: string): string | null {
-  const lower = modelName.toLowerCase();
-  for (const family of KNOWN_MODEL_FAMILIES) {
-    if (lower.includes(family)) {
-      return family;
-    }
-  }
-  return null;
-}
-
-function tokenizeModelName(modelName: string): readonly string[] {
-  return modelName
-    .trim()
-    .toLowerCase()
-    .split(/[-_./:@]+/)
-    .filter((token) => token.length > 0);
-}
-
-/**
- * Returns true ONLY if actualModel is identical to requestedModel, or is a pure numeric/date
- * version snapshot of requestedModel (e.g. gemini-2.5-pro -> gemini-2.5-pro-001,
- * claude-sonnet-4 -> claude-sonnet-4-20250514).
- * Distinct models in the same family (e.g. gemini-2.5-pro vs gemini-2.5-flash,
- * gemini-2.5-pro vs gemini-2.5-pro-lite) MUST return false.
- */
-export function isSameModelOrVersionSnapshot(
-  requestedModel: string,
-  actualModel: string,
-): boolean {
-  const req = requestedModel.trim().toLowerCase();
-  const act = actualModel.trim().toLowerCase();
-  if (req.length === 0 || act.length === 0) {
-    return false;
-  }
-  if (act === req) {
-    return true;
-  }
-  if (act.startsWith(`${req}-`)) {
-    const suffix = act.slice(req.length + 1);
-    return NUMERIC_OR_DATE_SNAPSHOT_PATTERN.test(suffix);
-  }
-  return false;
+  return resolveAndVerifyTrustedCli(CLAUDE_CLI_SPEC, profile, workspaceDir, envSource, hooks);
 }
 
 interface ParsedClaudeJsonResult {
@@ -600,14 +122,6 @@ interface ParsedClaudeJsonResult {
     readonly verifiedUpstreamModel: string;
     readonly requestId: string;
   } | null;
-}
-
-function readNonNegInt(value: unknown): number | null {
-  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null;
-}
-
-function readNonNegNumber(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 function extractUsageAndModel(
@@ -933,256 +447,6 @@ export function parseClaudeCodeJsonOutput(
   };
 }
 
-export function evaluateModelVerification(
-  profile: ExecutionProfile,
-  returnedModel: string | null,
-  upstreamAttestation: {
-    readonly verifiedUpstreamModel: string;
-    readonly requestId: string;
-  } | null,
-  executionMode: ExecutionMode = "real_cli",
-): ModelVerificationSummary {
-  const requestedModel = profile.model.requestedModel;
-  const expectedFamily = profile.model.expectedModelFamily;
-  const rawTrustedTarget = profile.model.trustedAliasTarget?.trim() ?? null;
-  const trustedAliasTarget =
-    rawTrustedTarget !== null && rawTrustedTarget.length > 0 && !isShortModelAlias(rawTrustedTarget)
-      ? rawTrustedTarget
-      : null;
-  const requestedIsShortAlias = isShortModelAlias(requestedModel);
-  const requestedLower = requestedModel.trim().toLowerCase();
-
-  if (executionMode === "mock") {
-    return {
-      requestedModel: null,
-      returnedModel: null,
-      verifiedUpstreamModel: null,
-      expectedModelFamily: null,
-      verificationStatus: "not_applicable",
-      verificationReason: "Offline deterministic mock test double (not AI).",
-    };
-  }
-
-  if (returnedModel === null && upstreamAttestation === null) {
-    return {
-      requestedModel,
-      returnedModel: null,
-      verifiedUpstreamModel: null,
-      expectedModelFamily: expectedFamily,
-      verificationStatus: "unverified_missing_model",
-      verificationReason:
-        "CLI output did not report a returned model identifier; actual upstream model cannot be verified.",
-    };
-  }
-
-  const checkCandidateAgainstRequest = (
-    candidateLabel: string,
-    candidateModel: string,
-    allowAliasEcho: boolean,
-  ): ModelVerificationSummary | null => {
-    const candidateLower = candidateModel.trim().toLowerCase();
-
-    // If a gateway merely echoed the requested short alias as returnedModel, skip family/target mismatch
-    // on that echo alone (the actual upstream attestation will still be strictly checked).
-    if (allowAliasEcho && requestedIsShortAlias && candidateLower === requestedLower) {
-      return null;
-    }
-
-    if (expectedFamily !== null && !candidateLower.includes(expectedFamily.toLowerCase())) {
-      return {
-        requestedModel,
-        returnedModel,
-        verifiedUpstreamModel: null,
-        expectedModelFamily: expectedFamily,
-        verificationStatus: "alias_mismatch",
-        verificationReason: `${candidateLabel} "${candidateModel}" does not match expected model family "${expectedFamily}" (requested "${requestedModel}").`,
-      };
-    }
-
-    const referenceModel = requestedIsShortAlias ? trustedAliasTarget : requestedModel;
-    const referenceFamily = referenceModel !== null ? detectModelFamily(referenceModel) : null;
-    const candidateFamily = detectModelFamily(candidateModel);
-    if (
-      referenceFamily !== null &&
-      candidateFamily !== null &&
-      referenceFamily !== candidateFamily
-    ) {
-      return {
-        requestedModel,
-        returnedModel,
-        verifiedUpstreamModel: null,
-        expectedModelFamily: expectedFamily,
-        verificationStatus: "alias_mismatch",
-        verificationReason: `Requested model "${requestedModel}" (${referenceFamily}) conflicts with ${candidateLabel} "${candidateModel}" (${candidateFamily}).`,
-      };
-    }
-
-    if (requestedIsShortAlias) {
-      if (trustedAliasTarget !== null) {
-        // Explicit trusted alias mapping: enforce strict model/version-snapshot equality against the mapped target.
-        if (!isSameModelOrVersionSnapshot(trustedAliasTarget, candidateModel)) {
-          return {
-            requestedModel,
-            returnedModel,
-            verifiedUpstreamModel: null,
-            expectedModelFamily: expectedFamily,
-            verificationStatus: "alias_mismatch",
-            verificationReason: `${candidateLabel} "${candidateModel}" does not match trusted alias target "${trustedAliasTarget}" for requested short alias "${requestedModel}".`,
-          };
-        }
-        return null;
-      }
-      // No trusted alias target: never allow a tier short alias (e.g. "pro") to match a different tier (e.g. "gemini-2.5-flash").
-      if (TIER_MODEL_ALIASES.has(requestedLower)) {
-        const candidateTokens = tokenizeModelName(candidateModel);
-        if (!candidateTokens.includes(requestedLower)) {
-          return {
-            requestedModel,
-            returnedModel,
-            verifiedUpstreamModel: null,
-            expectedModelFamily: expectedFamily,
-            verificationStatus: "alias_mismatch",
-            verificationReason: `${candidateLabel} "${candidateModel}" conflicts with requested short alias "${requestedModel}" (missing expected tier token "${requestedLower}").`,
-          };
-        }
-      }
-      return null;
-    }
-
-    // Concrete requested model: reject distinct models even within the same family (e.g., gemini-2.5-pro vs gemini-2.5-flash).
-    if (!isSameModelOrVersionSnapshot(requestedModel, candidateModel)) {
-      return {
-        requestedModel,
-        returnedModel,
-        verifiedUpstreamModel: null,
-        expectedModelFamily: expectedFamily,
-        verificationStatus: "alias_mismatch",
-        verificationReason: `${candidateLabel} "${candidateModel}" does not match requested model "${requestedModel}" (distinct models within the same family are not considered identical).`,
-      };
-    }
-
-    return null;
-  };
-
-  if (returnedModel !== null) {
-    const returnedMismatch = checkCandidateAgainstRequest("Returned model", returnedModel, true);
-    if (returnedMismatch !== null) {
-      return returnedMismatch;
-    }
-  }
-
-  if (upstreamAttestation !== null) {
-    const upstreamMismatch = checkCandidateAgainstRequest(
-      "Upstream model",
-      upstreamAttestation.verifiedUpstreamModel,
-      false,
-    );
-    if (upstreamMismatch !== null) {
-      return upstreamMismatch;
-    }
-  }
-
-  if (returnedModel === null) {
-    return {
-      requestedModel,
-      returnedModel: null,
-      verifiedUpstreamModel: null,
-      expectedModelFamily: expectedFamily,
-      verificationStatus: "unverified_missing_model",
-      verificationReason:
-        "CLI output omitted returnedModel; cannot verify model identity reliably.",
-    };
-  }
-
-  // Short alias without an explicit trusted mapping can NEVER be certified as verified.
-  if (requestedIsShortAlias && trustedAliasTarget === null) {
-    return {
-      requestedModel,
-      returnedModel,
-      verifiedUpstreamModel: null,
-      expectedModelFamily: expectedFamily,
-      verificationStatus: "unverified_alias",
-      verificationReason: `Requested model "${requestedModel}" is a short alias without an explicit trusted mapping (model.trustedAliasTarget); concrete upstream model cannot be verified.`,
-    };
-  }
-
-  // Gateway routing check
-  if (profile.connection.viaGateway) {
-    if (profile.connection.trustsUpstreamModelHeader && upstreamAttestation !== null) {
-      if (isShortModelAlias(upstreamAttestation.verifiedUpstreamModel)) {
-        return {
-          requestedModel,
-          returnedModel,
-          verifiedUpstreamModel: null,
-          expectedModelFamily: expectedFamily,
-          verificationStatus: "unverified_alias",
-          verificationReason:
-            "Upstream attestation reported only a short model alias; concrete upstream model identity is unverified.",
-        };
-      }
-      if (executionMode === "fake_cli") {
-        return {
-          requestedModel,
-          returnedModel,
-          verifiedUpstreamModel: null,
-          expectedModelFamily: expectedFamily,
-          verificationStatus: "simulated_unverified",
-          verificationReason: `Fake CLI simulated upstream attestation (${upstreamAttestation.verifiedUpstreamModel}, requestId=${upstreamAttestation.requestId}); simulated runs cannot certify a real upstream model.`,
-        };
-      }
-      return {
-        requestedModel,
-        returnedModel,
-        verifiedUpstreamModel: upstreamAttestation.verifiedUpstreamModel,
-        expectedModelFamily: expectedFamily,
-        verificationStatus: "verified",
-        verificationReason: `Verified real upstream attestation (${upstreamAttestation.verifiedUpstreamModel}, requestId=${upstreamAttestation.requestId}) via trusted gateway.`,
-      };
-    }
-    return {
-      requestedModel,
-      returnedModel,
-      verifiedUpstreamModel: null,
-      expectedModelFamily: expectedFamily,
-      verificationStatus: "unverified_gateway_echo",
-      verificationReason:
-        "Connection routes through a compatible gateway without verifiable upstream attestation; gateway echo or model alias is not treated as proof of actual upstream model.",
-    };
-  }
-
-  // Direct connection check
-  if (isShortModelAlias(returnedModel)) {
-    return {
-      requestedModel,
-      returnedModel,
-      verifiedUpstreamModel: null,
-      expectedModelFamily: expectedFamily,
-      verificationStatus: "unverified_alias",
-      verificationReason: `Returned model "${returnedModel}" is a short alias; concrete upstream model identity is unverified.`,
-    };
-  }
-
-  if (executionMode === "fake_cli") {
-    return {
-      requestedModel,
-      returnedModel,
-      verifiedUpstreamModel: null,
-      expectedModelFamily: expectedFamily,
-      verificationStatus: "simulated_unverified",
-      verificationReason: `Fake CLI simulated direct model response ("${returnedModel}"); simulated runs cannot certify a real upstream model.`,
-    };
-  }
-
-  return {
-    requestedModel,
-    returnedModel,
-    verifiedUpstreamModel: returnedModel,
-    expectedModelFamily: expectedFamily,
-    verificationStatus: "verified",
-    verificationReason: `Direct real CLI execution confirmed returned model "${returnedModel}".`,
-  };
-}
-
 function buildClaudeIsolationAssessment(
   profile: ExecutionProfile,
   enforcedFlags: readonly string[],
@@ -1309,6 +573,32 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         credentialCheck,
         isolationAssessment: {
           ...buildClaudeIsolationAssessment(profile, [], [msg]),
+          effectiveMode: "blocked",
+        },
+        unconfirmedExit: null,
+        issues,
+        offlineOnly: true,
+      };
+    }
+
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
+    if (!rolePolicyCheck.ok) {
+      issues.push({
+        code: rolePolicyCheck.issueCode,
+        severity: "error",
+        message: rolePolicyCheck.message,
+      });
+      return {
+        adapterName: "claude_code_cli",
+        executionMode: initialMode,
+        status: "blocked",
+        executablePath: null,
+        executableIdentity: null,
+        cliVersion: null,
+        capabilities,
+        credentialCheck,
+        isolationAssessment: {
+          ...buildClaudeIsolationAssessment(profile, [], [rolePolicyCheck.message]),
           effectiveMode: "blocked",
         },
         unconfirmedExit: null,
@@ -1750,66 +1040,18 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       executable: string,
       message: string,
       cancelled = false,
-    ): AdapterExecutionOutput => {
-      const safeMessage = redactText(message, runtimeSecrets);
-      return {
-      adapterName: "claude_code_cli",
-      executionMode,
-      source: "claude_code_cli",
-      isAi,
-      cliVersion,
-      processResult: {
-        summary: {
-          executable,
-          pid: null,
-          exitCode: null,
-          signal: null,
-          timedOut: false,
-          cancelled,
-          exitConfirmed: true,
-          outputTruncated: false,
-          durationMs: 0,
-          spawnErrorCode: null,
-        },
-        stdout: "",
-        stderr: safeMessage,
-      },
-      outcome,
-      textResponse: null,
-      textResponseSucceeded: false,
-      actorClaim: null,
-      permissionDenials: [],
-      modelVerification: {
-        requestedModel: profile.model.requestedModel,
-        returnedModel: null,
-        verifiedUpstreamModel: null,
-        expectedModelFamily: profile.model.expectedModelFamily,
-        verificationStatus: "unverified_missing_model",
-        verificationReason: safeMessage,
-      },
-      usage: {
-        cliLaunchCount: 0,
-        conversationTurns: null,
-        apiRequestCount: null,
-        inputTokens: null,
-        outputTokens: null,
-        cacheReadInputTokens: null,
-        cacheCreationInputTokens: null,
-        totalTokens: null,
-        source: "unknown",
-      },
-      cost: {
-        totalUsd: null,
-        currency: "USD",
-        source: "unknown",
-        costBasis: "unknown",
-        cliReportedUsd: null,
-        budgetCapUsd: profile.policy.maxBudgetUsd,
-        hardCapEnforced: false,
-      },
-      errorMessage: safeMessage,
-      };
-    };
+    ): AdapterExecutionOutput =>
+      buildUnlaunchedAdapterOutput({
+        adapterName: "claude_code_cli",
+        executionMode,
+        cliVersion,
+        profile,
+        outcome,
+        executable,
+        message,
+        runtimeSecrets,
+        cancelled,
+      });
 
     // Defense-in-depth authorization & cancellation gates inside adapter.
     if (input.signal?.aborted) {
@@ -1840,6 +1082,10 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         profile.tool.executable,
         "policy.maxCliLaunches does not permit launching a CLI process.",
       );
+    }
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
+    if (!rolePolicyCheck.ok) {
+      return buildUnlaunchedResult("failed", profile.tool.executable, rolePolicyCheck.message);
     }
     const disallowedTools = profile.policy.allowedTools.filter(
       (tool) => !FIXED_FIXTURE_ALLOWED_TOOLS.has(tool),

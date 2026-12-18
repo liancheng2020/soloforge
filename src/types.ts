@@ -1,6 +1,6 @@
 import path from "node:path";
 
-export const RUN_SOURCES = ["mock", "claude_code_cli"] as const;
+export const RUN_SOURCES = ["mock", "claude_code_cli", "codex_cli"] as const;
 export type RunSource = (typeof RUN_SOURCES)[number];
 
 export const EXECUTION_MODES = ["mock", "fake_cli", "real_cli", "legacy_unverified"] as const;
@@ -47,6 +47,25 @@ export const FAILURE_CODES = [
   "clean_replay_failed",
   "model_mismatch",
   "verifier_error",
+  "cross_model_unverified",
+  "same_model_not_independent",
+  "same_model_family_not_independent",
+  "stale_review_candidate_changed",
+  "reviewer_workspace_modified",
+  "invalid_review_output",
+  "programmatic_verification_failed",
+  "upstream_developer_blocked",
+  "upstream_developer_not_passed",
+  "candidate_evidence_mismatch",
+  "review_changes_requested",
+  "review_criteria_unverified",
+  "role_permission_violation",
+  "role_not_implemented",
+  "designer_workspace_modified",
+  "design_needs_clarification",
+  "design_not_ready",
+  "invalid_design_output",
+  "missing_acceptance_criteria",
 ] as const;
 export type FailureCode = (typeof FAILURE_CODES)[number];
 
@@ -99,6 +118,17 @@ const BLOCKED_FAILURE_CODES: ReadonlySet<FailureCode> = new Set<FailureCode>([
   "writer_busy",
   "writer_blocked_unconfirmed_exit",
   "exit_unconfirmed",
+  "cross_model_unverified",
+  "same_model_not_independent",
+  "same_model_family_not_independent",
+  "stale_review_candidate_changed",
+  "reviewer_workspace_modified",
+  "role_permission_violation",
+  "role_not_implemented",
+  "designer_workspace_modified",
+  "design_needs_clarification",
+  "design_not_ready",
+  "upstream_developer_blocked",
 ]);
 
 const FAILED_FAILURE_CODES: ReadonlySet<FailureCode> = new Set<FailureCode>([
@@ -117,6 +147,16 @@ const FAILED_FAILURE_CODES: ReadonlySet<FailureCode> = new Set<FailureCode>([
   "clean_replay_failed",
   "model_mismatch",
   "verifier_error",
+  "reviewer_workspace_modified",
+  "invalid_review_output",
+  "programmatic_verification_failed",
+  "upstream_developer_not_passed",
+  "candidate_evidence_mismatch",
+  "review_changes_requested",
+  "review_criteria_unverified",
+  "designer_workspace_modified",
+  "invalid_design_output",
+  "missing_acceptance_criteria",
 ]);
 
 export type MockScenario =
@@ -317,6 +357,15 @@ export interface VerificationStagesSummary {
   readonly cleanReplaySucceeded: boolean;
 }
 
+export interface CandidateArtifactSummary {
+  readonly diffSha256: string;
+  readonly candidateSnapshotSha256: string;
+  readonly allowedPaths: readonly string[];
+  readonly changedFiles: readonly string[];
+  readonly verifiedByCandidateAssertions: boolean;
+  readonly verifiedByCleanReplay: boolean;
+}
+
 export interface RunReportValidationConstraints {
   readonly allowedPaths?: readonly string[];
 }
@@ -339,6 +388,7 @@ export interface RunReport {
   readonly baselineAssertions: AssertionRunResult | null;
   readonly candidateAssertions: AssertionRunResult | null;
   readonly changes: WorkspaceDiffSummary | null;
+  readonly candidateArtifact?: CandidateArtifactSummary | null;
   readonly sanitizedError: string | null;
   readonly evidence: EvidencePaths;
   // V01-B1/B2 fields (required when schemaVersion === "v01-b.1" | "v01-b.2", omitted on historical v01-a.1 reports)
@@ -520,7 +570,7 @@ function isProcessExecutionSummary(value: unknown): value is ProcessExecutionSum
   return true;
 }
 
-function isAssertionCaseResult(value: unknown): value is AssertionCaseResult {
+export function isAssertionCaseResult(value: unknown): value is AssertionCaseResult {
   if (!isRecord(value)) {
     return false;
   }
@@ -533,7 +583,7 @@ function isAssertionCaseResult(value: unknown): value is AssertionCaseResult {
   );
 }
 
-function isAssertionRunResult(
+export function isAssertionRunResult(
   value: unknown,
   expectedPhase: AssertionPhase,
 ): value is AssertionRunResult {
@@ -585,7 +635,12 @@ function isAssertionRunResult(
 
   let countedPassed = 0;
   let countedFailed = 0;
+  const seenCaseNames = new Set<string>();
   for (const item of cases) {
+    if (seenCaseNames.has(item.name)) {
+      return false;
+    }
+    seenCaseNames.add(item.name);
     if (item.passed) {
       countedPassed += 1;
     } else {
@@ -923,6 +978,47 @@ function isIsolationReportSummary(value: unknown): value is IsolationReportSumma
   return true;
 }
 
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+export function isCandidateArtifactSummary(value: unknown): value is CandidateArtifactSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const diffSha256 = value["diffSha256"];
+  const candidateSnapshotSha256 = value["candidateSnapshotSha256"];
+  const allowedPaths = value["allowedPaths"];
+  const changedFiles = value["changedFiles"];
+  const verifiedByCandidateAssertions = value["verifiedByCandidateAssertions"];
+  const verifiedByCleanReplay = value["verifiedByCleanReplay"];
+  if (
+    !isSha256Hex(diffSha256) ||
+    !isSha256Hex(candidateSnapshotSha256) ||
+    !isStringArray(allowedPaths) ||
+    !isStringArray(changedFiles) ||
+    typeof verifiedByCandidateAssertions !== "boolean" ||
+    typeof verifiedByCleanReplay !== "boolean"
+  ) {
+    return false;
+  }
+  const allowedSet = new Set<string>();
+  for (const item of allowedPaths) {
+    if (!isSafeRelativePosixPath(item) || allowedSet.has(item)) {
+      return false;
+    }
+    allowedSet.add(item);
+  }
+  const changedSet = new Set<string>();
+  for (const item of changedFiles) {
+    if (!isSafeRelativePosixPath(item) || changedSet.has(item)) {
+      return false;
+    }
+    changedSet.add(item);
+  }
+  return true;
+}
+
 function isVerificationStagesSummary(value: unknown): value is VerificationStagesSummary {
   if (!isRecord(value)) {
     return false;
@@ -959,6 +1055,7 @@ export function isRunReport(
   const baselineAssertions = value["baselineAssertions"];
   const candidateAssertions = value["candidateAssertions"];
   const changes = value["changes"];
+  const candidateArtifact = value["candidateArtifact"];
   const sanitizedError = value["sanitizedError"];
   const evidence = value["evidence"];
 
@@ -1108,7 +1205,7 @@ export function isRunReport(
       }
     } else if (executionMode === "fake_cli") {
       if (
-        source !== "claude_code_cli" ||
+        (source !== "claude_code_cli" && source !== "codex_cli") ||
         isAi !== false ||
         model.verificationStatus === "verified" ||
         model.verifiedUpstreamModel !== null ||
@@ -1122,7 +1219,7 @@ export function isRunReport(
       }
     } else if (executionMode === "real_cli") {
       if (
-        source !== "claude_code_cli" ||
+        (source !== "claude_code_cli" && source !== "codex_cli") ||
         isAi !== true ||
         usage.source === "simulated_fake_cli" ||
         cost.source === "simulated_fake_cli" ||
@@ -1160,6 +1257,37 @@ export function isRunReport(
   }
   if (changes !== null && changes.diffPath !== evidence.diffPath) {
     return false;
+  }
+  if (candidateArtifact !== undefined && candidateArtifact !== null) {
+    if (!isCandidateArtifactSummary(candidateArtifact)) {
+      return false;
+    }
+    if (changes === null || evidence.diffPath === null) {
+      return false;
+    }
+    if (
+      candidateArtifact.allowedPaths.length !== changes.allowedPaths.length ||
+      !candidateArtifact.allowedPaths.every((p) => changes.allowedPaths.includes(p)) ||
+      candidateArtifact.changedFiles.length !== changes.changedFiles.length ||
+      !candidateArtifact.changedFiles.every((p) => changes.changedFiles.includes(p))
+    ) {
+      return false;
+    }
+    if (
+      candidateArtifact.verifiedByCandidateAssertions &&
+      (candidateAssertions === null ||
+        candidateAssertions.status !== "passed" ||
+        changes.changedFiles.length === 0)
+    ) {
+      return false;
+    }
+    if (
+      candidateArtifact.verifiedByCleanReplay &&
+      (!isAssertionRunResult(cleanReplayAssertions, "clean_replay") ||
+        cleanReplayAssertions.status !== "passed")
+    ) {
+      return false;
+    }
   }
   if (baselineAssertions === null && evidence.baselineVerifierPath !== null) {
     return false;
@@ -1259,4 +1387,1018 @@ export function isRunReport(
         sanitizedError.length > 0
       );
   }
+}
+
+export const REVIEW_SEVERITIES = ["critical", "high", "medium", "low", "info"] as const;
+export type ReviewSeverity = (typeof REVIEW_SEVERITIES)[number];
+
+export const REVIEW_VERDICTS = ["approve", "request_changes", "blocked"] as const;
+export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
+
+export const INDEPENDENCE_POLICIES = ["strict_cross_model", "independent_session"] as const;
+export type IndependencePolicy = (typeof INDEPENDENCE_POLICIES)[number];
+
+export const INDEPENDENCE_EFFECTIVE_LEVELS = [
+  "strict_cross_model_verified",
+  "independent_session_only",
+  "unverified",
+  "same_model_conflict",
+  "same_family_conflict",
+] as const;
+export type IndependenceEffectiveLevel = (typeof INDEPENDENCE_EFFECTIVE_LEVELS)[number];
+
+export const REVIEW_CRITERION_STATUSES = ["pass", "fail", "unverified"] as const;
+export type ReviewCriterionStatus = (typeof REVIEW_CRITERION_STATUSES)[number];
+
+export const NUMBERED_CRITERION_ID_PATTERN = /^[A-Z]{2,10}-[1-9]\d*$/;
+
+export function isValidAcceptanceCriterionId(value: string): boolean {
+  return NUMBERED_CRITERION_ID_PATTERN.test(value.trim());
+}
+
+export interface NumberedAcceptanceCriterion {
+  readonly id: string;
+  readonly description: string;
+  readonly verificationMethod?: string;
+}
+
+export interface ReviewCriterionResult {
+  readonly criterionId: string;
+  readonly status: ReviewCriterionStatus;
+  readonly evidence: string;
+}
+
+export interface StructuredReviewFinding {
+  readonly severity: ReviewSeverity;
+  readonly filePath: string | null;
+  readonly line: number | null;
+  readonly description: string;
+  readonly reproductionBasis: string;
+  readonly recommendation: string;
+}
+
+export interface StructuredReviewOutput {
+  readonly verdict: ReviewVerdict;
+  readonly summary: string;
+  readonly findings: readonly StructuredReviewFinding[];
+  readonly unverifiedItems: readonly string[];
+  readonly checkedCriteria: readonly string[];
+  readonly criteriaResults: readonly ReviewCriterionResult[];
+}
+
+export interface RoleParticipantSummary {
+  readonly role: AgentRole;
+  readonly runId: string;
+  readonly adapterName: AdapterName;
+  readonly cliVersion: string | null;
+  readonly executionMode: ExecutionMode;
+  readonly isAi: boolean;
+  readonly connectionName: string | null;
+  readonly connectionProvider: string | null;
+  readonly model: ModelVerificationSummary;
+  readonly canonicalModelFamily: string | null;
+  readonly usage: UsageSummary;
+  readonly cost: CostSummary;
+  readonly durationMs: number;
+}
+
+export interface CrossModelIndependenceReport {
+  readonly policy: IndependencePolicy;
+  readonly passed: boolean;
+  readonly effectiveLevel: IndependenceEffectiveLevel;
+  readonly failureCode:
+    | "same_model_not_independent"
+    | "same_model_family_not_independent"
+    | "cross_model_unverified"
+    | null;
+  readonly differentTools: boolean;
+  readonly differentSessions: boolean;
+  readonly differentModels: boolean | null;
+  readonly differentModelFamilies: boolean | null;
+  readonly developerModelVerified: boolean;
+  readonly reviewerModelVerified: boolean;
+  readonly developerCanonicalFamily: string | null;
+  readonly reviewerCanonicalFamily: string | null;
+  readonly autoDowngraded: false;
+  readonly reason: string;
+}
+
+export interface ReviewerReadOnlyCheckSummary {
+  readonly enforced: boolean;
+  readonly readOnlyIntact: boolean;
+  readonly changedFiles: readonly string[];
+  readonly addedFiles: readonly string[];
+  readonly modifiedFiles: readonly string[];
+  readonly deletedFiles: readonly string[];
+  readonly symlinkViolations: readonly string[];
+}
+
+export interface CrossReviewEvidencePaths {
+  readonly reviewDir: string;
+  readonly reportPath: string;
+  readonly reviewerStdoutPath: string | null;
+  readonly reviewerStderrPath: string | null;
+  readonly reviewerPromptPath: string | null;
+  readonly developerReportPath: string | null;
+  readonly candidateDiffPath: string | null;
+}
+
+export const CANDIDATE_DIGEST_VERSIONS = ["v1-legacy", "v2-canonical-json"] as const;
+export type CandidateDigestVersion = (typeof CANDIDATE_DIGEST_VERSIONS)[number];
+
+export function isCandidateDigestVersion(value: unknown): value is CandidateDigestVersion {
+  return (
+    typeof value === "string" &&
+    (CANDIDATE_DIGEST_VERSIONS as readonly string[]).includes(value)
+  );
+}
+
+export interface CrossReviewReport {
+  readonly schemaVersion: "v01-c.1";
+  readonly reviewId: string;
+  readonly developerRunId: string;
+  readonly developerStatus?: RunStatus;
+  readonly developerFailureCode?: FailureCode | null;
+  readonly deliveryEligible?: boolean;
+  readonly frozenDesignId?: string | null;
+  readonly frozenRequirementSummary?: string;
+  readonly frozenAcceptanceCriteria?: readonly NumberedAcceptanceCriterion[];
+  readonly candidateDigestVersion?: CandidateDigestVersion;
+  readonly candidateDigest: string;
+  readonly status: RunStatus;
+  readonly failureCode: FailureCode | null;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  readonly isolationNotice: string;
+  readonly workspaceMode: "disposable_temp_fixture";
+  readonly programmaticVerificationPassed: boolean;
+  readonly orchestratorDecision: string;
+  readonly developer: RoleParticipantSummary;
+  readonly reviewer: RoleParticipantSummary;
+  readonly reviewerExecution: ProcessExecutionSummary | null;
+  readonly reviewerIsolation: IsolationReportSummary;
+  readonly readOnlyCheck: ReviewerReadOnlyCheckSummary | null;
+  readonly independence: CrossModelIndependenceReport;
+  readonly review: StructuredReviewOutput | null;
+  readonly permissionDenials: readonly string[];
+  readonly sanitizedError: string | null;
+  readonly evidence: CrossReviewEvidencePaths;
+}
+
+export function isReviewSeverity(value: unknown): value is ReviewSeverity {
+  return typeof value === "string" && (REVIEW_SEVERITIES as readonly string[]).includes(value);
+}
+
+export function isReviewVerdict(value: unknown): value is ReviewVerdict {
+  return typeof value === "string" && (REVIEW_VERDICTS as readonly string[]).includes(value);
+}
+
+export function isIndependencePolicy(value: unknown): value is IndependencePolicy {
+  return typeof value === "string" && (INDEPENDENCE_POLICIES as readonly string[]).includes(value);
+}
+
+export function isIndependenceEffectiveLevel(value: unknown): value is IndependenceEffectiveLevel {
+  return (
+    typeof value === "string" &&
+    (INDEPENDENCE_EFFECTIVE_LEVELS as readonly string[]).includes(value)
+  );
+}
+
+export function isStructuredReviewFinding(value: unknown): value is StructuredReviewFinding {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const severity = value["severity"];
+  const filePath = value["filePath"];
+  const line = value["line"];
+  const description = value["description"];
+  const reproductionBasis = value["reproductionBasis"];
+  const recommendation = value["recommendation"];
+  return (
+    isReviewSeverity(severity) &&
+    isNullableNonEmptyString(filePath) &&
+    (line === null || (typeof line === "number" && Number.isInteger(line) && line >= 1)) &&
+    isNonEmptyString(description) &&
+    isNonEmptyString(reproductionBasis) &&
+    isNonEmptyString(recommendation)
+  );
+}
+
+export function isReviewCriterionStatus(value: unknown): value is ReviewCriterionStatus {
+  return (
+    typeof value === "string" &&
+    (REVIEW_CRITERION_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isNumberedAcceptanceCriterion(value: unknown): value is NumberedAcceptanceCriterion {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const id = value["id"];
+  const description = value["description"];
+  const verificationMethod = value["verificationMethod"];
+  if (!isNonEmptyString(id) || !isValidAcceptanceCriterionId(id) || !isNonEmptyString(description)) {
+    return false;
+  }
+  if (verificationMethod !== undefined && !isNonEmptyString(verificationMethod)) {
+    return false;
+  }
+  return true;
+}
+
+export function isReviewCriterionResult(value: unknown): value is ReviewCriterionResult {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    isNonEmptyString(value["criterionId"]) &&
+    isValidAcceptanceCriterionId(value["criterionId"]) &&
+    isReviewCriterionStatus(value["status"]) &&
+    isNonEmptyString(value["evidence"])
+  );
+}
+
+export function isStructuredReviewOutput(value: unknown): value is StructuredReviewOutput {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const verdict = value["verdict"];
+  const summary = value["summary"];
+  const findings = value["findings"];
+  const unverifiedItems = value["unverifiedItems"];
+  const checkedCriteria = value["checkedCriteria"];
+  const criteriaResults = value["criteriaResults"];
+  if (
+    !isReviewVerdict(verdict) ||
+    !isNonEmptyString(summary) ||
+    !Array.isArray(findings) ||
+    !findings.every(isStructuredReviewFinding) ||
+    !isStringArray(unverifiedItems) ||
+    !unverifiedItems.every(isNonEmptyString) ||
+    !isStringArray(checkedCriteria) ||
+    !checkedCriteria.every(isNonEmptyString) ||
+    checkedCriteria.length === 0 ||
+    !Array.isArray(criteriaResults) ||
+    criteriaResults.length === 0 ||
+    !criteriaResults.every(isReviewCriterionResult)
+  ) {
+    return false;
+  }
+  const seenCriteriaIds = new Set<string>();
+  for (const item of criteriaResults) {
+    const normalized = item.criterionId.trim().toUpperCase();
+    if (seenCriteriaIds.has(normalized)) {
+      return false;
+    }
+    seenCriteriaIds.add(normalized);
+  }
+  return true;
+}
+
+function isRoleParticipantSummary(value: unknown): value is RoleParticipantSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const role = value["role"];
+  const runId = value["runId"];
+  const adapterName = value["adapterName"];
+  const cliVersion = value["cliVersion"];
+  const executionMode = value["executionMode"];
+  const isAi = value["isAi"];
+  const connectionName = value["connectionName"];
+  const connectionProvider = value["connectionProvider"];
+  const model = value["model"];
+  const canonicalModelFamily = value["canonicalModelFamily"];
+  const usage = value["usage"];
+  const cost = value["cost"];
+  const durationMs = value["durationMs"];
+  if (
+    !isAgentRole(role) ||
+    !isSafeRunId(runId) ||
+    !isRunSource(adapterName) ||
+    !isNullableNonEmptyString(cliVersion) ||
+    !isExecutionMode(executionMode) ||
+    typeof isAi !== "boolean" ||
+    !isNullableNonEmptyString(connectionName) ||
+    !isNullableNonEmptyString(connectionProvider) ||
+    !isModelVerificationSummary(model) ||
+    !isNullableNonEmptyString(canonicalModelFamily) ||
+    !isUsageSummary(usage) ||
+    !isCostSummary(cost) ||
+    !isNonNegativeFiniteNumber(durationMs)
+  ) {
+    return false;
+  }
+  // Enforce strict executionMode / source / isAi / model / usage / cost consistency.
+  if (executionMode === "mock") {
+    if (
+      adapterName !== "mock" ||
+      isAi !== false ||
+      model.verificationStatus !== "not_applicable" ||
+      model.verifiedUpstreamModel !== null ||
+      usage.source !== "not_applicable" ||
+      cost.source !== "not_applicable" ||
+      (cost.costBasis !== undefined && cost.costBasis !== "not_applicable")
+    ) {
+      return false;
+    }
+  } else if (executionMode === "fake_cli") {
+    if (
+      (adapterName !== "claude_code_cli" && adapterName !== "codex_cli") ||
+      isAi !== false ||
+      model.verificationStatus === "verified" ||
+      model.verificationStatus === "not_applicable" ||
+      model.verificationStatus === "legacy_unverified" ||
+      model.verifiedUpstreamModel !== null ||
+      usage.source === "cli_reported" ||
+      usage.source === "not_applicable" ||
+      usage.source === "legacy_unverified" ||
+      cost.source === "cli_reported" ||
+      cost.source === "not_applicable" ||
+      cost.source === "legacy_unverified" ||
+      (cost.costBasis !== undefined &&
+        cost.costBasis !== "simulated" &&
+        cost.costBasis !== "unknown")
+    ) {
+      return false;
+    }
+  } else if (executionMode === "real_cli") {
+    if (
+      (adapterName !== "claude_code_cli" && adapterName !== "codex_cli") ||
+      isAi !== true ||
+      model.verificationStatus === "simulated_unverified" ||
+      model.verificationStatus === "not_applicable" ||
+      model.verificationStatus === "legacy_unverified" ||
+      usage.source === "simulated_fake_cli" ||
+      usage.source === "not_applicable" ||
+      usage.source === "legacy_unverified" ||
+      cost.source === "simulated_fake_cli" ||
+      cost.source === "not_applicable" ||
+      cost.source === "legacy_unverified" ||
+      cost.costBasis === "simulated" ||
+      cost.costBasis === "not_applicable" ||
+      cost.costBasis === "legacy_unverified"
+    ) {
+      return false;
+    }
+  } else {
+    // executionMode === "legacy_unverified"
+    if (
+      isAi !== false ||
+      model.verificationStatus !== "legacy_unverified" ||
+      model.verifiedUpstreamModel !== null ||
+      usage.source !== "legacy_unverified" ||
+      cost.source !== "legacy_unverified"
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isCrossModelIndependenceReport(value: unknown): value is CrossModelIndependenceReport {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const fc = value["failureCode"];
+  const validFailureCode =
+    fc === null ||
+    fc === "same_model_not_independent" ||
+    fc === "same_model_family_not_independent" ||
+    fc === "cross_model_unverified";
+  return (
+    isIndependencePolicy(value["policy"]) &&
+    typeof value["passed"] === "boolean" &&
+    isIndependenceEffectiveLevel(value["effectiveLevel"]) &&
+    validFailureCode &&
+    typeof value["differentTools"] === "boolean" &&
+    typeof value["differentSessions"] === "boolean" &&
+    (value["differentModels"] === null || typeof value["differentModels"] === "boolean") &&
+    (value["differentModelFamilies"] === null ||
+      typeof value["differentModelFamilies"] === "boolean") &&
+    typeof value["developerModelVerified"] === "boolean" &&
+    typeof value["reviewerModelVerified"] === "boolean" &&
+    isNullableNonEmptyString(value["developerCanonicalFamily"]) &&
+    isNullableNonEmptyString(value["reviewerCanonicalFamily"]) &&
+    value["autoDowngraded"] === false &&
+    isNonEmptyString(value["reason"])
+  );
+}
+
+function isReviewerReadOnlyCheckSummary(value: unknown): value is ReviewerReadOnlyCheckSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const readOnlyIntact = value["readOnlyIntact"];
+  const changedFiles = value["changedFiles"];
+  const addedFiles = value["addedFiles"];
+  const modifiedFiles = value["modifiedFiles"];
+  const deletedFiles = value["deletedFiles"];
+  const symlinkViolations = value["symlinkViolations"];
+  if (
+    typeof value["enforced"] !== "boolean" ||
+    typeof readOnlyIntact !== "boolean" ||
+    !isStringArray(changedFiles) ||
+    !isStringArray(addedFiles) ||
+    !isStringArray(modifiedFiles) ||
+    !isStringArray(deletedFiles) ||
+    !isStringArray(symlinkViolations)
+  ) {
+    return false;
+  }
+  if (readOnlyIntact && (changedFiles.length > 0 || symlinkViolations.length > 0)) {
+    return false;
+  }
+  return true;
+}
+
+function isCrossReviewEvidencePaths(
+  value: unknown,
+  reviewId: string,
+): value is CrossReviewEvidencePaths {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const reportPath = value["reportPath"];
+  const reviewerStdoutPath = value["reviewerStdoutPath"];
+  const reviewerStderrPath = value["reviewerStderrPath"];
+  const reviewerPromptPath = value["reviewerPromptPath"];
+  const developerReportPath = value["developerReportPath"];
+  const candidateDiffPath = value["candidateDiffPath"];
+  if (
+    value["reviewDir"] !== reviewId ||
+    typeof reportPath !== "string" ||
+    !isSafeEvidenceFilePath(reviewId, reportPath) ||
+    !isNullableSafeEvidenceFilePath(reviewId, reviewerStdoutPath) ||
+    !isNullableSafeEvidenceFilePath(reviewId, reviewerStderrPath) ||
+    !isNullableSafeEvidenceFilePath(reviewId, reviewerPromptPath) ||
+    (developerReportPath !== null &&
+      (typeof developerReportPath !== "string" || !isSafeRelativePosixPath(developerReportPath))) ||
+    (candidateDiffPath !== null &&
+      (typeof candidateDiffPath !== "string" || !isSafeRelativePosixPath(candidateDiffPath)))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isCrossReviewReport(value: unknown): value is CrossReviewReport {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const schemaVersion = value["schemaVersion"];
+  const reviewId = value["reviewId"];
+  const developerRunId = value["developerRunId"];
+  const candidateDigest = value["candidateDigest"];
+  const status = value["status"];
+  const failureCode = value["failureCode"];
+  const startedAt = value["startedAt"];
+  const finishedAt = value["finishedAt"];
+  const durationMs = value["durationMs"];
+  const isolationNotice = value["isolationNotice"];
+  const workspaceMode = value["workspaceMode"];
+  const programmaticVerificationPassed = value["programmaticVerificationPassed"];
+  const orchestratorDecision = value["orchestratorDecision"];
+  const developer = value["developer"];
+  const reviewer = value["reviewer"];
+  const reviewerExecution = value["reviewerExecution"];
+  const reviewerIsolation = value["reviewerIsolation"];
+  const readOnlyCheck = value["readOnlyCheck"];
+  const independence = value["independence"];
+  const review = value["review"];
+  const permissionDenials = value["permissionDenials"];
+  const sanitizedError = value["sanitizedError"];
+  const evidence = value["evidence"];
+
+  if (
+    schemaVersion !== "v01-c.1" ||
+    !isSafeRunId(reviewId) ||
+    !isSafeRunId(developerRunId) ||
+    typeof candidateDigest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(candidateDigest) ||
+    !isRunStatus(status) ||
+    (failureCode !== null && !isFailureCode(failureCode)) ||
+    !isValidIsoTimestamp(startedAt) ||
+    !isValidIsoTimestamp(finishedAt) ||
+    Date.parse(finishedAt) < Date.parse(startedAt) ||
+    !isNonNegativeFiniteNumber(durationMs) ||
+    !isNonEmptyString(isolationNotice) ||
+    workspaceMode !== "disposable_temp_fixture" ||
+    typeof programmaticVerificationPassed !== "boolean" ||
+    !isNonEmptyString(orchestratorDecision) ||
+    !isRoleParticipantSummary(developer) ||
+    !isRoleParticipantSummary(reviewer) ||
+    (reviewerExecution !== null && !isProcessExecutionSummary(reviewerExecution)) ||
+    !isIsolationReportSummary(reviewerIsolation) ||
+    (readOnlyCheck !== null && !isReviewerReadOnlyCheckSummary(readOnlyCheck)) ||
+    !isCrossModelIndependenceReport(independence) ||
+    (review !== null && !isStructuredReviewOutput(review)) ||
+    !isStringArray(permissionDenials) ||
+    (sanitizedError !== null && typeof sanitizedError !== "string") ||
+    !isCrossReviewEvidencePaths(evidence, reviewId)
+  ) {
+    return false;
+  }
+
+  const developerStatus = value["developerStatus"];
+  if (developerStatus !== undefined && !isRunStatus(developerStatus)) {
+    return false;
+  }
+
+  const developerFailureCode = value["developerFailureCode"];
+  if (
+    developerFailureCode !== undefined &&
+    developerFailureCode !== null &&
+    !isFailureCode(developerFailureCode)
+  ) {
+    return false;
+  }
+  if (developerStatus === "passed" && developerFailureCode !== undefined && developerFailureCode !== null) {
+    return false;
+  }
+  if (developerStatus !== undefined && developerStatus !== "passed" && developerFailureCode === null) {
+    return false;
+  }
+
+  const deliveryEligible = value["deliveryEligible"];
+  if (deliveryEligible !== undefined && typeof deliveryEligible !== "boolean") {
+    return false;
+  }
+
+  const candidateDigestVersion = value["candidateDigestVersion"];
+  if (candidateDigestVersion !== undefined && !isCandidateDigestVersion(candidateDigestVersion)) {
+    return false;
+  }
+
+  const frozenDesignId = value["frozenDesignId"];
+  if (
+    frozenDesignId !== undefined &&
+    frozenDesignId !== null &&
+    !isSafeRunId(frozenDesignId)
+  ) {
+    return false;
+  }
+
+  const frozenRequirementSummary = value["frozenRequirementSummary"];
+  if (frozenRequirementSummary !== undefined && !isNonEmptyString(frozenRequirementSummary)) {
+    return false;
+  }
+
+  const frozenAcceptanceCriteria = value["frozenAcceptanceCriteria"];
+  let expectedCriteriaExact: Map<string, string> | null = null;
+  if (frozenAcceptanceCriteria !== undefined) {
+    if (
+      !Array.isArray(frozenAcceptanceCriteria) ||
+      frozenAcceptanceCriteria.length === 0 ||
+      !frozenAcceptanceCriteria.every(isNumberedAcceptanceCriterion)
+    ) {
+      return false;
+    }
+    const exactMap = new Map<string, string>();
+    for (const item of frozenAcceptanceCriteria) {
+      const trimmedId = item.id.trim();
+      const normalized = trimmedId.toUpperCase();
+      if (exactMap.has(normalized)) {
+        return false;
+      }
+      exactMap.set(normalized, trimmedId);
+    }
+    expectedCriteriaExact = exactMap;
+  }
+
+  // Prevent partial stripping of frozen requirement / acceptance criteria on passed reports.
+  if (
+    status === "passed" &&
+    (frozenRequirementSummary !== undefined) !== (expectedCriteriaExact !== null)
+  ) {
+    return false;
+  }
+
+  const isCurrentVersionReport =
+    candidateDigestVersion === "v2-canonical-json" || deliveryEligible === true;
+
+  // Participant role & runId consistency.
+  if (
+    developer.role !== "developer" ||
+    reviewer.role !== "reviewer" ||
+    developer.runId !== developerRunId ||
+    reviewer.runId !== reviewId
+  ) {
+    return false;
+  }
+
+  // Independence report consistency against developer & reviewer participants.
+  const devRealVerified =
+    developer.executionMode === "real_cli" &&
+    developer.isAi === true &&
+    developer.model.verificationStatus === "verified" &&
+    developer.model.verifiedUpstreamModel !== null;
+  const revRealVerified =
+    reviewer.executionMode === "real_cli" &&
+    reviewer.isAi === true &&
+    reviewer.model.verificationStatus === "verified" &&
+    reviewer.model.verifiedUpstreamModel !== null;
+  if (
+    independence.differentTools !== (developer.adapterName !== reviewer.adapterName) ||
+    independence.differentSessions !== (developer.runId !== reviewer.runId) ||
+    (independence.developerModelVerified && !devRealVerified) ||
+    (independence.reviewerModelVerified && !revRealVerified)
+  ) {
+    return false;
+  }
+  if (
+    developer.canonicalModelFamily !== null &&
+    independence.developerCanonicalFamily !== developer.canonicalModelFamily
+  ) {
+    return false;
+  }
+  if (
+    reviewer.canonicalModelFamily !== null &&
+    independence.reviewerCanonicalFamily !== reviewer.canonicalModelFamily
+  ) {
+    return false;
+  }
+  if (
+    independence.developerCanonicalFamily !== null &&
+    independence.reviewerCanonicalFamily !== null
+  ) {
+    const familiesDistinct =
+      independence.developerCanonicalFamily.trim().toLowerCase() !==
+      independence.reviewerCanonicalFamily.trim().toLowerCase();
+    if (independence.differentModelFamilies !== familiesDistinct) {
+      return false;
+    }
+  }
+  if (
+    developer.model.verifiedUpstreamModel !== null &&
+    reviewer.model.verifiedUpstreamModel !== null &&
+    developer.model.verifiedUpstreamModel.trim().toLowerCase() ===
+      reviewer.model.verifiedUpstreamModel.trim().toLowerCase() &&
+    independence.differentModels !== false
+  ) {
+    return false;
+  }
+  if (independence.passed) {
+    if (
+      independence.failureCode !== null ||
+      !independence.differentSessions ||
+      developer.model.verificationStatus === "alias_mismatch" ||
+      reviewer.model.verificationStatus === "alias_mismatch"
+    ) {
+      return false;
+    }
+    if (
+      independence.policy === "strict_cross_model" ||
+      independence.effectiveLevel === "strict_cross_model_verified"
+    ) {
+      if (
+        independence.effectiveLevel !== "strict_cross_model_verified" ||
+        !independence.developerModelVerified ||
+        !independence.reviewerModelVerified ||
+        independence.differentModels !== true ||
+        independence.differentModelFamilies !== true ||
+        independence.developerCanonicalFamily === null ||
+        independence.reviewerCanonicalFamily === null ||
+        independence.developerCanonicalFamily.trim().toLowerCase() ===
+          independence.reviewerCanonicalFamily.trim().toLowerCase()
+      ) {
+        return false;
+      }
+    } else if (independence.effectiveLevel !== "independent_session_only") {
+      return false;
+    }
+  } else {
+    if (
+      independence.failureCode === null ||
+      independence.effectiveLevel === "strict_cross_model_verified" ||
+      independence.effectiveLevel === "independent_session_only"
+    ) {
+      return false;
+    }
+  }
+
+  if (status === "passed") {
+    if (
+      failureCode !== null ||
+      sanitizedError !== null ||
+      !programmaticVerificationPassed ||
+      (developerStatus !== undefined && developerStatus !== "passed") ||
+      (developerFailureCode !== undefined && developerFailureCode !== null) ||
+      (deliveryEligible !== undefined && deliveryEligible !== true) ||
+      reviewerExecution === null ||
+      reviewerExecution.exitCode !== 0 ||
+      !reviewerExecution.exitConfirmed ||
+      reviewerExecution.timedOut ||
+      reviewerExecution.cancelled ||
+      reviewerIsolation.effectiveMode === "blocked" ||
+      readOnlyCheck === null ||
+      !readOnlyCheck.readOnlyIntact ||
+      !independence.passed ||
+      developer.model.verificationStatus === "alias_mismatch" ||
+      reviewer.model.verificationStatus === "alias_mismatch" ||
+      review === null ||
+      review.verdict !== "approve" ||
+      review.findings.some(
+        (finding) => finding.severity === "critical" || finding.severity === "high",
+      ) ||
+      review.criteriaResults.length === 0 ||
+      !review.criteriaResults.every((item) => item.status === "pass") ||
+      permissionDenials.length > 0
+    ) {
+      return false;
+    }
+    if (isCurrentVersionReport) {
+      if (
+        candidateDigestVersion !== "v2-canonical-json" ||
+        developerStatus !== "passed" ||
+        developerFailureCode !== null ||
+        deliveryEligible !== true ||
+        frozenRequirementSummary === undefined ||
+        expectedCriteriaExact === null
+      ) {
+        return false;
+      }
+    }
+    if (expectedCriteriaExact !== null) {
+      if (review.criteriaResults.length !== expectedCriteriaExact.size) {
+        return false;
+      }
+      for (const item of review.criteriaResults) {
+        const trimmedId = item.criterionId.trim();
+        if (expectedCriteriaExact.get(trimmedId.toUpperCase()) !== trimmedId) {
+          return false;
+        }
+      }
+    }
+  } else {
+    if (deliveryEligible === true) {
+      return false;
+    }
+    if (status === "timed_out") {
+      return failureCode === "timed_out" && isNonEmptyString(sanitizedError);
+    } else if (status === "cancelled") {
+      return failureCode === "cancelled" && isNonEmptyString(sanitizedError);
+    } else if (status === "blocked") {
+      return (
+        failureCode !== null &&
+        BLOCKED_FAILURE_CODES.has(failureCode) &&
+        isNonEmptyString(sanitizedError)
+      );
+    } else if (status === "failed") {
+      return (
+        failureCode !== null &&
+        FAILED_FAILURE_CODES.has(failureCode) &&
+        isNonEmptyString(sanitizedError)
+      );
+    }
+  }
+
+  return true;
+}
+
+export const DESIGN_OUTPUT_STATUSES = ["ready", "needs_clarification"] as const;
+export type DesignOutputStatus = (typeof DESIGN_OUTPUT_STATUSES)[number];
+
+export const DESIGN_READINESS_STATES = ["ready", "needs_clarification", "not_ready"] as const;
+export type DesignReadinessState = (typeof DESIGN_READINESS_STATES)[number];
+
+export interface StructuredDesignOutput {
+  readonly status: DesignOutputStatus;
+  readonly requirementSummary: string;
+  readonly technicalPlan: string;
+  readonly modificationScope: readonly string[];
+  readonly nonGoals: readonly string[];
+  readonly risks: readonly string[];
+  readonly openQuestions: readonly string[];
+  readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
+}
+
+export interface DesignEvidencePaths {
+  readonly designDir: string;
+  readonly reportPath: string;
+  readonly designerStdoutPath: string | null;
+  readonly designerStderrPath: string | null;
+  readonly designerPromptPath: string | null;
+}
+
+export interface DesignReport {
+  readonly schemaVersion: "v01-c.1";
+  readonly designId: string;
+  readonly status: RunStatus;
+  readonly designReadiness: DesignReadinessState;
+  readonly failureCode: FailureCode | null;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  readonly isolationNotice: string;
+  readonly workspaceMode: "disposable_temp_fixture";
+  readonly requirement: string;
+  readonly projectGuidelines: string;
+  readonly baselineFiles: readonly string[];
+  readonly orchestratorDecision: string;
+  readonly designer: RoleParticipantSummary;
+  readonly designerExecution: ProcessExecutionSummary | null;
+  readonly designerIsolation: IsolationReportSummary;
+  readonly readOnlyCheck: ReviewerReadOnlyCheckSummary | null;
+  readonly design: StructuredDesignOutput | null;
+  readonly permissionDenials: readonly string[];
+  readonly sanitizedError: string | null;
+  readonly evidence: DesignEvidencePaths;
+}
+
+export function isDesignOutputStatus(value: unknown): value is DesignOutputStatus {
+  return (
+    typeof value === "string" &&
+    (DESIGN_OUTPUT_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isDesignReadinessState(value: unknown): value is DesignReadinessState {
+  return (
+    typeof value === "string" &&
+    (DESIGN_READINESS_STATES as readonly string[]).includes(value)
+  );
+}
+
+export function isStructuredDesignOutput(value: unknown): value is StructuredDesignOutput {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const status = value["status"];
+  const requirementSummary = value["requirementSummary"];
+  const technicalPlan = value["technicalPlan"];
+  const modificationScope = value["modificationScope"];
+  const nonGoals = value["nonGoals"];
+  const risks = value["risks"];
+  const openQuestions = value["openQuestions"];
+  const acceptanceCriteria = value["acceptanceCriteria"];
+  if (
+    !isDesignOutputStatus(status) ||
+    !isNonEmptyString(requirementSummary) ||
+    !isNonEmptyString(technicalPlan) ||
+    !isStringArray(modificationScope) ||
+    !modificationScope.every(isNonEmptyString) ||
+    !isStringArray(nonGoals) ||
+    !nonGoals.every(isNonEmptyString) ||
+    !isStringArray(risks) ||
+    !risks.every(isNonEmptyString) ||
+    !isStringArray(openQuestions) ||
+    !openQuestions.every(isNonEmptyString) ||
+    !Array.isArray(acceptanceCriteria) ||
+    !acceptanceCriteria.every(isNumberedAcceptanceCriterion)
+  ) {
+    return false;
+  }
+  // Reject duplicate acceptance criterion IDs.
+  const seenIds = new Set<string>();
+  for (const item of acceptanceCriteria) {
+    const normalizedId = item.id.trim().toLowerCase();
+    if (seenIds.has(normalizedId)) {
+      return false;
+    }
+    seenIds.add(normalizedId);
+  }
+  return true;
+}
+
+function isDesignEvidencePaths(
+  value: unknown,
+  designId: string,
+): value is DesignEvidencePaths {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const reportPath = value["reportPath"];
+  const designerStdoutPath = value["designerStdoutPath"];
+  const designerStderrPath = value["designerStderrPath"];
+  const designerPromptPath = value["designerPromptPath"];
+  return (
+    value["designDir"] === designId &&
+    typeof reportPath === "string" &&
+    isSafeEvidenceFilePath(designId, reportPath) &&
+    isNullableSafeEvidenceFilePath(designId, designerStdoutPath) &&
+    isNullableSafeEvidenceFilePath(designId, designerStderrPath) &&
+    isNullableSafeEvidenceFilePath(designId, designerPromptPath)
+  );
+}
+
+export function isDesignReport(value: unknown): value is DesignReport {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const schemaVersion = value["schemaVersion"];
+  const designId = value["designId"];
+  const status = value["status"];
+  const designReadiness = value["designReadiness"];
+  const failureCode = value["failureCode"];
+  const startedAt = value["startedAt"];
+  const finishedAt = value["finishedAt"];
+  const durationMs = value["durationMs"];
+  const isolationNotice = value["isolationNotice"];
+  const workspaceMode = value["workspaceMode"];
+  const requirement = value["requirement"];
+  const projectGuidelines = value["projectGuidelines"];
+  const baselineFiles = value["baselineFiles"];
+  const orchestratorDecision = value["orchestratorDecision"];
+  const designer = value["designer"];
+  const designerExecution = value["designerExecution"];
+  const designerIsolation = value["designerIsolation"];
+  const readOnlyCheck = value["readOnlyCheck"];
+  const design = value["design"];
+  const permissionDenials = value["permissionDenials"];
+  const sanitizedError = value["sanitizedError"];
+  const evidence = value["evidence"];
+
+  if (
+    schemaVersion !== "v01-c.1" ||
+    !isSafeRunId(designId) ||
+    !isRunStatus(status) ||
+    !isDesignReadinessState(designReadiness) ||
+    (failureCode !== null && !isFailureCode(failureCode)) ||
+    !isValidIsoTimestamp(startedAt) ||
+    !isValidIsoTimestamp(finishedAt) ||
+    Date.parse(finishedAt) < Date.parse(startedAt) ||
+    !isNonNegativeFiniteNumber(durationMs) ||
+    !isNonEmptyString(isolationNotice) ||
+    workspaceMode !== "disposable_temp_fixture" ||
+    !isNonEmptyString(requirement) ||
+    typeof projectGuidelines !== "string" ||
+    !isStringArray(baselineFiles) ||
+    !isNonEmptyString(orchestratorDecision) ||
+    !isRoleParticipantSummary(designer) ||
+    designer.role !== "designer" ||
+    designer.runId !== designId ||
+    (designerExecution !== null && !isProcessExecutionSummary(designerExecution)) ||
+    !isIsolationReportSummary(designerIsolation) ||
+    (readOnlyCheck !== null && !isReviewerReadOnlyCheckSummary(readOnlyCheck)) ||
+    (design !== null && !isStructuredDesignOutput(design)) ||
+    !isStringArray(permissionDenials) ||
+    (sanitizedError !== null && typeof sanitizedError !== "string") ||
+    !isDesignEvidencePaths(evidence, designId)
+  ) {
+    return false;
+  }
+
+  if (status === "passed") {
+    if (
+      designReadiness !== "ready" ||
+      failureCode !== null ||
+      sanitizedError !== null ||
+      designer.model.verificationStatus === "alias_mismatch" ||
+      designerExecution === null ||
+      designerExecution.exitCode !== 0 ||
+      !designerExecution.exitConfirmed ||
+      designerExecution.timedOut ||
+      designerExecution.cancelled ||
+      designerIsolation.effectiveMode === "blocked" ||
+      readOnlyCheck === null ||
+      !readOnlyCheck.readOnlyIntact ||
+      design === null ||
+      design.status !== "ready" ||
+      design.openQuestions.length > 0 ||
+      design.acceptanceCriteria.length === 0 ||
+      permissionDenials.length > 0
+    ) {
+      return false;
+    }
+  } else if (status === "timed_out") {
+    return (
+      designReadiness === "not_ready" &&
+      failureCode === "timed_out" &&
+      isNonEmptyString(sanitizedError)
+    );
+  } else if (status === "cancelled") {
+    return (
+      designReadiness === "not_ready" &&
+      failureCode === "cancelled" &&
+      isNonEmptyString(sanitizedError)
+    );
+  } else if (status === "blocked") {
+    if (
+      failureCode === null ||
+      !BLOCKED_FAILURE_CODES.has(failureCode) ||
+      !isNonEmptyString(sanitizedError)
+    ) {
+      return false;
+    }
+    if (failureCode === "design_needs_clarification") {
+      return (
+        designReadiness === "needs_clarification" &&
+        design !== null &&
+        design.openQuestions.length > 0
+      );
+    }
+    return designReadiness === "not_ready";
+  } else if (status === "failed") {
+    return (
+      designReadiness === "not_ready" &&
+      failureCode !== null &&
+      FAILED_FAILURE_CODES.has(failureCode) &&
+      isNonEmptyString(sanitizedError)
+    );
+  }
+
+  return true;
 }

@@ -1,0 +1,51 @@
+{
+  "role": "designer",
+  "tool": {
+    "kind": "codex_cli",
+    "executable": "codex",
+    "minVersion": "0.100.0"
+  },
+  "connection": {
+    "name": "codex-openai-direct-designer",
+    "provider": "openai_direct",
+    "protocol": "openai_responses_compatible",
+    "baseUrl": null,
+    "authType": "api_key_env",
+    "credentialEnvVar": "SOLOFORGE_CODEX_DESIGNER_API_KEY",
+    "viaGateway": false,
+    "gatewayName": null,
+    "declaredUpstream": "OpenAI",
+    "trustsUpstreamModelHeader": false
+  },
+  "model": {
+    "requestedModel": "gpt-5.3-codex",
+    "expectedModelFamily": "openai",
+    "strictModelVerification": true,
+    "trustedAliasTarget": null
+  },
+  "policy": {
+    "allowRealExecution": false,
+    "allowSendRepoContent": false,
+    "workspaceMode": "disposable_temp_fixture",
+    "permissionMode": "plan",
+    "allowedTools": [
+      "Read"
+    ],
+    "disallowedTools": [
+      "Edit",
+      "Write",
+      "Bash",
+      "PowerShell",
+      "WebFetch",
+      "WebSearch",
+      "NotebookEdit"
+    ],
+    "isolationMode": "supervised_degraded",
+    "timeoutMs": 90000,
+    "killGraceMs": 500,
+    "confirmExitTimeoutMs": 2000,
+    "maxOutputBytes": 262144,
+    "maxBudgetUsd": 0.2,
+    "maxCliLaunches": 1
+  }
+}

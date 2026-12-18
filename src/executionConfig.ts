@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { getRolePermissionSpec, isReadOnlyRole } from "./rolePermissions.js";
 import {
   isAgentRole,
   isIsolationEffectiveMode,
@@ -14,10 +15,16 @@ export const CONNECTION_PROVIDERS = [
   "mock",
   "gemini_via_compatible_gateway",
   "anthropic_compatible",
+  "openai_direct",
+  "openai_via_compatible_gateway",
 ] as const;
 export type ConnectionProvider = (typeof CONNECTION_PROVIDERS)[number];
 
-export const CONNECTION_PROTOCOLS = ["mock", "anthropic_messages_compatible"] as const;
+export const CONNECTION_PROTOCOLS = [
+  "mock",
+  "anthropic_messages_compatible",
+  "openai_responses_compatible",
+] as const;
 export type ConnectionProtocol = (typeof CONNECTION_PROTOCOLS)[number];
 
 export const CONNECTION_AUTH_TYPES = ["none", "api_key_env", "auth_token_env"] as const;
@@ -27,8 +34,10 @@ export const SAFE_PERMISSION_MODES = ["acceptEdits", "dontAsk", "plan"] as const
 export type SafePermissionMode = (typeof SAFE_PERMISSION_MODES)[number];
 
 export const TRUSTED_CLAUDE_CLI_NAME = "claude";
+export const TRUSTED_CODEX_CLI_NAME = "codex";
 
 export const FIXED_FIXTURE_ALLOWED_TOOLS: ReadonlySet<string> = new Set(["Read", "Edit"]);
+export const REVIEWER_READ_ONLY_ALLOWED_TOOLS: ReadonlySet<string> = new Set(["Read"]);
 
 export const FORBIDDEN_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
   "Bash",
@@ -48,9 +57,21 @@ export const DEFAULT_DISALLOWED_TOOLS: readonly string[] = [
   "Write",
   "NotebookEdit",
 ] as const;
+export const DEFAULT_REVIEWER_ALLOWED_TOOLS: readonly string[] = ["Read"] as const;
+export const DEFAULT_REVIEWER_DISALLOWED_TOOLS: readonly string[] = [
+  "Edit",
+  "Write",
+  "Bash",
+  "PowerShell",
+  "WebFetch",
+  "WebSearch",
+  "NotebookEdit",
+] as const;
 
 export const DEFAULT_CLAUDE_CODE_MIN_VERSION = "2.0.0";
 export const TRUSTED_CLAUDE_BASENAME_PATTERN = /^(?:claude(?:\.exe|\.cmd)?|cli\.m?js)$/i;
+export const DEFAULT_CODEX_CLI_MIN_VERSION = "0.100.0";
+export const TRUSTED_CODEX_BASENAME_PATTERN = /^(?:codex(?:\.exe|\.cmd|\.m?js)?)$/i;
 
 const SHORT_MODEL_ALIAS_SET: ReadonlySet<string> = new Set([
   "pro",
@@ -221,13 +242,18 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
   } else {
     const kind = rawTool["kind"];
     if (!isRunSource(kind)) {
-      errors.push("Invalid tool.kind. Expected 'mock' or 'claude_code_cli'.");
+      errors.push("Invalid tool.kind. Expected 'mock', 'claude_code_cli', or 'codex_cli'.");
     } else {
       toolKind = kind;
     }
     const rawExec = rawTool["executable"];
     if (rawExec === undefined || rawExec === null) {
-      executable = toolKind === "claude_code_cli" ? TRUSTED_CLAUDE_CLI_NAME : process.execPath;
+      executable =
+        toolKind === "claude_code_cli"
+          ? TRUSTED_CLAUDE_CLI_NAME
+          : toolKind === "codex_cli"
+            ? TRUSTED_CODEX_CLI_NAME
+            : process.execPath;
     } else if (!isNonEmptyString(rawExec) || rawExec.includes("\0")) {
       errors.push("tool.executable must be a non-empty trusted CLI name.");
     } else {
@@ -240,6 +266,14 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
         } else {
           executable = trimmedExec;
         }
+      } else if (toolKind === "codex_cli") {
+        if (trimmedExec !== TRUSTED_CODEX_CLI_NAME) {
+          errors.push(
+            `tool.executable for codex_cli must be the trusted command name "${TRUSTED_CODEX_CLI_NAME}" (arbitrary paths or executables are prohibited in configuration; use tool.approvedExecutablePath for an explicitly approved binary path, or internal test hooks for Fake CLI).`,
+          );
+        } else {
+          executable = trimmedExec;
+        }
       } else if (trimmedExec !== "node" && trimmedExec !== process.execPath) {
         errors.push("tool.executable for mock adapter must be 'node' or the current Node.js runtime.");
       } else {
@@ -248,7 +282,12 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
     }
     const rawMinVer = rawTool["minVersion"];
     if (rawMinVer === undefined || rawMinVer === null) {
-      minVersion = toolKind === "claude_code_cli" ? DEFAULT_CLAUDE_CODE_MIN_VERSION : null;
+      minVersion =
+        toolKind === "claude_code_cli"
+          ? DEFAULT_CLAUDE_CODE_MIN_VERSION
+          : toolKind === "codex_cli"
+            ? DEFAULT_CODEX_CLI_MIN_VERSION
+            : null;
     } else if (typeof rawMinVer !== "string" || !SEMVER_PATTERN.test(rawMinVer)) {
       errors.push("tool.minVersion must be a semver string like '2.0.0' or null.");
     } else {
@@ -256,20 +295,24 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
     }
     const rawApprovedPath = rawTool["approvedExecutablePath"];
     if (rawApprovedPath !== undefined && rawApprovedPath !== null) {
-      if (toolKind !== "claude_code_cli") {
-        errors.push("tool.approvedExecutablePath is only supported for claude_code_cli.");
+      if (toolKind !== "claude_code_cli" && toolKind !== "codex_cli") {
+        errors.push("tool.approvedExecutablePath is only supported for claude_code_cli or codex_cli.");
       } else if (!isNonEmptyString(rawApprovedPath) || rawApprovedPath.includes("\0")) {
         errors.push("tool.approvedExecutablePath must be a non-empty absolute path or null.");
       } else {
         const trimmedApproved = rawApprovedPath.trim();
         const segments = trimmedApproved.split(/[\\/]+/);
+        const expectedPattern =
+          toolKind === "codex_cli" ? TRUSTED_CODEX_BASENAME_PATTERN : TRUSTED_CLAUDE_BASENAME_PATTERN;
         if (!path.isAbsolute(trimmedApproved) || segments.includes("..")) {
           errors.push(
             "tool.approvedExecutablePath must be a clean absolute path without '..' traversal segments.",
           );
-        } else if (!TRUSTED_CLAUDE_BASENAME_PATTERN.test(path.basename(trimmedApproved))) {
+        } else if (!expectedPattern.test(path.basename(trimmedApproved))) {
           errors.push(
-            "tool.approvedExecutablePath must point to a recognized Claude Code CLI executable name (claude / claude.exe / cli.js).",
+            toolKind === "codex_cli"
+              ? "tool.approvedExecutablePath must point to a recognized Codex CLI executable name (codex / codex.exe / codex.js)."
+              : "tool.approvedExecutablePath must point to a recognized Claude Code CLI executable name (claude / claude.exe / cli.js).",
           );
         } else {
           approvedExecutablePath = trimmedApproved;
@@ -402,6 +445,11 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
         "Claude Code CLI connections must use protocol 'anthropic_messages_compatible'.",
       );
     }
+    if (toolKind === "codex_cli" && protocol !== "openai_responses_compatible") {
+      errors.push(
+        "Codex CLI connections must use protocol 'openai_responses_compatible'.",
+      );
+    }
     if (
       toolKind === "claude_code_cli" &&
       provider === "gemini_via_compatible_gateway" &&
@@ -409,6 +457,15 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
     ) {
       errors.push(
         "provider 'gemini_via_compatible_gateway' requires viaGateway=true and a verified compatible gateway baseUrl.",
+      );
+    }
+    if (
+      toolKind === "codex_cli" &&
+      provider === "openai_via_compatible_gateway" &&
+      !viaGateway
+    ) {
+      errors.push(
+        "provider 'openai_via_compatible_gateway' requires viaGateway=true and a verified compatible gateway baseUrl or baseUrlEnvVar.",
       );
     }
   }
@@ -421,9 +478,9 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
   if (!isRecord(rawModel)) {
     errors.push("Missing model configuration object.");
   } else {
-    if (toolKind === "claude_code_cli") {
+    if (toolKind === "claude_code_cli" || toolKind === "codex_cli") {
       if (!isNonEmptyString(rawModel["requestedModel"])) {
-        errors.push("model.requestedModel must be a non-empty string for Claude Code CLI.");
+        errors.push(`model.requestedModel must be a non-empty string for ${toolKind}.`);
       } else {
         requestedModel = rawModel["requestedModel"].trim();
       }
@@ -460,12 +517,14 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
     }
   }
 
-  // 4. Policy validation
+  // 4. Policy validation (enforces role permission matrix regardless of selected CLI tool)
+  const roleSpec = getRolePermissionSpec(role);
+  const roleIsReadOnly = isReadOnlyRole(role);
   let allowRealExecution = false;
   let allowSendRepoContent = false;
-  let permissionMode: SafePermissionMode = "acceptEdits";
-  let allowedTools: readonly string[] = DEFAULT_ALLOWED_TOOLS;
-  let disallowedTools: readonly string[] = DEFAULT_DISALLOWED_TOOLS;
+  let permissionMode: SafePermissionMode = roleSpec.defaultPermissionMode;
+  let allowedTools: readonly string[] = roleSpec.defaultAllowedTools;
+  let disallowedTools: readonly string[] = roleSpec.defaultDisallowedTools;
   let isolationMode: IsolationEffectiveMode = "strict_isolated";
   let timeoutMs = 60_000;
   let killGraceMs = 400;
@@ -489,7 +548,7 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
     }
     const wsMode = rawPolicy["workspaceMode"];
     if (wsMode !== undefined && wsMode !== "disposable_temp_fixture") {
-      errors.push("policy.workspaceMode must be 'disposable_temp_fixture' in V01-B1.");
+      errors.push("policy.workspaceMode must be 'disposable_temp_fixture' in V01-B1/C1.");
     }
     const rawPerm = rawPolicy["permissionMode"];
     if (rawPerm !== undefined) {
@@ -499,6 +558,12 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
       ) {
         errors.push(
           `Invalid or forbidden policy.permissionMode '${String(rawPerm)}'. Allowed: ${SAFE_PERMISSION_MODES.join(", ")} (bypassPermissions/skip-permissions are strictly prohibited).`,
+        );
+      } else if (!(roleSpec.allowedPermissionModes as readonly string[]).includes(rawPerm)) {
+        errors.push(
+          roleIsReadOnly
+            ? `Role '${role}' is strictly read-only and requires policy.permissionMode='plan' (received '${rawPerm}').`
+            : `Role '${role}' (${roleSpec.writeScope}) forbids policy.permissionMode='${rawPerm}'; allowed: ${roleSpec.allowedPermissionModes.join(", ")}.`,
         );
       } else {
         permissionMode = rawPerm as SafePermissionMode;
@@ -512,12 +577,12 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
       ) {
         errors.push("policy.allowedTools must be a non-empty array of valid tool names.");
       } else {
-        const disallowed = rawPolicy["allowedTools"].filter(
-          (tool) => !FIXED_FIXTURE_ALLOWED_TOOLS.has(tool),
-        );
+        const disallowed = rawPolicy["allowedTools"].filter((tool) => !roleSpec.allowedTools.has(tool));
         if (disallowed.length > 0) {
           errors.push(
-            `policy.allowedTools for V01-B1 fixed fixture only permits whitelist [Read, Edit]; rejected: ${disallowed.join(", ")}.`,
+            roleIsReadOnly
+              ? `Role '${role}' is strictly read-only and only permits policy.allowedTools whitelist [Read]; rejected: ${disallowed.join(", ")}.`
+              : `Role '${role}' (${roleSpec.writeScope}) only permits policy.allowedTools whitelist [${[...roleSpec.allowedTools].join(", ")}]; rejected: ${disallowed.join(", ")}.`,
           );
         } else {
           allowedTools = [...new Set(rawPolicy["allowedTools"])];

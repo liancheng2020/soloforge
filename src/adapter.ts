@@ -112,10 +112,11 @@ export interface AdapterPreflightOptions {
 export interface AdapterInternalHooks {
   readonly simulateMissingExecutable?: boolean;
   readonly childPidFile?: string;
+  readonly allowReadOnlyWriteCounterexample?: boolean;
   readonly confirmExitProbe?: (pid: number) => Promise<boolean>;
   readonly preflightConfirmExitProbe?: (
     pid: number,
-    stage: "version" | "help",
+    stage: "version" | "help" | "exec_help",
   ) => Promise<boolean>;
   readonly fakeCliInvocation?: {
     readonly executable: string;
@@ -136,6 +137,7 @@ export interface AdapterExecutionInput {
   readonly signal?: AbortSignal;
   readonly envSource?: NodeJS.ProcessEnv;
   readonly preflightResult?: AdapterPreflightResult;
+  readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly internalHooks?: AdapterInternalHooks;
 }
 

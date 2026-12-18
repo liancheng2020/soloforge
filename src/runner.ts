@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +8,9 @@ import type {
   AdapterPreflightResult,
   ExecutionAdapter,
 } from "./adapter.js";
+import { evaluateRoleModelIdentityPolicy } from "./adapterCommon.js";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter.js";
+import { CodexCliAdapter } from "./codexCliAdapter.js";
 import {
   collectRuntimeSensitiveValues,
   createDefaultMockProfile,
@@ -25,6 +27,7 @@ import {
 } from "./fixture.js";
 import { MOCK_ACTOR_SCRIPT, MockAdapter } from "./mockAdapter.js";
 import { isProcessGroupAlive } from "./processExecutor.js";
+import { validateRoleExecutionPolicy } from "./rolePermissions.js";
 import {
   normalizeLegacyReportEvidence,
   normalizeLegacyV01B1Report,
@@ -44,6 +47,7 @@ import {
   type AdapterName,
   type AdapterSummary,
   type AssertionRunResult,
+  type CandidateArtifactSummary,
   type CostSummary,
   type EvidencePaths,
   type ExecutionMode,
@@ -64,6 +68,7 @@ import {
   applyDeliveredPatchToCleanWorkspace,
   captureWorkspaceSnapshot,
   computeWorkspaceDiff,
+  computeWorkspaceSnapshotDigest,
   type WorkspaceSnapshot,
 } from "./workspaceDiff.js";
 import {
@@ -141,6 +146,8 @@ export function createExecutionAdapter(kind: AdapterName): ExecutionAdapter {
       return new MockAdapter();
     case "claude_code_cli":
       return new ClaudeCodeAdapter();
+    case "codex_cli":
+      return new CodexCliAdapter();
   }
 }
 
@@ -561,6 +568,7 @@ async function executeManagedRunInner(
   let candidateAssertions: AssertionRunResult | null = null;
   let cleanReplayAssertions: AssertionRunResult | null = null;
   let changes: WorkspaceDiffSummary | null = null;
+  const candidateArtifactState: { value: CandidateArtifactSummary | null } = { value: null };
 
   // V01-B1 telemetry & verification state
   let adapterSummary: AdapterSummary = {
@@ -568,35 +576,33 @@ async function executeManagedRunInner(
     cliVersion: null,
     executable: null,
   };
+  const isExternalCliAdapter = adapter.source !== "mock";
   let modelSummary: ModelVerificationSummary = {
-    requestedModel: adapter.source === "claude_code_cli" ? profile.model.requestedModel : null,
+    requestedModel: isExternalCliAdapter ? profile.model.requestedModel : null,
     returnedModel: null,
     verifiedUpstreamModel: null,
-    expectedModelFamily:
-      adapter.source === "claude_code_cli" ? profile.model.expectedModelFamily : null,
-    verificationStatus:
-      adapter.source === "claude_code_cli" ? "unverified_missing_model" : "not_applicable",
-    verificationReason:
-      adapter.source === "claude_code_cli"
-        ? "Adapter did not execute a model request."
-        : "Offline deterministic mock test double (not AI).",
+    expectedModelFamily: isExternalCliAdapter ? profile.model.expectedModelFamily : null,
+    verificationStatus: isExternalCliAdapter ? "unverified_missing_model" : "not_applicable",
+    verificationReason: isExternalCliAdapter
+      ? "Adapter did not execute a model request."
+      : "Offline deterministic mock test double (not AI).",
   };
   let usageSummary: UsageSummary = {
     cliLaunchCount: 0,
     conversationTurns: null,
-    apiRequestCount: adapter.source === "claude_code_cli" ? null : 0,
+    apiRequestCount: isExternalCliAdapter ? null : 0,
     inputTokens: null,
     outputTokens: null,
     cacheReadInputTokens: null,
     cacheCreationInputTokens: null,
     totalTokens: null,
-    source: adapter.source === "claude_code_cli" ? "unknown" : "not_applicable",
+    source: isExternalCliAdapter ? "unknown" : "not_applicable",
   };
   let costSummary: CostSummary = {
     totalUsd: null,
     currency: "USD",
-    source: adapter.source === "claude_code_cli" ? "unknown" : "not_applicable",
-    costBasis: adapter.source === "claude_code_cli" ? "unknown" : "not_applicable",
+    source: isExternalCliAdapter ? "unknown" : "not_applicable",
+    costBasis: isExternalCliAdapter ? "unknown" : "not_applicable",
     cliReportedUsd: null,
     budgetCapUsd: profile.policy.maxBudgetUsd,
     hardCapEnforced: adapter.source === "mock",
@@ -660,6 +666,9 @@ async function executeManagedRunInner(
       baselineAssertions,
       candidateAssertions,
       changes,
+      ...(candidateArtifactState.value !== null
+        ? { candidateArtifact: candidateArtifactState.value }
+        : {}),
       sanitizedError: effectiveError,
       evidence: { ...evidence } satisfies EvidencePaths,
       ...(params.mode === "v01b_adapter"
@@ -694,14 +703,20 @@ async function executeManagedRunInner(
     return finalize("blocked", "real_repo_rejected", message);
   }
 
-  // Boundary check 2: explicit dual authorization gate for Claude Code CLI execution.
+  // Boundary check 1b: enforce role permission matrix for developer orchestrator.
+  const rolePolicyCheck = validateRoleExecutionPolicy(profile, "developer");
+  if (!rolePolicyCheck.ok) {
+    return finalize("blocked", rolePolicyCheck.failureCode, rolePolicyCheck.message);
+  }
+
+  // Boundary check 2: explicit dual authorization gate for external CLI execution.
   // Both profile.policy.allowRealExecution=true AND explicitRealExecutionAuthorized=true are required.
-  if (adapter.source === "claude_code_cli") {
+  if (adapter.source !== "mock") {
     if (!profile.policy.allowRealExecution || !params.explicitRealExecutionAuthorized) {
       return finalize(
         "blocked",
         "real_execution_unauthorized",
-        "Claude Code CLI execution is disabled by default. Both policy.allowRealExecution=true and explicitRealExecutionAuthorized=true are required before launching.",
+        `External CLI execution (${adapter.source}) is disabled by default. Both policy.allowRealExecution=true and explicitRealExecutionAuthorized=true are required before launching.`,
       );
     }
     if (!profile.policy.allowSendRepoContent) {
@@ -993,11 +1008,8 @@ async function executeManagedRunInner(
         fixture.allowedPaths,
         runtimeSecrets,
       );
-      await writeEvidenceText(
-        path.join(runDir, "workspace.diff"),
-        computed.diffText,
-        runtimeSecrets,
-      );
+      const persistedDiffText = redactText(computed.diffText, runtimeSecrets);
+      await writeFile(path.join(runDir, "workspace.diff"), persistedDiffText, "utf8");
       const diffRelPath = toRelativeEvidencePath(runId, "workspace.diff");
       evidence.diffPath = diffRelPath;
       const summaryWithPath: WorkspaceDiffSummary = {
@@ -1005,6 +1017,14 @@ async function executeManagedRunInner(
         diffPath: diffRelPath,
       };
       changes = summaryWithPath;
+      candidateArtifactState.value = {
+        diffSha256: createHash("sha256").update(persistedDiffText, "utf8").digest("hex"),
+        candidateSnapshotSha256: computeWorkspaceSnapshotDigest(afterSnapshot),
+        allowedPaths: [...fixture.allowedPaths],
+        changedFiles: [...computed.summary.changedFiles],
+        verifiedByCandidateAssertions: false,
+        verifiedByCleanReplay: false,
+      };
       return summaryWithPath;
     };
 
@@ -1196,6 +1216,12 @@ async function executeManagedRunInner(
     }
 
     stages.taskVerificationSucceeded = true;
+    if (candidateArtifactState.value !== null) {
+      candidateArtifactState.value = {
+        ...candidateArtifactState.value,
+        verifiedByCandidateAssertions: true,
+      };
+    }
 
     // Step 7 (V01-B1): Re-apply approved candidate diff onto a fresh clean copy and re-verify independently.
     if (params.mode === "v01b_adapter") {
@@ -1310,6 +1336,12 @@ async function executeManagedRunInner(
         );
       }
       stages.cleanReplaySucceeded = true;
+      if (candidateArtifactState.value !== null) {
+        candidateArtifactState.value = {
+          ...candidateArtifactState.value,
+          verifiedByCleanReplay: true,
+        };
+      }
 
       // Step 8 (V01-B1): Enforce valid text response independently of code modification & verification.
       if (!stages.textResponseSucceeded) {
@@ -1320,19 +1352,18 @@ async function executeManagedRunInner(
         );
       }
 
-      // Step 9 (V01-B1): Enforce model identity & upstream verification policy.
-      if (modelSummary.verificationStatus === "alias_mismatch") {
-        return await finalize("failed", "model_mismatch", modelSummary.verificationReason);
-      }
-      if (
-        adapter.source === "claude_code_cli" &&
-        profile.model.strictModelVerification &&
-        modelSummary.verificationStatus !== "verified"
-      ) {
+      // Step 9 (V01-B1/C1): Unified model identity & upstream verification policy.
+      const modelIdentityCheck = evaluateRoleModelIdentityPolicy({
+        role: profile.role,
+        adapterSource: adapter.source,
+        profile,
+        model: modelSummary,
+      });
+      if (!modelIdentityCheck.ok) {
         return await finalize(
-          "blocked",
-          "model_unverified",
-          `Strict model verification blocked run (${modelSummary.verificationStatus}): ${modelSummary.verificationReason}`,
+          modelIdentityCheck.status,
+          modelIdentityCheck.failureCode,
+          modelIdentityCheck.reason,
         );
       }
     }

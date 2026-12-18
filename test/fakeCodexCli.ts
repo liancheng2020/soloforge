@@ -1,0 +1,554 @@
+import { spawn } from "node:child_process";
+import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+function findFlagValue(args: readonly string[], flag: string): string | null {
+  const idx = args.indexOf(flag);
+  if (idx === -1 || idx + 1 >= args.length) {
+    return null;
+  }
+  return args[idx + 1] ?? null;
+}
+
+function readStdinSync(): string {
+  try {
+    return readFileSync(0, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function hangWithPidFile(pidFile: string): void {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+    stdio: "ignore",
+  });
+  writeFileSync(
+    pidFile,
+    JSON.stringify({ parentPid: process.pid, childPid: child.pid ?? null }),
+    "utf8",
+  );
+  setInterval(() => {}, 1000);
+}
+
+const argv = process.argv.slice(2);
+
+if (argv.includes("--version")) {
+  const hangFile = process.env["FAKE_CODEX_HANG_VERSION_PID_FILE"];
+  if (typeof hangFile === "string" && hangFile.length > 0) {
+    hangWithPidFile(hangFile);
+  } else {
+    const version = process.env["FAKE_CODEX_VERSION"] ?? "0.179.0";
+    process.stdout.write(`codex-cli ${version}\n`);
+    process.exit(0);
+  }
+} else if (argv.includes("exec") && argv.includes("--help")) {
+  const hangFile = process.env["FAKE_CODEX_HANG_EXEC_HELP_PID_FILE"];
+  if (typeof hangFile === "string" && hangFile.length > 0) {
+    hangWithPidFile(hangFile);
+  } else {
+    const omit = new Set(
+      (process.env["FAKE_CODEX_OMIT_EXEC_HELP_FLAGS"] ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+    );
+    const lines = [
+      "Run Codex non-interactively",
+      "Usage: codex exec [OPTIONS] [PROMPT]",
+      "Options:",
+      "  -m, --model <MODEL>",
+      "  -s, --sandbox <SANDBOX_MODE>",
+      "  -C, --cd <DIR>",
+      "      --json",
+      "      --output-schema <FILE>",
+      "  -o, --output-last-message <FILE>",
+      "      --color <COLOR>",
+      "      --ephemeral",
+      "      --ignore-user-config",
+      "      --ignore-rules",
+      "      --skip-git-repo-check",
+      "      --no-subagents",
+    ].filter((line) => ![...omit].some((flag) => line.includes(flag)));
+    process.stdout.write(`${lines.join("\n")}\n`);
+    process.exit(0);
+  }
+} else if (argv.includes("--help")) {
+  const hangFile = process.env["FAKE_CODEX_HANG_HELP_PID_FILE"];
+  if (typeof hangFile === "string" && hangFile.length > 0) {
+    hangWithPidFile(hangFile);
+  } else {
+    const omit = new Set(
+      (process.env["FAKE_CODEX_OMIT_HELP_FLAGS"] ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0),
+    );
+    const lines = [
+      "Codex CLI",
+      "Usage: codex [OPTIONS] <COMMAND>",
+      "Commands:",
+      "  exec    Run Codex non-interactively",
+      "Options:",
+      "  -a, --ask-for-approval <APPROVAL_POLICY>",
+      "  -s, --sandbox <SANDBOX_MODE>",
+      "  -V, --version",
+    ].filter((line) => ![...omit].some((flag) => line.includes(flag)));
+    process.stdout.write(`${lines.join("\n")}\n`);
+    process.exit(0);
+  }
+} else {
+  const mode = process.env["FAKE_CODEX_MODE"] ?? "approve";
+  const stdinPrompt = argv.includes("-") ? readStdinSync() : "";
+  const requestedModel = findFlagValue(argv, "--model") ?? "gpt-5.3-codex";
+  const schemaPath = findFlagValue(argv, "--output-schema");
+  const lastMessagePath = findFlagValue(argv, "--output-last-message");
+
+  let outputSchemaValid = false;
+  if (schemaPath !== null) {
+    try {
+      const parsedSchema = JSON.parse(readFileSync(schemaPath, "utf8")) as Record<string, unknown>;
+      outputSchemaValid = parsedSchema["type"] === "object" && Array.isArray(parsedSchema["required"]);
+    } catch {
+      outputSchemaValid = false;
+    }
+  }
+
+  const captureFile = process.env["FAKE_CODEX_CAPTURE_FILE"];
+  const codexHomeDir = process.env["CODEX_HOME"] ?? null;
+  let codexHomeEntries: string[] = [];
+  if (codexHomeDir !== null) {
+    try {
+      codexHomeEntries = readdirSync(codexHomeDir).sort();
+    } catch {
+      codexHomeEntries = [];
+    }
+    const markerName = process.env["FAKE_CODEX_WRITE_SESSION_MARKER"];
+    if (typeof markerName === "string" && markerName.length > 0) {
+      writeFileSync(path.join(codexHomeDir, markerName), "role-session-marker\n", "utf8");
+    }
+  }
+  if (typeof captureFile === "string" && captureFile.length > 0) {
+    const envKeys = Object.keys(process.env).sort();
+    const hasAnthropicLeak = envKeys.some(
+      (k) =>
+        k.startsWith("ANTHROPIC_") ||
+        k.startsWith("CLAUDE_") ||
+        k === "GEMINI_API_KEY" ||
+        k === "SOLOFORGE_DEV_SECRET",
+    );
+    const hasCrossRoleCodexEnvLeak = envKeys.some(
+      (k) => k === "SOLOFORGE_CODEX_DESIGNER_KEY" || k === "SOLOFORGE_CODEX_REVIEW_KEY",
+    );
+    writeFileSync(
+      captureFile,
+      JSON.stringify(
+        {
+          argv,
+          cwd: process.cwd(),
+          stdinPrompt,
+          envKeys,
+          home: process.env["HOME"] ?? null,
+          codexHome: codexHomeDir,
+          codexHomeEntries,
+          xdgConfigHome: process.env["XDG_CONFIG_HOME"] ?? null,
+          outputSchemaBasename: schemaPath !== null ? path.basename(schemaPath) : null,
+          hasOpenAiApiKey: typeof process.env["OPENAI_API_KEY"] === "string" && process.env["OPENAI_API_KEY"].length > 0,
+          openAiApiKeyTag:
+            typeof process.env["OPENAI_API_KEY"] === "string"
+              ? process.env["OPENAI_API_KEY"].slice(0, 18)
+              : null,
+          hasCodexAccessToken: typeof process.env["CODEX_ACCESS_TOKEN"] === "string" && process.env["CODEX_ACCESS_TOKEN"].length > 0,
+          hasOpenAiBaseUrl: typeof process.env["OPENAI_BASE_URL"] === "string" && process.env["OPENAI_BASE_URL"].length > 0,
+          hasAnthropicLeak,
+          hasCrossRoleCodexEnvLeak,
+          outputSchemaValid,
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+  }
+
+  if (mode === "hang_with_child") {
+    const pidFile = process.env["FAKE_CODEX_CHILD_PID_FILE"];
+    if (typeof pidFile === "string" && pidFile.length > 0) {
+      hangWithPidFile(pidFile);
+    } else {
+      setInterval(() => {}, 1000);
+    }
+  } else if (mode === "corrupted_jsonl") {
+    process.stdout.write("not-valid-jsonl-output {{{\n");
+    process.exit(0);
+  } else if (mode === "non_zero_exit") {
+    process.stderr.write("Simulated Codex CLI fatal error\n");
+    process.exit(2);
+  } else {
+    if (mode === "modify_workspace" || mode === "design_modify_workspace") {
+      writeFileSync(
+        path.join(process.cwd(), "src", "tags.mjs"),
+        "export function removeEmptyTags() { return ['tampered-by-readonly-role']; }\n",
+        "utf8",
+      );
+    } else if (mode === "symlink_workspace" || mode === "design_symlink_workspace") {
+      symlinkSync("/etc/hosts", path.join(process.cwd(), "readonly-escape-link"));
+    }
+
+    const returnedModelEnv = process.env["FAKE_CODEX_RETURNED_MODEL"];
+    const returnedModel =
+      returnedModelEnv === "__OMIT__"
+        ? null
+        : typeof returnedModelEnv === "string" && returnedModelEnv.length > 0
+          ? returnedModelEnv
+          : requestedModel;
+    const upstreamModel = process.env["FAKE_CODEX_UPSTREAM_MODEL"];
+    const requestId = process.env["FAKE_CODEX_REQUEST_ID"] ?? "req-fake-codex-1";
+    const costUsdRaw = process.env["FAKE_CODEX_COST_USD"];
+    const totalCostUsd = costUsdRaw !== undefined && costUsdRaw.length > 0 ? Number(costUsdRaw) : 0.0025;
+
+    let agentText: string;
+    if (mode === "empty_text") {
+      agentText = "   ";
+    } else if (mode === "plain_text_approve") {
+      agentText = "Looks good to me! Tests passed, approved.";
+    } else if (mode === "malformed_review_json") {
+      agentText = JSON.stringify({ verdict: "approve", summary: "missing criteria", findings: [], unverifiedItems: [], checkedCriteria: [] });
+    } else if (
+      mode === "design_ready" ||
+      mode === "design_modify_workspace" ||
+      mode === "design_symlink_workspace"
+    ) {
+      const extraNote = process.env["FAKE_CODEX_DESIGN_EXTRA_NOTE"];
+      if (typeof extraNote === "string" && extraNote.length > 0) {
+        process.stderr.write(`DESIGNER_INTERNAL_CHAT: ${extraNote}\n`);
+      }
+      agentText = JSON.stringify({
+        status: "ready",
+        requirementSummary:
+          "Filter empty and whitespace-only string tags in removeEmptyTags(tags) while preserving original non-empty values, duplicates, ordering, and TypeError validation.",
+        technicalPlan:
+          "Inspect src/tags.mjs and filter with typeof item === 'string' && item.trim().length > 0 after Array.isArray guard.",
+        modificationScope: ["src/tags.mjs"],
+        nonGoals: [
+          "Do not deduplicate tags or trim non-empty tag values.",
+          "Do not touch files outside src/tags.mjs.",
+        ],
+        risks: ["Trimming kept strings would violate value preservation."],
+        openQuestions: [],
+        acceptanceCriteria: [
+          {
+            id: "AC-1",
+            description:
+              "removeEmptyTags(tags) returns only non-empty, non-whitespace-only string tags.",
+            verificationMethod: "Independent assertions",
+          },
+          {
+            id: "AC-2",
+            description:
+              "Non-empty tags preserve their original string values, duplicates, and order.",
+            verificationMethod: "Independent assertions",
+          },
+          {
+            id: "AC-3",
+            description: "Passing a non-array value throws a TypeError.",
+            verificationMethod: "Independent assertions",
+          },
+          {
+            id: "AC-4",
+            description: "Only src/tags.mjs is modified with zero unauthorized files or symlinks.",
+            verificationMethod: "Workspace diff scan",
+          },
+        ],
+      });
+    } else if (mode === "design_needs_clarification") {
+      agentText = JSON.stringify({
+        status: "needs_clarification",
+        requirementSummary:
+          "Requested tag filtering has ambiguous handling for surrounding whitespace and non-string entries.",
+        technicalPlan:
+          "Pending user confirmation before freezing behavior for whitespace trimming and deduplication.",
+        modificationScope: ["src/tags.mjs"],
+        nonGoals: ["Do not guess ambiguous product semantics on behalf of the user."],
+        risks: ["Implementing unconfirmed trimming or deduplication could break downstream callers."],
+        openQuestions: [
+          "Should surrounding whitespace in non-empty tags like ' alpha ' be preserved or trimmed?",
+          "Should duplicate non-empty tags be preserved or deduplicated?",
+        ],
+        acceptanceCriteria: [],
+      });
+    } else if (mode === "design_missing_criteria") {
+      agentText = JSON.stringify({
+        status: "ready",
+        requirementSummary: "Filter empty tags in src/tags.mjs.",
+        technicalPlan: "Update src/tags.mjs filter predicate.",
+        modificationScope: ["src/tags.mjs"],
+        nonGoals: ["No API signature change."],
+        risks: ["Low risk."],
+        openQuestions: [],
+        acceptanceCriteria: [],
+      });
+    } else if (mode === "design_ready_with_open_questions") {
+      agentText = JSON.stringify({
+        status: "ready",
+        requirementSummary: "Filter empty tags in src/tags.mjs while pending ambiguity resolution.",
+        technicalPlan: "Update src/tags.mjs filter predicate once whitespace handling is confirmed.",
+        modificationScope: ["src/tags.mjs"],
+        nonGoals: ["No API signature change."],
+        risks: ["Unconfirmed trimming semantics."],
+        openQuestions: [
+          "Should surrounding whitespace in non-empty tags be preserved or trimmed?",
+        ],
+        acceptanceCriteria: [
+          {
+            id: "AC-1",
+            description: "removeEmptyTags filters empty tags.",
+            verificationMethod: "Independent assertions",
+          },
+        ],
+      });
+    } else if (mode === "design_invalid_criterion_id") {
+      agentText = JSON.stringify({
+        status: "ready",
+        requirementSummary: "Filter empty tags in src/tags.mjs.",
+        technicalPlan: "Update src/tags.mjs filter predicate.",
+        modificationScope: ["src/tags.mjs"],
+        nonGoals: ["No API signature change."],
+        risks: ["Low risk."],
+        openQuestions: [],
+        acceptanceCriteria: [
+          {
+            id: "criterion-one",
+            description: "Invalid unnumbered ID format.",
+          },
+        ],
+      });
+    } else if (mode === "approve_with_criteria_results") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Verified all numbered acceptance criteria (AC-1..AC-4) against diff and tests.",
+        findings: [],
+        unverifiedItems: ["Host OS kernel sandboxing is not independently enforced in V01-C1."],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Candidate assertions 4/4 passed." },
+          { criterionId: "AC-2", status: "pass", evidence: "Preserves original whitespace and duplicates." },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained in src/tags.mjs." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else if (mode === "approve_with_failed_criterion") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Inconsistent approve while AC-2 failed.",
+        findings: [],
+        unverifiedItems: [],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Empty tags filtered." },
+          { criterionId: "AC-2", status: "fail", evidence: "Original tag order altered." },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else if (mode === "approve_unverified_criterion") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Inconsistent approve while AC-3 is unverified.",
+        findings: [],
+        unverifiedItems: ["AC-3 not checked."],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Empty tags filtered." },
+          { criterionId: "AC-2", status: "pass", evidence: "Original values preserved." },
+          { criterionId: "AC-3", status: "unverified", evidence: "Did not inspect TypeError branch." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else if (mode === "approve_missing_criteria_results") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Approve without criteriaResults field.",
+        findings: [],
+        unverifiedItems: [],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+      });
+    } else if (mode === "approve_partial_criteria") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Only checked AC-1 and AC-2, omitted AC-3 and AC-4.",
+        findings: [],
+        unverifiedItems: [],
+        checkedCriteria: ["AC-1", "AC-2"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Empty tags filtered." },
+          { criterionId: "AC-2", status: "pass", evidence: "Original values preserved." },
+        ],
+      });
+    } else if (mode === "approve_duplicate_criteria") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Duplicate AC-1 criterion result.",
+        findings: [],
+        unverifiedItems: [],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Empty tags filtered." },
+          { criterionId: "AC-1", status: "pass", evidence: "Duplicate AC-1 entry." },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else if (mode === "approve_unknown_criterion") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Contains unknown AC-99 instead of AC-4.",
+        findings: [],
+        unverifiedItems: [],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-99"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Empty tags filtered." },
+          { criterionId: "AC-2", status: "pass", evidence: "Original values preserved." },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained." },
+          { criterionId: "AC-99", status: "pass", evidence: "Invented criterion." },
+        ],
+      });
+    } else if (mode === "approve_empty_evidence") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Blank evidence on AC-2.",
+        findings: [],
+        unverifiedItems: [],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Empty tags filtered." },
+          { criterionId: "AC-2", status: "pass", evidence: "   " },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else if (mode === "request_changes") {
+      agentText = JSON.stringify({
+        verdict: "request_changes",
+        summary: "Candidate patch fails whitespace handling edge case.",
+        findings: [
+          {
+            severity: "high",
+            filePath: "src/tags.mjs",
+            line: 5,
+            description: "Whitespace-only tags are not filtered out.",
+            reproductionBasis: "Candidate assertion removeEmptyTags([' ', 'ok']) failed.",
+            recommendation: "Use tag.trim().length > 0 when filtering tags.",
+          },
+        ],
+        unverifiedItems: ["Host OS sandbox not enforced."],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "fail", evidence: "Whitespace-only tag was not removed." },
+          { criterionId: "AC-2", status: "pass", evidence: "Original values preserved." },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else if (mode === "approve_with_critical_finding") {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Approved despite critical issue (inconsistent model output test).",
+        findings: [
+          {
+            severity: "critical",
+            filePath: "src/tags.mjs",
+            line: 1,
+            description: "Critical defect detected in candidate.",
+            reproductionBasis: "Inspection of src/tags.mjs diff hunk.",
+            recommendation: "Block until fixed.",
+          },
+        ],
+        unverifiedItems: [],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Empty tags filtered." },
+          { criterionId: "AC-2", status: "pass", evidence: "Original values preserved." },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else if (mode === "secret_in_logs") {
+      const cred = process.env["OPENAI_API_KEY"] ?? process.env["CODEX_ACCESS_TOKEN"] ?? "";
+      const baseUrl = process.env["OPENAI_BASE_URL"] ?? "";
+      process.stderr.write(`DEBUG leaked cred=${cred} baseUrl=${baseUrl}\n`);
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: `Reviewed patch cleanly (debug secret=${cred}, endpoint=${baseUrl}).`,
+        findings: [],
+        unverifiedItems: [`debug_ref=${cred}`],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: `Verified AC-1 (ref=${cred}).` },
+          { criterionId: "AC-2", status: "pass", evidence: "Preserves original values and order." },
+          { criterionId: "AC-3", status: "pass", evidence: "TypeError guard retained." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs modified." },
+        ],
+      });
+    } else {
+      agentText = JSON.stringify({
+        verdict: "approve",
+        summary: "Independent read-only review verified src/tags.mjs diff against all acceptance criteria.",
+        findings: [],
+        unverifiedItems: ["Host OS kernel sandboxing is not independently enforced in V01-C1."],
+        checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4"],
+        criteriaResults: [
+          { criterionId: "AC-1", status: "pass", evidence: "Candidate assertions verified empty and whitespace-only tags are filtered." },
+          { criterionId: "AC-2", status: "pass", evidence: "Original non-empty tag values, duplicates, and order are preserved." },
+          { criterionId: "AC-3", status: "pass", evidence: "Non-array input throws TypeError in src/tags.mjs." },
+          { criterionId: "AC-4", status: "pass", evidence: "Only src/tags.mjs was modified with zero unauthorized paths or symlinks." },
+        ],
+      });
+    }
+
+    const events: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-thread-1" },
+      { type: "turn.started" },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_1",
+          type: "agent_message",
+          text: agentText,
+        },
+      },
+      {
+        type: "turn.completed",
+        ...(returnedModel !== null ? { model: returnedModel } : {}),
+        ...(typeof upstreamModel === "string" && upstreamModel.length > 0
+          ? {
+              upstream_attestation: {
+                verified_upstream_model: upstreamModel,
+                request_id: requestId,
+              },
+            }
+          : {}),
+        ...(mode === "permission_denied"
+          ? {
+              permission_denials: [
+                { tool_name: "Write", reason: "Blocked by read-only sandbox" },
+              ],
+            }
+          : {}),
+        usage: {
+          input_tokens: 240,
+          cached_input_tokens: 40,
+          output_tokens: 95,
+        },
+        total_cost_usd: totalCostUsd,
+      },
+    ];
+
+    if (lastMessagePath !== null) {
+      writeFileSync(lastMessagePath, agentText, "utf8");
+    }
+    for (const ev of events) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  }
+}
