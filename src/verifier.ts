@@ -2,13 +2,18 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { executeProcess } from "./processExecutor.js";
 import { redactText } from "./redaction.js";
-import { isRecord, type AssertionCaseResult, type AssertionRunResult } from "./types.js";
+import {
+  isRecord,
+  type AssertionCaseResult,
+  type AssertionPhase,
+  type AssertionRunResult,
+} from "./types.js";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const INDEPENDENT_ASSERTIONS_SCRIPT = path.join(CURRENT_DIR, "independentAssertions.js");
 
 export interface VerifierOptions {
-  readonly phase: "baseline" | "candidate";
+  readonly phase: AssertionPhase;
   readonly targetFilePath: string;
   readonly cwd: string;
   readonly timeoutMs?: number;

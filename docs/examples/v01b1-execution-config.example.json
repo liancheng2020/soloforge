@@ -1,0 +1,52 @@
+{
+  "role": "developer",
+  "tool": {
+    "kind": "claude_code_cli",
+    "executable": "claude",
+    "minVersion": "2.0.0",
+    "approvedExecutablePath": null
+  },
+  "connection": {
+    "name": "personal-gemini-compatible-gateway",
+    "provider": "gemini_via_compatible_gateway",
+    "protocol": "anthropic_messages_compatible",
+    "baseUrl": "https://your-compatible-gateway.example.invalid",
+    "authType": "api_key_env",
+    "credentialEnvVar": "SOLOFORGE_GEMINI_GATEWAY_API_KEY",
+    "viaGateway": true,
+    "gatewayName": "user-configured-gateway",
+    "declaredUpstream": "gemini-api",
+    "trustsUpstreamModelHeader": false
+  },
+  "model": {
+    "requestedModel": "gemini-2.5-pro",
+    "expectedModelFamily": "gemini",
+    "strictModelVerification": true,
+    "trustedAliasTarget": null
+  },
+  "policy": {
+    "allowRealExecution": false,
+    "allowSendRepoContent": false,
+    "workspaceMode": "disposable_temp_fixture",
+    "permissionMode": "acceptEdits",
+    "allowedTools": [
+      "Read",
+      "Edit"
+    ],
+    "disallowedTools": [
+      "Bash",
+      "PowerShell",
+      "WebFetch",
+      "WebSearch",
+      "Write",
+      "NotebookEdit"
+    ],
+    "isolationMode": "supervised_degraded",
+    "timeoutMs": 60000,
+    "killGraceMs": 400,
+    "confirmExitTimeoutMs": 1500,
+    "maxOutputBytes": 262144,
+    "maxBudgetUsd": 0.5,
+    "maxCliLaunches": 1
+  }
+}

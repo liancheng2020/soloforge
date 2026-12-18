@@ -1,7 +1,7 @@
-import { lstat, readdir, readFile, readlink, realpath } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { redactText } from "./redaction.js";
-import type { WorkspaceDiffSummary } from "./types.js";
+import { isSafeRelativePosixPath, type WorkspaceDiffSummary } from "./types.js";
 
 export interface WorkspaceSnapshot {
   readonly rootRealPath: string;
@@ -187,4 +187,40 @@ export function computeWorkspaceDiff(
     },
     diffText: redactedDiff,
   };
+}
+
+export async function applyApprovedChangesToCleanWorkspace(
+  cleanRootDir: string,
+  diffSummary: WorkspaceDiffSummary,
+  afterSnapshot: WorkspaceSnapshot,
+  trustedAllowedPaths: readonly string[],
+): Promise<void> {
+  const cleanRealRoot = await realpath(cleanRootDir);
+  const allowedSet = new Set(trustedAllowedPaths);
+
+  const resolveSafeTarget = (relPath: string): string => {
+    if (!isSafeRelativePosixPath(relPath) || !allowedSet.has(relPath)) {
+      throw new Error(`Refusing to replay unapproved path into clean workspace: ${relPath}`);
+    }
+    const resolved = path.resolve(cleanRealRoot, ...relPath.split("/"));
+    if (!isWithinRoot(cleanRealRoot, resolved)) {
+      throw new Error(`Replay target path escapes clean workspace: ${relPath}`);
+    }
+    return resolved;
+  };
+
+  for (const relPath of [...diffSummary.addedFiles, ...diffSummary.modifiedFiles]) {
+    const content = afterSnapshot.files.get(relPath);
+    if (content === undefined) {
+      throw new Error(`Missing candidate snapshot content for approved file: ${relPath}`);
+    }
+    const targetAbs = resolveSafeTarget(relPath);
+    await mkdir(path.dirname(targetAbs), { recursive: true });
+    await writeFile(targetAbs, content, "utf8");
+  }
+
+  for (const relPath of diffSummary.deletedFiles) {
+    const targetAbs = resolveSafeTarget(relPath);
+    await rm(targetAbs, { force: true });
+  }
 }

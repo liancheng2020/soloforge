@@ -1,0 +1,706 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+import {
+  isAgentRole,
+  isIsolationEffectiveMode,
+  isRecord,
+  isRunSource,
+  type AdapterName,
+  type AgentRole,
+  type IsolationEffectiveMode,
+} from "./types.js";
+
+export const CONNECTION_PROVIDERS = [
+  "mock",
+  "gemini_via_compatible_gateway",
+  "anthropic_compatible",
+] as const;
+export type ConnectionProvider = (typeof CONNECTION_PROVIDERS)[number];
+
+export const CONNECTION_PROTOCOLS = ["mock", "anthropic_messages_compatible"] as const;
+export type ConnectionProtocol = (typeof CONNECTION_PROTOCOLS)[number];
+
+export const CONNECTION_AUTH_TYPES = ["none", "api_key_env", "auth_token_env"] as const;
+export type ConnectionAuthType = (typeof CONNECTION_AUTH_TYPES)[number];
+
+export const SAFE_PERMISSION_MODES = ["acceptEdits", "dontAsk", "plan"] as const;
+export type SafePermissionMode = (typeof SAFE_PERMISSION_MODES)[number];
+
+export const TRUSTED_CLAUDE_CLI_NAME = "claude";
+
+export const FIXED_FIXTURE_ALLOWED_TOOLS: ReadonlySet<string> = new Set(["Read", "Edit"]);
+
+export const FORBIDDEN_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  "Bash",
+  "PowerShell",
+  "WebFetch",
+  "WebSearch",
+  "Write",
+  "NotebookEdit",
+]);
+
+export const DEFAULT_ALLOWED_TOOLS: readonly string[] = ["Read", "Edit"] as const;
+export const DEFAULT_DISALLOWED_TOOLS: readonly string[] = [
+  "Bash",
+  "PowerShell",
+  "WebFetch",
+  "WebSearch",
+  "Write",
+  "NotebookEdit",
+] as const;
+
+export const DEFAULT_CLAUDE_CODE_MIN_VERSION = "2.0.0";
+export const TRUSTED_CLAUDE_BASENAME_PATTERN = /^(?:claude(?:\.exe|\.cmd)?|cli\.m?js)$/i;
+
+const SHORT_MODEL_ALIAS_SET: ReadonlySet<string> = new Set([
+  "pro",
+  "flash",
+  "sonnet",
+  "opus",
+  "haiku",
+  "fable",
+  "mini",
+  "lite",
+  "nano",
+  "fast",
+  "default",
+  "latest",
+  "auto",
+]);
+
+export function isShortModelAlias(modelName: string): boolean {
+  const normalized = modelName.trim().toLowerCase();
+  if (normalized.length === 0) {
+    return false;
+  }
+  if (SHORT_MODEL_ALIAS_SET.has(normalized)) {
+    return true;
+  }
+  // Single-token identifier without separators or version digits (e.g. "gemini", "claude", "smart").
+  return !/[-_./:@\d]/.test(normalized);
+}
+
+export interface CliToolConfig {
+  readonly kind: AdapterName;
+  readonly executable: string;
+  readonly minVersion: string | null;
+  /**
+   * Optional user-explicitly-approved absolute path to a trusted CLI binary.
+   * Still validated at runtime against temp/workspace/project directories and file permissions.
+   */
+  readonly approvedExecutablePath?: string | null;
+}
+
+export interface ConnectionConfig {
+  readonly name: string;
+  readonly provider: ConnectionProvider;
+  readonly protocol: ConnectionProtocol;
+  readonly baseUrl: string | null;
+  readonly authType: ConnectionAuthType;
+  readonly credentialEnvVar: string | null;
+  readonly viaGateway: boolean;
+  readonly gatewayName: string | null;
+  readonly declaredUpstream: string | null;
+  readonly trustsUpstreamModelHeader: boolean;
+}
+
+export interface ModelConfig {
+  readonly requestedModel: string;
+  readonly expectedModelFamily: string | null;
+  readonly strictModelVerification: boolean;
+  /**
+   * Optional explicit concrete model ID that a short alias is expected to resolve to
+   * (e.g. requestedModel="pro" -> trustedAliasTarget="gemini-2.5-pro").
+   */
+  readonly trustedAliasTarget?: string | null;
+}
+
+export interface ExecutionPolicy {
+  readonly allowRealExecution: boolean;
+  readonly allowSendRepoContent: boolean;
+  readonly workspaceMode: "disposable_temp_fixture";
+  readonly permissionMode: SafePermissionMode;
+  readonly allowedTools: readonly string[];
+  readonly disallowedTools: readonly string[];
+  readonly isolationMode: IsolationEffectiveMode;
+  readonly timeoutMs: number;
+  readonly killGraceMs: number;
+  readonly confirmExitTimeoutMs: number;
+  readonly maxOutputBytes: number;
+  readonly maxBudgetUsd: number | null;
+  readonly maxCliLaunches: number;
+}
+
+export interface ExecutionProfile {
+  readonly role: AgentRole;
+  readonly tool: CliToolConfig;
+  readonly connection: ConnectionConfig;
+  readonly model: ModelConfig;
+  readonly policy: ExecutionPolicy;
+}
+
+export interface CredentialPresenceCheck {
+  readonly required: boolean;
+  readonly envVarName: string | null;
+  readonly present: boolean;
+}
+
+export interface ProfileValidationResult {
+  readonly valid: boolean;
+  readonly profile: ExecutionProfile | null;
+  readonly errors: readonly string[];
+}
+
+const ENV_VAR_NAME_PATTERN = /^[A-Z][A-Z0-9_]{1,127}$/;
+const SEMVER_PATTERN = /^\d+\.\d+\.\d+$/;
+const TOOL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isSafeHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item): item is string => typeof item === "string");
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+export function validateExecutionProfile(raw: unknown): ProfileValidationResult {
+  const errors: string[] = [];
+  if (!isRecord(raw)) {
+    return { valid: false, profile: null, errors: ["Execution profile must be a JSON object."] };
+  }
+
+  const rawRole = raw["role"];
+  const rawTool = raw["tool"];
+  const rawConnection = raw["connection"];
+  const rawModel = raw["model"];
+  const rawPolicy = raw["policy"];
+
+  const role: AgentRole = isAgentRole(rawRole) ? rawRole : "developer";
+  if (!isAgentRole(rawRole)) {
+    errors.push("Invalid role. Expected one of: developer, designer, tester, reviewer.");
+  }
+
+  // 1. Tool validation
+  let toolKind: AdapterName = "mock";
+  let executable = "claude";
+  let minVersion: string | null = null;
+  let approvedExecutablePath: string | null = null;
+  if (!isRecord(rawTool)) {
+    errors.push("Missing tool configuration object.");
+  } else {
+    const kind = rawTool["kind"];
+    if (!isRunSource(kind)) {
+      errors.push("Invalid tool.kind. Expected 'mock' or 'claude_code_cli'.");
+    } else {
+      toolKind = kind;
+    }
+    const rawExec = rawTool["executable"];
+    if (rawExec === undefined || rawExec === null) {
+      executable = toolKind === "claude_code_cli" ? TRUSTED_CLAUDE_CLI_NAME : process.execPath;
+    } else if (!isNonEmptyString(rawExec) || rawExec.includes("\0")) {
+      errors.push("tool.executable must be a non-empty trusted CLI name.");
+    } else {
+      const trimmedExec = rawExec.trim();
+      if (toolKind === "claude_code_cli") {
+        if (trimmedExec !== TRUSTED_CLAUDE_CLI_NAME) {
+          errors.push(
+            `tool.executable for claude_code_cli must be the trusted command name "${TRUSTED_CLAUDE_CLI_NAME}" (arbitrary paths or executables are prohibited in configuration; use tool.approvedExecutablePath for an explicitly approved binary path, or internal test hooks for Fake CLI).`,
+          );
+        } else {
+          executable = trimmedExec;
+        }
+      } else if (trimmedExec !== "node" && trimmedExec !== process.execPath) {
+        errors.push("tool.executable for mock adapter must be 'node' or the current Node.js runtime.");
+      } else {
+        executable = process.execPath;
+      }
+    }
+    const rawMinVer = rawTool["minVersion"];
+    if (rawMinVer === undefined || rawMinVer === null) {
+      minVersion = toolKind === "claude_code_cli" ? DEFAULT_CLAUDE_CODE_MIN_VERSION : null;
+    } else if (typeof rawMinVer !== "string" || !SEMVER_PATTERN.test(rawMinVer)) {
+      errors.push("tool.minVersion must be a semver string like '2.0.0' or null.");
+    } else {
+      minVersion = rawMinVer;
+    }
+    const rawApprovedPath = rawTool["approvedExecutablePath"];
+    if (rawApprovedPath !== undefined && rawApprovedPath !== null) {
+      if (toolKind !== "claude_code_cli") {
+        errors.push("tool.approvedExecutablePath is only supported for claude_code_cli.");
+      } else if (!isNonEmptyString(rawApprovedPath) || rawApprovedPath.includes("\0")) {
+        errors.push("tool.approvedExecutablePath must be a non-empty absolute path or null.");
+      } else {
+        const trimmedApproved = rawApprovedPath.trim();
+        const segments = trimmedApproved.split(/[\\/]+/);
+        if (!path.isAbsolute(trimmedApproved) || segments.includes("..")) {
+          errors.push(
+            "tool.approvedExecutablePath must be a clean absolute path without '..' traversal segments.",
+          );
+        } else if (!TRUSTED_CLAUDE_BASENAME_PATTERN.test(path.basename(trimmedApproved))) {
+          errors.push(
+            "tool.approvedExecutablePath must point to a recognized Claude Code CLI executable name (claude / claude.exe / cli.js).",
+          );
+        } else {
+          approvedExecutablePath = trimmedApproved;
+        }
+      }
+    }
+  }
+
+  // 2. Connection validation
+  let connName = "";
+  let provider: ConnectionProvider = "mock";
+  let protocol: ConnectionProtocol = "mock";
+  let baseUrl: string | null = null;
+  let authType: ConnectionAuthType = "none";
+  let credentialEnvVar: string | null = null;
+  let viaGateway = false;
+  let gatewayName: string | null = null;
+  let declaredUpstream: string | null = null;
+  let trustsUpstreamModelHeader = false;
+
+  if (!isRecord(rawConnection)) {
+    errors.push("Missing connection configuration object.");
+  } else {
+    if (!isNonEmptyString(rawConnection["name"])) {
+      errors.push("connection.name must be a non-empty string.");
+    } else {
+      connName = rawConnection["name"].trim();
+    }
+    const rawProvider = rawConnection["provider"];
+    if (
+      typeof rawProvider !== "string" ||
+      !(CONNECTION_PROVIDERS as readonly string[]).includes(rawProvider)
+    ) {
+      errors.push(`Invalid connection.provider. Allowed: ${CONNECTION_PROVIDERS.join(", ")}.`);
+    } else {
+      provider = rawProvider as ConnectionProvider;
+    }
+    const rawProtocol = rawConnection["protocol"];
+    if (
+      typeof rawProtocol !== "string" ||
+      !(CONNECTION_PROTOCOLS as readonly string[]).includes(rawProtocol)
+    ) {
+      errors.push(`Invalid connection.protocol. Allowed: ${CONNECTION_PROTOCOLS.join(", ")}.`);
+    } else {
+      protocol = rawProtocol as ConnectionProtocol;
+    }
+    const rawBaseUrl = rawConnection["baseUrl"];
+    if (rawBaseUrl !== undefined && rawBaseUrl !== null) {
+      if (typeof rawBaseUrl !== "string" || !isSafeHttpUrl(rawBaseUrl.trim())) {
+        errors.push("connection.baseUrl must be a valid http:// or https:// URL when provided.");
+      } else {
+        baseUrl = rawBaseUrl.trim();
+      }
+    }
+    const rawAuthType = rawConnection["authType"];
+    if (
+      typeof rawAuthType !== "string" ||
+      !(CONNECTION_AUTH_TYPES as readonly string[]).includes(rawAuthType)
+    ) {
+      errors.push(`Invalid connection.authType. Allowed: ${CONNECTION_AUTH_TYPES.join(", ")}.`);
+    } else {
+      authType = rawAuthType as ConnectionAuthType;
+    }
+    const rawCredVar = rawConnection["credentialEnvVar"];
+    if (rawCredVar !== undefined && rawCredVar !== null) {
+      if (typeof rawCredVar !== "string" || !ENV_VAR_NAME_PATTERN.test(rawCredVar)) {
+        errors.push(
+          "connection.credentialEnvVar must be an uppercase environment variable name (e.g. SOLOFORGE_GEMINI_GATEWAY_API_KEY), never a literal secret.",
+        );
+      } else {
+        credentialEnvVar = rawCredVar;
+      }
+    }
+    if (authType !== "none" && credentialEnvVar === null) {
+      errors.push("connection.credentialEnvVar is required when connection.authType is not 'none'.");
+    }
+    if (authType === "none" && credentialEnvVar !== null) {
+      errors.push("connection.credentialEnvVar must be null when connection.authType is 'none'.");
+    }
+    if (typeof rawConnection["viaGateway"] === "boolean") {
+      viaGateway = rawConnection["viaGateway"];
+    } else if (rawConnection["viaGateway"] !== undefined) {
+      errors.push("connection.viaGateway must be a boolean.");
+    }
+    if (rawConnection["gatewayName"] !== undefined && rawConnection["gatewayName"] !== null) {
+      if (!isNonEmptyString(rawConnection["gatewayName"])) {
+        errors.push("connection.gatewayName must be a non-empty string or null.");
+      } else {
+        gatewayName = rawConnection["gatewayName"].trim();
+      }
+    }
+    if (
+      rawConnection["declaredUpstream"] !== undefined &&
+      rawConnection["declaredUpstream"] !== null
+    ) {
+      if (!isNonEmptyString(rawConnection["declaredUpstream"])) {
+        errors.push("connection.declaredUpstream must be a non-empty string or null.");
+      } else {
+        declaredUpstream = rawConnection["declaredUpstream"].trim();
+      }
+    }
+    if (typeof rawConnection["trustsUpstreamModelHeader"] === "boolean") {
+      trustsUpstreamModelHeader = rawConnection["trustsUpstreamModelHeader"];
+    } else if (rawConnection["trustsUpstreamModelHeader"] !== undefined) {
+      errors.push("connection.trustsUpstreamModelHeader must be a boolean.");
+    }
+    if (viaGateway && baseUrl === null) {
+      errors.push("connection.baseUrl is required when connection.viaGateway is true.");
+    }
+    if (toolKind === "claude_code_cli" && protocol !== "anthropic_messages_compatible") {
+      errors.push(
+        "Claude Code CLI connections must use protocol 'anthropic_messages_compatible'.",
+      );
+    }
+    if (
+      toolKind === "claude_code_cli" &&
+      provider === "gemini_via_compatible_gateway" &&
+      !viaGateway
+    ) {
+      errors.push(
+        "provider 'gemini_via_compatible_gateway' requires viaGateway=true and a verified compatible gateway baseUrl.",
+      );
+    }
+  }
+
+  // 3. Model validation
+  let requestedModel = "";
+  let expectedModelFamily: string | null = null;
+  let strictModelVerification = true;
+  let trustedAliasTarget: string | null = null;
+  if (!isRecord(rawModel)) {
+    errors.push("Missing model configuration object.");
+  } else {
+    if (toolKind === "claude_code_cli") {
+      if (!isNonEmptyString(rawModel["requestedModel"])) {
+        errors.push("model.requestedModel must be a non-empty string for Claude Code CLI.");
+      } else {
+        requestedModel = rawModel["requestedModel"].trim();
+      }
+    } else if (typeof rawModel["requestedModel"] === "string") {
+      requestedModel = rawModel["requestedModel"].trim();
+    }
+    const rawFamily = rawModel["expectedModelFamily"];
+    if (rawFamily !== undefined && rawFamily !== null) {
+      if (!isNonEmptyString(rawFamily)) {
+        errors.push("model.expectedModelFamily must be a non-empty string or null.");
+      } else {
+        expectedModelFamily = rawFamily.trim().toLowerCase();
+      }
+    }
+    if (typeof rawModel["strictModelVerification"] === "boolean") {
+      strictModelVerification = rawModel["strictModelVerification"];
+    } else if (rawModel["strictModelVerification"] !== undefined) {
+      errors.push("model.strictModelVerification must be a boolean.");
+    }
+    const rawAliasTarget = rawModel["trustedAliasTarget"];
+    if (rawAliasTarget !== undefined && rawAliasTarget !== null) {
+      if (!isNonEmptyString(rawAliasTarget)) {
+        errors.push("model.trustedAliasTarget must be a non-empty concrete model ID or null.");
+      } else {
+        const trimmedTarget = rawAliasTarget.trim();
+        if (isShortModelAlias(trimmedTarget)) {
+          errors.push(
+            `model.trustedAliasTarget ("${trimmedTarget}") must be a concrete model ID, not another short alias.`,
+          );
+        } else {
+          trustedAliasTarget = trimmedTarget;
+        }
+      }
+    }
+  }
+
+  // 4. Policy validation
+  let allowRealExecution = false;
+  let allowSendRepoContent = false;
+  let permissionMode: SafePermissionMode = "acceptEdits";
+  let allowedTools: readonly string[] = DEFAULT_ALLOWED_TOOLS;
+  let disallowedTools: readonly string[] = DEFAULT_DISALLOWED_TOOLS;
+  let isolationMode: IsolationEffectiveMode = "strict_isolated";
+  let timeoutMs = 60_000;
+  let killGraceMs = 400;
+  let confirmExitTimeoutMs = 1500;
+  let maxOutputBytes = 256 * 1024;
+  let maxBudgetUsd: number | null = null;
+  let maxCliLaunches = 1;
+
+  if (!isRecord(rawPolicy)) {
+    errors.push("Missing policy configuration object.");
+  } else {
+    if (typeof rawPolicy["allowRealExecution"] === "boolean") {
+      allowRealExecution = rawPolicy["allowRealExecution"];
+    } else if (rawPolicy["allowRealExecution"] !== undefined) {
+      errors.push("policy.allowRealExecution must be a boolean.");
+    }
+    if (typeof rawPolicy["allowSendRepoContent"] === "boolean") {
+      allowSendRepoContent = rawPolicy["allowSendRepoContent"];
+    } else if (rawPolicy["allowSendRepoContent"] !== undefined) {
+      errors.push("policy.allowSendRepoContent must be a boolean.");
+    }
+    const wsMode = rawPolicy["workspaceMode"];
+    if (wsMode !== undefined && wsMode !== "disposable_temp_fixture") {
+      errors.push("policy.workspaceMode must be 'disposable_temp_fixture' in V01-B1.");
+    }
+    const rawPerm = rawPolicy["permissionMode"];
+    if (rawPerm !== undefined) {
+      if (
+        typeof rawPerm !== "string" ||
+        !(SAFE_PERMISSION_MODES as readonly string[]).includes(rawPerm)
+      ) {
+        errors.push(
+          `Invalid or forbidden policy.permissionMode '${String(rawPerm)}'. Allowed: ${SAFE_PERMISSION_MODES.join(", ")} (bypassPermissions/skip-permissions are strictly prohibited).`,
+        );
+      } else {
+        permissionMode = rawPerm as SafePermissionMode;
+      }
+    }
+    if (rawPolicy["allowedTools"] !== undefined) {
+      if (
+        !isStringArray(rawPolicy["allowedTools"]) ||
+        rawPolicy["allowedTools"].length === 0 ||
+        !rawPolicy["allowedTools"].every((tool) => TOOL_NAME_PATTERN.test(tool))
+      ) {
+        errors.push("policy.allowedTools must be a non-empty array of valid tool names.");
+      } else {
+        const disallowed = rawPolicy["allowedTools"].filter(
+          (tool) => !FIXED_FIXTURE_ALLOWED_TOOLS.has(tool),
+        );
+        if (disallowed.length > 0) {
+          errors.push(
+            `policy.allowedTools for V01-B1 fixed fixture only permits whitelist [Read, Edit]; rejected: ${disallowed.join(", ")}.`,
+          );
+        } else {
+          allowedTools = [...new Set(rawPolicy["allowedTools"])];
+        }
+      }
+    }
+    if (rawPolicy["disallowedTools"] !== undefined) {
+      if (
+        !isStringArray(rawPolicy["disallowedTools"]) ||
+        !rawPolicy["disallowedTools"].every((tool) => TOOL_NAME_PATTERN.test(tool))
+      ) {
+        errors.push("policy.disallowedTools must be an array of valid tool names.");
+      } else {
+        disallowedTools = [...new Set(rawPolicy["disallowedTools"])];
+      }
+    }
+    if (rawPolicy["isolationMode"] !== undefined) {
+      if (!isIsolationEffectiveMode(rawPolicy["isolationMode"])) {
+        errors.push(
+          "policy.isolationMode must be 'strict_isolated' or 'supervised_degraded'.",
+        );
+      } else {
+        isolationMode = rawPolicy["isolationMode"];
+      }
+    }
+    if (rawPolicy["timeoutMs"] !== undefined) {
+      if (!isPositiveInteger(rawPolicy["timeoutMs"])) {
+        errors.push("policy.timeoutMs must be a positive integer.");
+      } else {
+        timeoutMs = rawPolicy["timeoutMs"];
+      }
+    }
+    if (rawPolicy["killGraceMs"] !== undefined) {
+      if (!isPositiveInteger(rawPolicy["killGraceMs"])) {
+        errors.push("policy.killGraceMs must be a positive integer.");
+      } else {
+        killGraceMs = rawPolicy["killGraceMs"];
+      }
+    }
+    if (rawPolicy["confirmExitTimeoutMs"] !== undefined) {
+      if (!isPositiveInteger(rawPolicy["confirmExitTimeoutMs"])) {
+        errors.push("policy.confirmExitTimeoutMs must be a positive integer.");
+      } else {
+        confirmExitTimeoutMs = rawPolicy["confirmExitTimeoutMs"];
+      }
+    }
+    if (rawPolicy["maxOutputBytes"] !== undefined) {
+      if (!isPositiveInteger(rawPolicy["maxOutputBytes"])) {
+        errors.push("policy.maxOutputBytes must be a positive integer.");
+      } else {
+        maxOutputBytes = rawPolicy["maxOutputBytes"];
+      }
+    }
+    if (rawPolicy["maxBudgetUsd"] !== undefined && rawPolicy["maxBudgetUsd"] !== null) {
+      if (
+        typeof rawPolicy["maxBudgetUsd"] !== "number" ||
+        !Number.isFinite(rawPolicy["maxBudgetUsd"]) ||
+        rawPolicy["maxBudgetUsd"] <= 0
+      ) {
+        errors.push("policy.maxBudgetUsd must be a positive finite number or null.");
+      } else {
+        maxBudgetUsd = rawPolicy["maxBudgetUsd"];
+      }
+    }
+    if (rawPolicy["maxCliLaunches"] !== undefined) {
+      if (!isPositiveInteger(rawPolicy["maxCliLaunches"]) || rawPolicy["maxCliLaunches"] > 1) {
+        errors.push("policy.maxCliLaunches must be 1 in V01-B1 (automatic paid retries are disabled).");
+      } else {
+        maxCliLaunches = rawPolicy["maxCliLaunches"];
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, profile: null, errors };
+  }
+
+  return {
+    valid: true,
+    profile: {
+      role,
+      tool: {
+        kind: toolKind,
+        executable,
+        minVersion,
+        ...(approvedExecutablePath !== null ? { approvedExecutablePath } : {}),
+      },
+      connection: {
+        name: connName,
+        provider,
+        protocol,
+        baseUrl,
+        authType,
+        credentialEnvVar,
+        viaGateway,
+        gatewayName,
+        declaredUpstream,
+        trustsUpstreamModelHeader,
+      },
+      model: {
+        requestedModel,
+        expectedModelFamily,
+        strictModelVerification,
+        ...(trustedAliasTarget !== null ? { trustedAliasTarget } : {}),
+      },
+      policy: {
+        allowRealExecution,
+        allowSendRepoContent,
+        workspaceMode: "disposable_temp_fixture",
+        permissionMode,
+        allowedTools,
+        disallowedTools,
+        isolationMode,
+        timeoutMs,
+        killGraceMs,
+        confirmExitTimeoutMs,
+        maxOutputBytes,
+        maxBudgetUsd,
+        maxCliLaunches,
+      },
+    },
+    errors: [],
+  };
+}
+
+export async function loadExecutionProfileFromFile(filePath: string): Promise<ExecutionProfile> {
+  const resolved = path.resolve(filePath);
+  const rawText = await readFile(resolved, "utf8");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Execution config file is not valid JSON: ${path.basename(resolved)}`);
+  }
+  const validation = validateExecutionProfile(parsed);
+  if (!validation.valid || validation.profile === null) {
+    throw new Error(`Invalid execution profile: ${validation.errors.join(" ")}`);
+  }
+  return validation.profile;
+}
+
+export function createDefaultMockProfile(overrides?: {
+  readonly timeoutMs?: number;
+  readonly killGraceMs?: number;
+  readonly confirmExitTimeoutMs?: number;
+  readonly maxOutputBytes?: number;
+}): ExecutionProfile {
+  return {
+    role: "developer",
+    tool: {
+      kind: "mock",
+      executable: process.execPath,
+      minVersion: null,
+    },
+    connection: {
+      name: "offline-mock",
+      provider: "mock",
+      protocol: "mock",
+      baseUrl: null,
+      authType: "none",
+      credentialEnvVar: null,
+      viaGateway: false,
+      gatewayName: null,
+      declaredUpstream: null,
+      trustsUpstreamModelHeader: false,
+    },
+    model: {
+      requestedModel: "mock-deterministic",
+      expectedModelFamily: null,
+      strictModelVerification: false,
+    },
+    policy: {
+      allowRealExecution: false,
+      allowSendRepoContent: false,
+      workspaceMode: "disposable_temp_fixture",
+      permissionMode: "acceptEdits",
+      allowedTools: DEFAULT_ALLOWED_TOOLS,
+      disallowedTools: DEFAULT_DISALLOWED_TOOLS,
+      isolationMode: "supervised_degraded",
+      timeoutMs: overrides?.timeoutMs ?? 15_000,
+      killGraceMs: overrides?.killGraceMs ?? 400,
+      confirmExitTimeoutMs: overrides?.confirmExitTimeoutMs ?? 1500,
+      maxOutputBytes: overrides?.maxOutputBytes ?? 256 * 1024,
+      maxBudgetUsd: null,
+      maxCliLaunches: 1,
+    },
+  };
+}
+
+export function inspectCredentialReference(
+  connection: ConnectionConfig,
+  envSource: NodeJS.ProcessEnv = process.env,
+): CredentialPresenceCheck {
+  if (connection.authType === "none") {
+    return { required: false, envVarName: null, present: true };
+  }
+  const envVarName = connection.credentialEnvVar;
+  if (envVarName === null) {
+    return { required: true, envVarName: null, present: false };
+  }
+  const raw = envSource[envVarName];
+  const present = typeof raw === "string" && raw.trim().length > 0;
+  return { required: true, envVarName, present };
+}
+
+/**
+ * Internal helper that reads the configured credential ONLY for passing into the
+ * isolated child process environment. Never log or serialize its return value.
+ */
+export function resolveCredentialValueForIsolatedChild(
+  connection: ConnectionConfig,
+  envSource: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (connection.authType === "none" || connection.credentialEnvVar === null) {
+    return null;
+  }
+  const raw = envSource[connection.credentialEnvVar];
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    return null;
+  }
+  return raw.trim();
+}

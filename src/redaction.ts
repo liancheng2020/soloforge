@@ -216,6 +216,9 @@ export function normalizeLegacyReportEvidence(raw: unknown): unknown {
     diffPath: normalizeField(evidence["diffPath"]),
     baselineVerifierPath: normalizeField(evidence["baselineVerifierPath"]),
     candidateVerifierPath: normalizeField(evidence["candidateVerifierPath"]),
+    ...(evidence["cleanReplayVerifierPath"] !== undefined
+      ? { cleanReplayVerifierPath: normalizeField(evidence["cleanReplayVerifierPath"]) }
+      : {}),
   };
 
   const rawChanges = raw["changes"];
@@ -230,6 +233,136 @@ export function normalizeLegacyReportEvidence(raw: unknown): unknown {
     ...raw,
     evidence: normalizedEvidence,
     changes: normalizedChanges,
+  };
+}
+
+/**
+ * Safely adapts historical v01-b.1 reports (which predated executionMode, split CLI/OS isolation,
+ * verifiedUpstreamModel, and conversationTurns) into explicit legacy_unverified records.
+ * Never infers legacy reports as real AI model calls, verified upstream models, or real costs.
+ */
+export function normalizeLegacyV01B1Report(raw: unknown): unknown {
+  if (!isRecord(raw) || raw["schemaVersion"] !== "v01-b.1") {
+    return raw;
+  }
+  const source = raw["source"];
+  const rawModel = raw["model"];
+  const rawUsage = raw["usage"];
+  const rawCost = raw["cost"];
+  const rawIsolationMode = raw["isolationMode"];
+
+  if (
+    (source !== "mock" && source !== "claude_code_cli") ||
+    !isRecord(rawModel) ||
+    !isRecord(rawUsage) ||
+    !isRecord(rawCost) ||
+    (rawIsolationMode !== "strict_isolated" &&
+      rawIsolationMode !== "supervised_degraded" &&
+      rawIsolationMode !== "blocked")
+  ) {
+    return raw;
+  }
+
+  const isMock = source === "mock";
+  const rawIsolation = raw["isolation"];
+  const requestedIsolation =
+    isRecord(rawIsolation) &&
+    (rawIsolation["requestedMode"] === "strict_isolated" ||
+      rawIsolation["requestedMode"] === "supervised_degraded")
+      ? rawIsolation["requestedMode"]
+      : rawIsolationMode === "strict_isolated"
+        ? "strict_isolated"
+        : "supervised_degraded";
+  const effectiveIsolation =
+    raw["status"] === "blocked" && raw["failureCode"] === "isolation_unsupported"
+      ? "blocked"
+      : "supervised_degraded";
+
+  const normalizedModel = isMock
+    ? {
+        requestedModel: rawModel["requestedModel"] ?? null,
+        returnedModel: rawModel["returnedModel"] ?? null,
+        verifiedUpstreamModel: null,
+        expectedModelFamily: rawModel["expectedModelFamily"] ?? null,
+        verificationStatus: "not_applicable",
+        verificationReason:
+          typeof rawModel["verificationReason"] === "string" &&
+          rawModel["verificationReason"].trim().length > 0
+            ? rawModel["verificationReason"]
+            : "Offline deterministic mock test double (not AI).",
+      }
+    : {
+        requestedModel: rawModel["requestedModel"] ?? null,
+        returnedModel: rawModel["returnedModel"] ?? null,
+        verifiedUpstreamModel: null,
+        expectedModelFamily: rawModel["expectedModelFamily"] ?? null,
+        verificationStatus: "legacy_unverified",
+        verificationReason:
+          "Historical v01-b.1 report lacks executionMode/upstream attestation schema; treated as legacy unverified data (not certified as a real model call).",
+      };
+
+  const normalizedUsage = isMock
+    ? {
+        cliLaunchCount: rawUsage["cliLaunchCount"],
+        conversationTurns: rawUsage["conversationTurns"] ?? null,
+        apiRequestCount: rawUsage["apiRequestCount"] ?? 0,
+        inputTokens: rawUsage["inputTokens"] ?? null,
+        outputTokens: rawUsage["outputTokens"] ?? null,
+        cacheReadInputTokens: rawUsage["cacheReadInputTokens"] ?? null,
+        cacheCreationInputTokens: rawUsage["cacheCreationInputTokens"] ?? null,
+        totalTokens: rawUsage["totalTokens"] ?? null,
+        source: "not_applicable",
+      }
+    : {
+        cliLaunchCount: rawUsage["cliLaunchCount"],
+        conversationTurns: rawUsage["conversationTurns"] ?? null,
+        // Legacy v01-b.1 conflated num_turns with apiRequestCount and lacked executionMode provenance.
+        apiRequestCount: null,
+        inputTokens: rawUsage["inputTokens"] ?? null,
+        outputTokens: rawUsage["outputTokens"] ?? null,
+        cacheReadInputTokens: rawUsage["cacheReadInputTokens"] ?? null,
+        cacheCreationInputTokens: rawUsage["cacheCreationInputTokens"] ?? null,
+        totalTokens: rawUsage["totalTokens"] ?? null,
+        source: "legacy_unverified",
+      };
+
+  const normalizedCost = isMock
+    ? {
+        totalUsd: rawCost["totalUsd"] ?? null,
+        currency: rawCost["currency"],
+        source: "not_applicable",
+        budgetCapUsd: rawCost["budgetCapUsd"] ?? null,
+        hardCapEnforced: typeof rawCost["hardCapEnforced"] === "boolean" ? rawCost["hardCapEnforced"] : true,
+      }
+    : {
+        totalUsd: rawCost["totalUsd"] ?? null,
+        currency: rawCost["currency"],
+        source: "legacy_unverified",
+        budgetCapUsd: rawCost["budgetCapUsd"] ?? null,
+        hardCapEnforced: false,
+      };
+
+  const normalizedIsolation = {
+    requestedMode: requestedIsolation,
+    effectiveMode: effectiveIsolation,
+    cliPermissionRestrictionsEnforced: false,
+    osSandboxEnforced: false,
+    osSandboxAppliesToActor: false,
+    osSandboxAppliesToCandidateVerification: false,
+    gaps: [
+      "Historical v01-b.1 report predates split CLI/OS isolation verification; treated as unverified historical data.",
+    ],
+  };
+
+  return {
+    ...raw,
+    isAi: false,
+    executionMode: isMock ? "mock" : "legacy_unverified",
+    model: normalizedModel,
+    usage: normalizedUsage,
+    cost: normalizedCost,
+    isolationMode: effectiveIsolation,
+    isolation: normalizedIsolation,
   };
 }
 
@@ -250,6 +383,9 @@ function sanitizeEvidencePaths(evidence: EvidencePaths, runId: string): Evidence
     diffPath: sanitizeNullableFile(evidence.diffPath),
     baselineVerifierPath: sanitizeNullableFile(evidence.baselineVerifierPath),
     candidateVerifierPath: sanitizeNullableFile(evidence.candidateVerifierPath),
+    ...(evidence.cleanReplayVerifierPath !== undefined
+      ? { cleanReplayVerifierPath: sanitizeNullableFile(evidence.cleanReplayVerifierPath) }
+      : {}),
   };
 }
 
@@ -320,5 +456,80 @@ export function sanitizeRunReport(report: RunReport): RunReport {
         : sanitizeWorkspaceDiffSummary(report.changes, evidenceContext),
     sanitizedError: report.sanitizedError === null ? null : redactText(report.sanitizedError),
     evidence: sanitizeEvidencePaths(report.evidence, report.runId),
+    ...(report.executionMode !== undefined ? { executionMode: report.executionMode } : {}),
+    ...(report.role !== undefined ? { role: report.role } : {}),
+    ...(report.connectionName !== undefined
+      ? {
+          connectionName:
+            report.connectionName === null ? null : redactText(report.connectionName),
+        }
+      : {}),
+    ...(report.adapter !== undefined
+      ? {
+          adapter: {
+            name: report.adapter.name,
+            cliVersion:
+              report.adapter.cliVersion === null ? null : redactText(report.adapter.cliVersion),
+            executable:
+              report.adapter.executable === null ? null : redactText(report.adapter.executable),
+          },
+        }
+      : {}),
+    ...(report.model !== undefined
+      ? {
+          model: {
+            requestedModel:
+              report.model.requestedModel === null
+                ? null
+                : redactText(report.model.requestedModel),
+            returnedModel:
+              report.model.returnedModel === null ? null : redactText(report.model.returnedModel),
+            verifiedUpstreamModel:
+              report.model.verifiedUpstreamModel === null
+                ? null
+                : redactText(report.model.verifiedUpstreamModel),
+            expectedModelFamily:
+              report.model.expectedModelFamily === null
+                ? null
+                : redactText(report.model.expectedModelFamily),
+            verificationStatus: report.model.verificationStatus,
+            verificationReason: redactText(report.model.verificationReason),
+          },
+        }
+      : {}),
+    ...(report.usage !== undefined ? { usage: { ...report.usage } } : {}),
+    ...(report.cost !== undefined ? { cost: { ...report.cost } } : {}),
+    ...(report.isolationMode !== undefined ? { isolationMode: report.isolationMode } : {}),
+    ...(report.isolation !== undefined
+      ? {
+          isolation: {
+            requestedMode: report.isolation.requestedMode,
+            effectiveMode: report.isolation.effectiveMode,
+            cliPermissionRestrictionsEnforced: report.isolation.cliPermissionRestrictionsEnforced,
+            osSandboxEnforced: report.isolation.osSandboxEnforced,
+            osSandboxAppliesToActor: report.isolation.osSandboxAppliesToActor,
+            osSandboxAppliesToCandidateVerification:
+              report.isolation.osSandboxAppliesToCandidateVerification,
+            gaps: report.isolation.gaps.map((gap) => redactText(gap)),
+          },
+        }
+      : {}),
+    ...(report.stages !== undefined ? { stages: { ...report.stages } } : {}),
+    ...(report.textResponse !== undefined
+      ? {
+          textResponse: report.textResponse === null ? null : redactText(report.textResponse),
+        }
+      : {}),
+    ...(report.permissionDenials !== undefined
+      ? { permissionDenials: report.permissionDenials.map((item) => redactText(item)) }
+      : {}),
+    ...(report.cleanReplayAssertions !== undefined
+      ? {
+          cleanReplayAssertions:
+            report.cleanReplayAssertions === null
+              ? null
+              : sanitizeAssertionRunResult(report.cleanReplayAssertions),
+        }
+      : {}),
   };
 }

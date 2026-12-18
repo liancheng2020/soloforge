@@ -1,0 +1,232 @@
+{
+  "schemaVersion": "v01-b.2",
+  "runId": "run-20261218-030000-exampleb",
+  "source": "claude_code_cli",
+  "isAi": false,
+  "scenario": "natural_language_task",
+  "status": "passed",
+  "failureCode": null,
+  "startedAt": "2026-12-18T03:00:00.100Z",
+  "finishedAt": "2026-12-18T03:00:00.420Z",
+  "durationMs": 320,
+  "isolationNotice": "CLI permission restrictions, workspace diff/symlink scans, and isolated CLI config directories enforce fixture boundaries but do not replace OS-level process/filesystem/network sandboxing for the CLI or candidate code verification.",
+  "workspaceMode": "disposable_temp_fixture",
+  "actorExecution": {
+    "executable": "<fake-cli-runtime>",
+    "pid": 48210,
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "cancelled": false,
+    "exitConfirmed": true,
+    "outputTruncated": false,
+    "durationMs": 180,
+    "spawnErrorCode": null
+  },
+  "actorClaim": null,
+  "baselineAssertions": {
+    "phase": "baseline",
+    "status": "failed",
+    "totalTests": 4,
+    "passedTests": 1,
+    "failedTests": 3,
+    "exitCode": 1,
+    "signal": null,
+    "durationMs": 25,
+    "cases": [
+      {
+        "name": "removes_empty_tags_and_preserves_order_and_duplicates",
+        "passed": false,
+        "expected": "[\"A\",\"B\",\"A\"]",
+        "actual": "[\"A\",\"\",\"B\",\"A\"]",
+        "message": "Expected values to be strictly deep-equal"
+      },
+      {
+        "name": "handles_empty_array",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "handles_all_empty_tags",
+        "passed": false,
+        "expected": "[]",
+        "actual": "[\"\",\"   \",\"\\t\"]",
+        "message": "Expected values to be strictly deep-equal"
+      },
+      {
+        "name": "preserves_order_with_leading_and_trailing_empty_tags",
+        "passed": false,
+        "expected": "[\"first\",\"second\",\"first\"]",
+        "actual": "[\"\",\"first\",\"\",\"second\",\"first\",\"\"]",
+        "message": "Expected values to be strictly deep-equal"
+      }
+    ],
+    "error": "3 of 4 independent assertions failed."
+  },
+  "candidateAssertions": {
+    "phase": "candidate",
+    "status": "passed",
+    "totalTests": 4,
+    "passedTests": 4,
+    "failedTests": 0,
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 24,
+    "cases": [
+      {
+        "name": "removes_empty_tags_and_preserves_order_and_duplicates",
+        "passed": true,
+        "expected": "[\"A\",\"B\",\"A\"]",
+        "actual": "[\"A\",\"B\",\"A\"]",
+        "message": null
+      },
+      {
+        "name": "handles_empty_array",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "handles_all_empty_tags",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "preserves_order_with_leading_and_trailing_empty_tags",
+        "passed": true,
+        "expected": "[\"first\",\"second\",\"first\"]",
+        "actual": "[\"first\",\"second\",\"first\"]",
+        "message": null
+      }
+    ],
+    "error": null
+  },
+  "changes": {
+    "allowedPaths": [
+      "src/tags.mjs"
+    ],
+    "changedFiles": [
+      "src/tags.mjs"
+    ],
+    "addedFiles": [],
+    "modifiedFiles": [
+      "src/tags.mjs"
+    ],
+    "deletedFiles": [],
+    "unauthorizedPaths": [],
+    "symlinkViolations": [],
+    "diffPath": "run-20261218-030000-exampleb/workspace.diff"
+  },
+  "sanitizedError": null,
+  "evidence": {
+    "runDir": "run-20261218-030000-exampleb",
+    "reportPath": "run-20261218-030000-exampleb/report.json",
+    "actorStdoutPath": "run-20261218-030000-exampleb/actor.stdout.log",
+    "actorStderrPath": "run-20261218-030000-exampleb/actor.stderr.log",
+    "diffPath": "run-20261218-030000-exampleb/workspace.diff",
+    "baselineVerifierPath": "run-20261218-030000-exampleb/baseline-verifier.json",
+    "candidateVerifierPath": "run-20261218-030000-exampleb/candidate-verifier.json",
+    "cleanReplayVerifierPath": "run-20261218-030000-exampleb/clean-replay-verifier.json"
+  },
+  "executionMode": "fake_cli",
+  "role": "developer",
+  "connectionName": "personal-gemini-compatible-gateway",
+  "adapter": {
+    "name": "claude_code_cli",
+    "cliVersion": "2.1.351",
+    "executable": "<fake-cli-runtime>"
+  },
+  "model": {
+    "requestedModel": "gemini-2.5-pro",
+    "returnedModel": "gemini-2.5-pro",
+    "verifiedUpstreamModel": null,
+    "expectedModelFamily": "gemini",
+    "verificationStatus": "simulated_unverified",
+    "verificationReason": "Fake CLI simulated upstream attestation (gemini-2.5-pro-001, requestId=req-example-001); simulated runs cannot certify a real upstream model."
+  },
+  "usage": {
+    "cliLaunchCount": 1,
+    "conversationTurns": 3,
+    "apiRequestCount": null,
+    "inputTokens": 1200,
+    "outputTokens": 340,
+    "cacheReadInputTokens": 200,
+    "cacheCreationInputTokens": 0,
+    "totalTokens": 1740,
+    "source": "simulated_fake_cli"
+  },
+  "cost": {
+    "totalUsd": 0.0125,
+    "currency": "USD",
+    "source": "simulated_fake_cli",
+    "budgetCapUsd": 0.5,
+    "hardCapEnforced": false
+  },
+  "isolationMode": "supervised_degraded",
+  "isolation": {
+    "requestedMode": "supervised_degraded",
+    "effectiveMode": "supervised_degraded",
+    "cliPermissionRestrictionsEnforced": true,
+    "osSandboxEnforced": false,
+    "osSandboxAppliesToActor": false,
+    "osSandboxAppliesToCandidateVerification": false,
+    "gaps": [
+      "OS-level process/filesystem/network sandboxing is not enforced for the Claude Code CLI process in V01-B1.",
+      "OS-level sandboxing is not enforced when executing untrusted candidate code during candidate and clean-replay verification in V01-B1."
+    ]
+  },
+  "stages": {
+    "textResponseSucceeded": true,
+    "codeModificationSucceeded": true,
+    "taskVerificationSucceeded": true,
+    "cleanReplaySucceeded": true
+  },
+  "textResponse": "Updated src/tags.mjs to filter empty tags while preserving order and duplicates.",
+  "permissionDenials": [],
+  "cleanReplayAssertions": {
+    "phase": "clean_replay",
+    "status": "passed",
+    "totalTests": 4,
+    "passedTests": 4,
+    "failedTests": 0,
+    "exitCode": 0,
+    "signal": null,
+    "durationMs": 23,
+    "cases": [
+      {
+        "name": "removes_empty_tags_and_preserves_order_and_duplicates",
+        "passed": true,
+        "expected": "[\"A\",\"B\",\"A\"]",
+        "actual": "[\"A\",\"B\",\"A\"]",
+        "message": null
+      },
+      {
+        "name": "handles_empty_array",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "handles_all_empty_tags",
+        "passed": true,
+        "expected": "[]",
+        "actual": "[]",
+        "message": null
+      },
+      {
+        "name": "preserves_order_with_leading_and_trailing_empty_tags",
+        "passed": true,
+        "expected": "[\"first\",\"second\",\"first\"]",
+        "actual": "[\"first\",\"second\",\"first\"]",
+        "message": null
+      }
+    ],
+    "error": null
+  }
+}
