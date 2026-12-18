@@ -37,6 +37,9 @@ npm run demo
 npm run preflight -- --config docs/examples/v01b1-execution-config.example.json
 npm run preflight -- --config docs/examples/v01b1-execution-config.example.json --json
 
+# 5b. 运行 V01-B2 离线预检并输出真实执行前披露清单（展示即将发送的虚构样例、模型、权限、超时与费用边界；零模型调用）
+npm run preflight -- --config docs/examples/v01b2-real-execution-config.example.json --disclosure
+
 # 6. 查看历史运行列表与重新读取运行报告（支持直接传入 CLI 输出的 <runId>/report.json）
 npm run soloforge -- list
 npm run soloforge -- report <runId>
@@ -82,6 +85,7 @@ npm run soloforge -- report <runId>/report.json --json
 
 ## 配置与脱敏报告示例
 
+- V01-B2 真实接入配置模板（默认关闭真实执行，通过 `baseUrlEnvVar` / `credentialEnvVar` 注入）：[docs/examples/v01b2-real-execution-config.example.json](docs/examples/v01b2-real-execution-config.example.json)
 - V01-B1 执行配置示例：[docs/examples/v01b1-execution-config.example.json](docs/examples/v01b1-execution-config.example.json)
 - V01-B1 脱敏报告示例：[docs/examples/v01b1-sanitized-report.example.json](docs/examples/v01b1-sanitized-report.example.json)
 - V01-A 脱敏报告示例：[docs/examples/v01a-sanitized-report.example.json](docs/examples/v01a-sanitized-report.example.json)

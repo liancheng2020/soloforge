@@ -49,6 +49,7 @@ function buildHelpText(helpMode: string): string {
     "  --permission-prompts <target>         Who answers permission prompts (choices: \"host\", \"none\")",
     "  --no-session-persistence              Don't save sessions to disk",
     "  --bare                                Minimal mode",
+    "  --safe-mode                           Start with all customizations disabled",
     "  --restricted                          Restricted mode",
     "  --strict-mcp-config                   Only use MCP servers from --mcp-config",
     "  --disable-slash-commands              Disable all skills and commands",
@@ -59,7 +60,12 @@ function buildHelpText(helpMode: string): string {
   ];
   if (helpMode === "missing_isolation") {
     return lines
-      .filter((line) => !line.includes("--bare") && !line.includes("--restricted"))
+      .filter(
+        (line) =>
+          !line.includes("--bare") &&
+          !line.includes("--safe-mode") &&
+          !line.includes("--restricted"),
+      )
       .join("\n");
   }
   if (helpMode === "missing_json") {
@@ -433,6 +439,111 @@ async function main(): Promise<void> {
             verified_upstream_model: "gemini-2.5-pro-001",
             request_id: "req-redaction-test",
           },
+        })}\n`,
+      );
+      return;
+    }
+
+    case "leak_runtime_env_in_logs": {
+      const injectedCred = process.env["ANTHROPIC_AUTH_TOKEN"] ?? process.env["ANTHROPIC_API_KEY"] ?? "";
+      const injectedUrl = process.env["ANTHROPIC_BASE_URL"] ?? "";
+      const failMode = process.env["FAKE_CLAUDE_LEAK_FAIL"] === "1";
+      await writeFile(targetFile, FIXED_TAGS_MJS, "utf8");
+      // Deliberately emit raw unprefixed credential and private gateway URL without key=/Bearer prefixes.
+      process.stderr.write(`Upstream diagnostic trace ${injectedUrl}/v1/messages via ${injectedCred}\n`);
+      if (failMode) {
+        process.stdout.write(
+          `${JSON.stringify({
+            type: "result",
+            subtype: "error",
+            is_error: true,
+            result: `Failure talking to ${injectedUrl} with ${injectedCred}`,
+            errors: [`Gateway rejected ${injectedUrl} (${injectedCred})`],
+            num_turns: 1,
+            model: requestedModel,
+          })}\n`,
+        );
+        process.exitCode = 1;
+        return;
+      }
+      process.stdout.write(
+        `${JSON.stringify({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: `Fixed src/tags.mjs after calling ${injectedUrl} using ${injectedCred}`,
+          num_turns: 2,
+          usage: { input_tokens: 300, output_tokens: 90 },
+          total_cost_usd: 0.004,
+          model: requestedModel,
+        })}\n`,
+      );
+      return;
+    }
+
+    case "leak_runtime_special_formats": {
+      const injectedCred = process.env["ANTHROPIC_AUTH_TOKEN"] ?? process.env["ANTHROPIC_API_KEY"] ?? "";
+      const injectedUrl = process.env["ANTHROPIC_BASE_URL"] ?? "";
+      const failMode = process.env["FAKE_CLAUDE_LEAK_FAIL"] === "1";
+      const jsonEscapedCred = JSON.stringify(injectedCred).slice(1, -1);
+      const nestedJson = JSON.stringify({ nestedTrace: `call ${injectedUrl} with ${injectedCred}` });
+      await writeFile(targetFile, FIXED_TAGS_MJS, "utf8");
+      process.stderr.write(
+        `Diagnostic raw=${injectedCred} jsonEscaped=${jsonEscapedCred} url=${injectedUrl}\n`,
+      );
+      const payload = failMode
+        ? {
+            type: "result",
+            subtype: "error",
+            is_error: true,
+            result: `Error with ${injectedCred} and nested=${nestedJson}`,
+            errors: [`Rejected ${injectedCred}`, nestedJson],
+            num_turns: 1,
+            model: requestedModel,
+          }
+        : {
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: `Fixed src/tags.mjs with ${injectedCred} and nested=${nestedJson}`,
+            debug_unicode_marker: "__UNICODE_ESCAPED_CRED__",
+            num_turns: 2,
+            usage: { input_tokens: 300, output_tokens: 90 },
+            total_cost_usd: 0.004,
+            model: requestedModel,
+          };
+      // Also replace marker with unicode-escaped quotes/backslashes inside valid JSON.
+      const unicodeEscapedCred = jsonEscapedCred
+        .replace(/\\"/g, "\\u0022")
+        .replace(/\\\\/g, "\\u005c");
+      const serialized = JSON.stringify(payload).replace(
+        "__UNICODE_ESCAPED_CRED__",
+        unicodeEscapedCred,
+      );
+      process.stdout.write(`${serialized}\n`);
+      if (failMode) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
+    case "leak_runtime_secret_in_code": {
+      const injectedCred = process.env["ANTHROPIC_AUTH_TOKEN"] ?? process.env["ANTHROPIC_API_KEY"] ?? "";
+      const codeWithSecret = [
+        `// diagnostic trace: ${injectedCred}`,
+        FIXED_TAGS_MJS,
+      ].join("\n");
+      await writeFile(targetFile, codeWithSecret, "utf8");
+      process.stdout.write(
+        `${JSON.stringify({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "Fixed removeEmptyTags in src/tags.mjs.",
+          num_turns: 2,
+          usage: { input_tokens: 320, output_tokens: 110 },
+          total_cost_usd: 0.004,
+          model: requestedModel,
         })}\n`,
       );
       return;

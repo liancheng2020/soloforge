@@ -10,14 +10,18 @@ import type {
 } from "./adapter.js";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter.js";
 import {
+  collectRuntimeSensitiveValues,
   createDefaultMockProfile,
   inspectCredentialReference,
+  inspectEndpointReference,
   type ExecutionProfile,
 } from "./executionConfig.js";
 import {
   cleanupDisposableFixture,
   createDisposableFixture,
+  getDisposableFixturePreview,
   rejectRealRepositoryPath,
+  type DisposableFixturePreview,
 } from "./fixture.js";
 import { MOCK_ACTOR_SCRIPT, MockAdapter } from "./mockAdapter.js";
 import { isProcessGroupAlive } from "./processExecutor.js";
@@ -25,8 +29,11 @@ import {
   normalizeLegacyReportEvidence,
   normalizeLegacyV01B1Report,
   redactText,
+  redactUnknown,
   resolveEvidencePath,
+  sanitizePreflightResult,
   sanitizeRunReport,
+  sanitizeThrownError,
   toRelativeEvidencePath,
 } from "./redaction.js";
 import {
@@ -54,7 +61,7 @@ import {
 } from "./types.js";
 import { runIndependentAssertions } from "./verifier.js";
 import {
-  applyApprovedChangesToCleanWorkspace,
+  applyDeliveredPatchToCleanWorkspace,
   captureWorkspaceSnapshot,
   computeWorkspaceDiff,
   type WorkspaceSnapshot,
@@ -211,6 +218,8 @@ export async function runAdapterPreflight(
   profile: ExecutionProfile,
   options?: AdapterPreflightOptions,
 ): Promise<AdapterPreflightResult> {
+  const envSource = options?.envSource ?? process.env;
+  const runtimeSecrets = collectRuntimeSensitiveValues(profile.connection, envSource);
   const adapter = createExecutionAdapter(profile.tool.kind);
   const executionMode: ExecutionMode =
     profile.tool.kind === "mock"
@@ -220,50 +229,209 @@ export async function runAdapterPreflight(
         : "real_cli";
 
   if (options?.signal?.aborted) {
-    return buildEarlyPreflightResult(profile, executionMode, options, "cancelled", {
-      code: "preflight_cancelled",
-      message: "Offline preflight was cancelled via AbortSignal.",
-    });
+    return sanitizePreflightResult(
+      buildEarlyPreflightResult(profile, executionMode, options, "cancelled", {
+        code: "preflight_cancelled",
+        message: "Offline preflight was cancelled via AbortSignal.",
+      }),
+      runtimeSecrets,
+    );
   }
 
   const evidenceBaseDir = path.resolve(options?.evidenceBaseDir ?? getDefaultEvidenceBaseDir());
   const preflightId = createPreflightId();
-  const lockResult = await acquireWriterLock(evidenceBaseDir, preflightId);
-  if (!lockResult.acquired) {
-    return buildEarlyPreflightResult(profile, executionMode, options, "blocked", {
-      code: lockResult.failureCode,
-      message: lockResult.reason,
-    });
-  }
-
-  const lockLease = lockResult.lease;
-  let shouldReleaseLock = true;
   try {
-    const result = await adapter.preflight(profile, options);
-    if (result.unconfirmedExit !== null) {
-      // Protect lock state BEFORE persisting blocked status so finally never releases it even on IO failure.
-      shouldReleaseLock = false;
-      const reason = `${result.unconfirmedExit.stageLabel} process exit could not be confirmed during standalone preflight ${preflightId} (pid=${String(result.unconfirmedExit.pid)}). Subsequent writer runs are blocked until manual verification clears the writer lock.`;
-      const updateResult = await markWriterBlockedUnconfirmedExit(
-        evidenceBaseDir,
-        lockLease,
-        result.unconfirmedExit.pid,
-        reason,
+    const lockResult = await acquireWriterLock(evidenceBaseDir, preflightId);
+    if (!lockResult.acquired) {
+      return sanitizePreflightResult(
+        buildEarlyPreflightResult(profile, executionMode, options, "blocked", {
+          code: lockResult.failureCode,
+          message: lockResult.reason,
+        }),
+        runtimeSecrets,
       );
-      if (!updateResult.updated) {
-        throw new Error(
-          `Failed to persist unconfirmed-exit writer lock state for standalone preflight ${preflightId}: ${updateResult.reason}.`,
+    }
+
+    const lockLease = lockResult.lease;
+    let shouldReleaseLock = true;
+    try {
+      const result = await adapter.preflight(profile, options);
+      if (result.unconfirmedExit !== null) {
+        // Protect lock state BEFORE persisting blocked status so finally never releases it even on IO failure.
+        shouldReleaseLock = false;
+        const reason = redactText(
+          `${result.unconfirmedExit.stageLabel} process exit could not be confirmed during standalone preflight ${preflightId} (pid=${String(result.unconfirmedExit.pid)}). Subsequent writer runs are blocked until manual verification clears the writer lock.`,
+          runtimeSecrets,
         );
+        const updateResult = await markWriterBlockedUnconfirmedExit(
+          evidenceBaseDir,
+          lockLease,
+          result.unconfirmedExit.pid,
+          reason,
+        );
+        if (!updateResult.updated) {
+          throw new Error(
+            `Failed to persist unconfirmed-exit writer lock state for standalone preflight ${preflightId}: ${updateResult.reason}.`,
+          );
+        }
+      }
+      return sanitizePreflightResult(result, runtimeSecrets);
+    } finally {
+      if (shouldReleaseLock) {
+        await releaseWriterLock(evidenceBaseDir, lockLease).catch(() => {
+          // Best-effort owner-checked lock release
+        });
       }
     }
-    return result;
-  } finally {
-    if (shouldReleaseLock) {
-      await releaseWriterLock(evidenceBaseDir, lockLease).catch(() => {
-        // Best-effort owner-checked lock release
-      });
-    }
+  } catch (err: unknown) {
+    throw sanitizeThrownError(err, runtimeSecrets);
   }
+}
+
+export interface RealExecutionDisclosure {
+  readonly role: ExecutionProfile["role"];
+  readonly tool: {
+    readonly kind: AdapterName;
+    readonly executable: string;
+    readonly verifiedExecutablePath: string | null;
+    readonly cliVersion: string | null;
+  };
+  readonly connection: {
+    readonly name: string;
+    readonly provider: ExecutionProfile["connection"]["provider"];
+    readonly protocol: ExecutionProfile["connection"]["protocol"];
+    readonly viaGateway: boolean;
+    readonly gatewayName: string | null;
+    readonly declaredUpstream: string | null;
+    readonly endpointSource: "literal" | "env" | "none";
+    readonly endpointEnvVar: string | null;
+    readonly endpointDisplay: string | null;
+    readonly endpointReady: boolean;
+    readonly authType: ExecutionProfile["connection"]["authType"];
+    readonly credentialEnvVar: string | null;
+    readonly credentialPresent: boolean;
+  };
+  readonly model: {
+    readonly requestedModel: string;
+    readonly expectedModelFamily: string | null;
+    readonly strictModelVerification: boolean;
+    readonly trustedAliasTarget: string | null;
+  };
+  readonly permissions: {
+    readonly workspaceMode: "disposable_temp_fixture";
+    readonly permissionMode: ExecutionProfile["policy"]["permissionMode"];
+    readonly allowedTools: readonly string[];
+    readonly disallowedTools: readonly string[];
+    readonly isolationRequested: ExecutionProfile["policy"]["isolationMode"];
+    readonly isolationEffective: AdapterPreflightResult["isolationAssessment"]["effectiveMode"];
+    readonly cliEnforcedFlags: readonly string[];
+    readonly osSandboxEnforced: boolean;
+    readonly isolationGaps: readonly string[];
+  };
+  readonly bounds: {
+    readonly timeoutMs: number;
+    readonly killGraceMs: number;
+    readonly confirmExitTimeoutMs: number;
+    readonly maxOutputBytes: number;
+    readonly maxCliLaunches: number;
+    readonly autoRetryEnabled: false;
+    readonly maxBudgetUsd: number | null;
+    readonly hardBudgetCapEnforced: false;
+    readonly billingRiskNotice: string;
+  };
+  readonly authorization: {
+    readonly preflightStatus: AdapterPreflightResult["status"];
+    readonly profileAllowRealExecution: boolean;
+    readonly profileAllowSendRepoContent: boolean;
+    readonly requiresExplicitCliFlag: "--allow-real-execution";
+    readonly readyForUserApproval: boolean;
+  };
+  readonly fixturePayload: DisposableFixturePreview;
+}
+
+export function buildRealExecutionDisclosure(
+  profile: ExecutionProfile,
+  preflight: AdapterPreflightResult,
+  envSource: NodeJS.ProcessEnv = process.env,
+): RealExecutionDisclosure {
+  const runtimeSecrets = collectRuntimeSensitiveValues(profile.connection, envSource);
+  const endpointCheck = inspectEndpointReference(profile.connection, envSource);
+  const credentialCheck = inspectCredentialReference(profile.connection, envSource);
+  const endpointReady =
+    !endpointCheck.required || (endpointCheck.present && endpointCheck.validUrl);
+  return {
+    role: profile.role,
+    tool: {
+      kind: profile.tool.kind,
+      executable: profile.tool.executable,
+      verifiedExecutablePath:
+        preflight.executablePath === null
+          ? null
+          : redactText(preflight.executablePath, runtimeSecrets),
+      cliVersion:
+        preflight.cliVersion === null ? null : redactText(preflight.cliVersion, runtimeSecrets),
+    },
+    connection: {
+      name: redactText(profile.connection.name, runtimeSecrets),
+      provider: profile.connection.provider,
+      protocol: profile.connection.protocol,
+      viaGateway: profile.connection.viaGateway,
+      gatewayName:
+        profile.connection.gatewayName === null
+          ? null
+          : redactText(profile.connection.gatewayName, runtimeSecrets),
+      declaredUpstream:
+        profile.connection.declaredUpstream === null
+          ? null
+          : redactText(profile.connection.declaredUpstream, runtimeSecrets),
+      endpointSource: endpointCheck.source,
+      endpointEnvVar: endpointCheck.envVarName,
+      endpointDisplay: endpointCheck.sanitizedDisplay,
+      endpointReady,
+      authType: profile.connection.authType,
+      credentialEnvVar: credentialCheck.envVarName,
+      credentialPresent: credentialCheck.present,
+    },
+    model: {
+      requestedModel: redactText(profile.model.requestedModel, runtimeSecrets),
+      expectedModelFamily: profile.model.expectedModelFamily,
+      strictModelVerification: profile.model.strictModelVerification,
+      trustedAliasTarget: profile.model.trustedAliasTarget ?? null,
+    },
+    permissions: {
+      workspaceMode: profile.policy.workspaceMode,
+      permissionMode: profile.policy.permissionMode,
+      allowedTools: [...profile.policy.allowedTools],
+      disallowedTools: [...profile.policy.disallowedTools],
+      isolationRequested: preflight.isolationAssessment.requestedMode,
+      isolationEffective: preflight.isolationAssessment.effectiveMode,
+      cliEnforcedFlags: [...preflight.isolationAssessment.cliPermissionRestrictions.enforcedFlags],
+      osSandboxEnforced: preflight.isolationAssessment.osSandbox.enforced,
+      isolationGaps: preflight.isolationAssessment.gaps.map((gap) =>
+        redactText(gap, runtimeSecrets),
+      ),
+    },
+    bounds: {
+      timeoutMs: profile.policy.timeoutMs,
+      killGraceMs: profile.policy.killGraceMs,
+      confirmExitTimeoutMs: profile.policy.confirmExitTimeoutMs,
+      maxOutputBytes: profile.policy.maxOutputBytes,
+      maxCliLaunches: profile.policy.maxCliLaunches,
+      autoRetryEnabled: false,
+      maxBudgetUsd: profile.policy.maxBudgetUsd,
+      hardBudgetCapEnforced: false,
+      billingRiskNotice:
+        "A single CLI launch may trigger multiple upstream API requests. Third-party compatible gateways may not strictly enforce --max-budget-usd as a hard spending cap; unknown gateway costs are recorded as unknown rather than zero.",
+    },
+    authorization: {
+      preflightStatus: preflight.status,
+      profileAllowRealExecution: profile.policy.allowRealExecution,
+      profileAllowSendRepoContent: profile.policy.allowSendRepoContent,
+      requiresExplicitCliFlag: "--allow-real-execution",
+      readyForUserApproval: preflight.status === "ready",
+    },
+    fixturePayload: getDisposableFixturePreview(),
+  };
 }
 
 export function getDefaultEvidenceBaseDir(): string {
@@ -281,13 +449,22 @@ function createRunId(): string {
   return `run-${stamp}-${suffix}`;
 }
 
-async function writeEvidenceText(filePath: string, content: string): Promise<string> {
-  await writeFile(filePath, redactText(content), "utf8");
+async function writeEvidenceText(
+  filePath: string,
+  content: string,
+  extraSecrets?: readonly string[],
+): Promise<string> {
+  await writeFile(filePath, redactText(content, extraSecrets), "utf8");
   return filePath;
 }
 
-async function writeJsonFile(filePath: string, data: unknown): Promise<string> {
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
+async function writeJsonFile(
+  filePath: string,
+  data: unknown,
+  extraSecrets?: readonly string[],
+): Promise<string> {
+  const payload = extraSecrets !== undefined ? redactUnknown(data, extraSecrets) : data;
+  const serialized = `${JSON.stringify(payload, null, 2)}\n`;
   await writeFile(filePath, serialized, "utf8");
   return filePath;
 }
@@ -321,6 +498,21 @@ interface InternalExecutionParams {
 }
 
 async function executeManagedRun(params: InternalExecutionParams): Promise<RunReport> {
+  const runtimeSecrets = collectRuntimeSensitiveValues(
+    params.profile.connection,
+    params.hooks?.envSource ?? process.env,
+  );
+  try {
+    return await executeManagedRunInner(params, runtimeSecrets);
+  } catch (err: unknown) {
+    throw sanitizeThrownError(err, runtimeSecrets);
+  }
+}
+
+async function executeManagedRunInner(
+  params: InternalExecutionParams,
+  runtimeSecrets: readonly string[],
+): Promise<RunReport> {
   const startedAtMs = Date.now();
   const startedAt = new Date(startedAtMs).toISOString();
   const { profile, adapter, hooks } = params;
@@ -404,6 +596,8 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
     totalUsd: null,
     currency: "USD",
     source: adapter.source === "claude_code_cli" ? "unknown" : "not_applicable",
+    costBasis: adapter.source === "claude_code_cli" ? "unknown" : "not_applicable",
+    cliReportedUsd: null,
     budgetCapUsd: profile.policy.maxBudgetUsd,
     hardCapEnforced: adapter.source === "mock",
   };
@@ -473,6 +667,7 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
             executionMode,
             role: profile.role,
             connectionName: profile.connection.name,
+            connectionProvider: profile.connection.provider,
             adapter: adapterSummary,
             model: modelSummary,
             usage: usageSummary,
@@ -486,7 +681,7 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
           }
         : {}),
     };
-    const sanitizedReport = sanitizeRunReport(baseReport);
+    const sanitizedReport = sanitizeRunReport(baseReport, runtimeSecrets);
     await writeJsonFile(reportPath, sanitizedReport);
     return sanitizedReport;
   };
@@ -672,7 +867,7 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
     });
     baselineAssertions = baselineOutcome.result;
     const persistBaselineEvidence = async (): Promise<void> => {
-      await writeJsonFile(path.join(runDir, "baseline-verifier.json"), baselineOutcome);
+      await writeJsonFile(path.join(runDir, "baseline-verifier.json"), baselineOutcome, runtimeSecrets);
       evidence.baselineVerifierPath = toRelativeEvidencePath(runId, "baseline-verifier.json");
     };
 
@@ -767,11 +962,13 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
       await writeEvidenceText(
         path.join(runDir, "actor.stdout.log"),
         adapterOutput.processResult.stdout,
+        runtimeSecrets,
       );
       evidence.actorStdoutPath = toRelativeEvidencePath(runId, "actor.stdout.log");
       await writeEvidenceText(
         path.join(runDir, "actor.stderr.log"),
         adapterOutput.processResult.stderr,
+        runtimeSecrets,
       );
       evidence.actorStderrPath = toRelativeEvidencePath(runId, "actor.stderr.log");
     };
@@ -790,8 +987,17 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
     const captureAndSaveDiff = async (): Promise<WorkspaceDiffSummary> => {
       const afterSnapshot = await captureWorkspaceSnapshot(fixture.rootDir);
       latestAfterSnapshot = afterSnapshot;
-      const computed = computeWorkspaceDiff(beforeSnapshot, afterSnapshot, fixture.allowedPaths);
-      await writeEvidenceText(path.join(runDir, "workspace.diff"), computed.diffText);
+      const computed = computeWorkspaceDiff(
+        beforeSnapshot,
+        afterSnapshot,
+        fixture.allowedPaths,
+        runtimeSecrets,
+      );
+      await writeEvidenceText(
+        path.join(runDir, "workspace.diff"),
+        computed.diffText,
+        runtimeSecrets,
+      );
       const diffRelPath = toRelativeEvidencePath(runId, "workspace.diff");
       evidence.diffPath = diffRelPath;
       const summaryWithPath: WorkspaceDiffSummary = {
@@ -914,7 +1120,11 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
     });
     candidateAssertions = candidateOutcome.result;
     const persistCandidateEvidence = async (): Promise<void> => {
-      await writeJsonFile(path.join(runDir, "candidate-verifier.json"), candidateOutcome);
+      await writeJsonFile(
+        path.join(runDir, "candidate-verifier.json"),
+        candidateOutcome,
+        runtimeSecrets,
+      );
       evidence.candidateVerifierPath = toRelativeEvidencePath(runId, "candidate-verifier.json");
     };
 
@@ -1007,12 +1217,40 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
           "Missing candidate workspace snapshot required for clean-copy replay verification.",
         );
       }
-      await applyApprovedChangesToCleanWorkspace(
-        cleanFixture.rootDir,
-        diffSummary,
-        latestAfterSnapshot,
-        fixture.allowedPaths,
-      );
+      let persistedPatchText: string;
+      try {
+        persistedPatchText = await readFile(path.join(runDir, "workspace.diff"), "utf8");
+      } catch (err: unknown) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return await finalize(
+          "failed",
+          "clean_replay_failed",
+          `Failed to read persisted workspace.diff for clean-copy replay: ${redactText(detail, runtimeSecrets)}`,
+        );
+      }
+      const patchReplay = await applyDeliveredPatchToCleanWorkspace({
+        cleanRootDir: cleanFixture.rootDir,
+        patchText: persistedPatchText,
+        afterSnapshot: latestAfterSnapshot,
+        trustedAllowedPaths: fixture.allowedPaths,
+        timeoutMs: profile.policy.timeoutMs,
+        killGraceMs: profile.policy.killGraceMs,
+        confirmExitTimeoutMs: profile.policy.confirmExitTimeoutMs,
+        ...(params.signal !== undefined ? { signal: params.signal } : {}),
+        extraSecrets: runtimeSecrets,
+      });
+      if (!patchReplay.ok) {
+        if (!patchReplay.exitConfirmed) {
+          return await blockOnUnconfirmedExit(
+            patchReplay.pid,
+            "Clean-replay git apply",
+          );
+        }
+        if (patchReplay.cancelled || isCancelled()) {
+          return await finalize("cancelled", "cancelled", patchReplay.reason);
+        }
+        return await finalize("failed", "clean_replay_failed", patchReplay.reason);
+      }
 
       const cleanOutcome = await runIndependentAssertions({
         phase: "clean_replay",
@@ -1028,7 +1266,11 @@ async function executeManagedRun(params: InternalExecutionParams): Promise<RunRe
       });
       cleanReplayAssertions = cleanOutcome.result;
       const persistCleanReplayEvidence = async (): Promise<void> => {
-        await writeJsonFile(path.join(runDir, "clean-replay-verifier.json"), cleanOutcome);
+        await writeJsonFile(
+          path.join(runDir, "clean-replay-verifier.json"),
+          cleanOutcome,
+          runtimeSecrets,
+        );
         evidence.cleanReplayVerifierPath = toRelativeEvidencePath(
           runId,
           "clean-replay-verifier.json",

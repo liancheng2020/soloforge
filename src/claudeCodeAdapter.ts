@@ -19,10 +19,13 @@ import type {
   UnconfirmedExitDetails,
 } from "./adapter.js";
 import {
+  collectRuntimeSensitiveValues,
   DEFAULT_CLAUDE_CODE_MIN_VERSION,
   FIXED_FIXTURE_ALLOWED_TOOLS,
   inspectCredentialReference,
+  inspectEndpointReference,
   isShortModelAlias,
+  resolveBaseUrlForIsolatedChild,
   resolveCredentialValueForIsolatedChild,
   TRUSTED_CLAUDE_BASENAME_PATTERN,
   TRUSTED_CLAUDE_CLI_NAME,
@@ -32,6 +35,7 @@ import { executeProcess, type ProcessExecutionOptions } from "./processExecutor.
 import { redactText } from "./redaction.js";
 import {
   isRecord,
+  type CostBasis,
   type CostSummary,
   type ExecutionMode,
   type ModelVerificationSummary,
@@ -54,14 +58,20 @@ const TIER_MODEL_ALIASES: ReadonlySet<string> = new Set([
   "nano",
 ]);
 
-const REQUIRED_ISOLATION_FLAGS = [
-  "--bare",
+const BASE_ISOLATION_FLAGS = [
   "--restricted",
   "--no-session-persistence",
   "--strict-mcp-config",
   "--disable-slash-commands",
   "--permission-prompts",
 ] as const;
+
+function getRequiredIsolationFlags(profile: ExecutionProfile): readonly string[] {
+  // Claude Code CLI --bare restricts auth strictly to ANTHROPIC_API_KEY / apiKeyHelper,
+  // whereas --safe-mode disables all user/project customizations while preserving ANTHROPIC_AUTH_TOKEN.
+  const minimalModeFlag = profile.connection.authType === "auth_token_env" ? "--safe-mode" : "--bare";
+  return [minimalModeFlag, ...BASE_ISOLATION_FLAGS];
+}
 
 const KNOWN_MODEL_FAMILIES = ["gemini", "claude", "gpt", "deepseek", "qwen", "llama"] as const;
 
@@ -605,6 +615,7 @@ function extractUsageAndModel(
   cliLaunchCount: number,
   budgetCapUsd: number | null,
   executionMode: "fake_cli" | "real_cli",
+  viaGateway: boolean,
 ): {
   readonly usage: UsageSummary;
   readonly cost: CostSummary;
@@ -642,25 +653,30 @@ function extractUsageAndModel(
   }
 
   let modelUsageCost: number | null = null;
+  let hasIncompleteMultiModelCost = false;
+  let hasIncompleteTokenBackfill = false;
   if (isRecord(rawModelUsage)) {
     const modelKeys = Object.keys(rawModelUsage).filter((key) => key.trim().length > 0);
     if (returnedModel === null && modelKeys.length > 0 && modelKeys[0] !== undefined) {
       returnedModel = modelKeys[0].trim();
     }
-    if (inputTokens === null && outputTokens === null && modelKeys.length > 0) {
+    if (modelKeys.length > 0) {
       let sumIn = 0;
       let sumOut = 0;
       let sumCacheRead = 0;
       let sumCacheCreate = 0;
-      let sawIn = false;
-      let sawOut = false;
-      let sawCacheRead = false;
-      let sawCacheCreate = false;
+      let countIn = 0;
+      let countOut = 0;
+      let countCacheRead = 0;
+      let countCacheCreate = 0;
       let sumCost = 0;
-      let sawCost = false;
+      let countCost = 0;
+      let allEntriesValidRecords = true;
+
       for (const key of modelKeys) {
         const entry = rawModelUsage[key];
         if (!isRecord(entry)) {
+          allEntriesValidRecords = false;
           continue;
         }
         const eIn = readNonNegInt(entry["inputTokens"]);
@@ -670,30 +686,65 @@ function extractUsageAndModel(
         const eCost = readNonNegNumber(entry["costUSD"]);
         if (eIn !== null) {
           sumIn += eIn;
-          sawIn = true;
+          countIn += 1;
         }
         if (eOut !== null) {
           sumOut += eOut;
-          sawOut = true;
+          countOut += 1;
         }
         if (eRead !== null) {
           sumCacheRead += eRead;
-          sawCacheRead = true;
+          countCacheRead += 1;
         }
         if (eCreate !== null) {
           sumCacheCreate += eCreate;
-          sawCacheCreate = true;
+          countCacheCreate += 1;
         }
         if (eCost !== null) {
           sumCost += eCost;
-          sawCost = true;
+          countCost += 1;
         }
       }
-      inputTokens = sawIn ? sumIn : null;
-      outputTokens = sawOut ? sumOut : null;
-      cacheReadInputTokens = sawCacheRead ? sumCacheRead : null;
-      cacheCreationInputTokens = sawCacheCreate ? sumCacheCreate : null;
-      modelUsageCost = sawCost ? sumCost : null;
+
+      const totalModelCount = modelKeys.length;
+      // Backfill only missing top-level usage fields when every model entry provides that field.
+      // Never add modelUsage onto an existing top-level field (avoids double-counting),
+      // and never overwrite a present top-level field with null.
+      if (inputTokens === null) {
+        if (allEntriesValidRecords && countIn === totalModelCount) {
+          inputTokens = sumIn;
+        } else if (countIn > 0) {
+          hasIncompleteTokenBackfill = true;
+        }
+      }
+      if (outputTokens === null) {
+        if (allEntriesValidRecords && countOut === totalModelCount) {
+          outputTokens = sumOut;
+        } else if (countOut > 0) {
+          hasIncompleteTokenBackfill = true;
+        }
+      }
+      if (cacheReadInputTokens === null) {
+        if (allEntriesValidRecords && countCacheRead === totalModelCount) {
+          cacheReadInputTokens = sumCacheRead;
+        } else if (countCacheRead > 0) {
+          hasIncompleteTokenBackfill = true;
+        }
+      }
+      if (cacheCreationInputTokens === null) {
+        if (allEntriesValidRecords && countCacheCreate === totalModelCount) {
+          cacheCreationInputTokens = sumCacheCreate;
+        } else if (countCacheCreate > 0) {
+          hasIncompleteTokenBackfill = true;
+        }
+      }
+
+      // Multi-model cost: only treat as complete when EVERY model entry reports a valid costUSD.
+      if (allEntriesValidRecords && countCost === totalModelCount) {
+        modelUsageCost = sumCost;
+      } else if (totalModelCount > 1 && (countCost > 0 || !allEntriesValidRecords)) {
+        hasIncompleteMultiModelCost = true;
+      }
     }
   }
 
@@ -702,16 +753,51 @@ function extractUsageAndModel(
     outputTokens !== null ||
     cacheReadInputTokens !== null ||
     cacheCreationInputTokens !== null;
-  const totalTokens = hasAnyToken
-    ? (inputTokens ?? 0) +
-      (outputTokens ?? 0) +
-      (cacheReadInputTokens ?? 0) +
-      (cacheCreationInputTokens ?? 0)
-    : null;
+  // Core token fields (inputTokens and outputTokens) must both be known (explicit 0 is valid;
+  // missing null must never be coerced to 0 when computing totalTokens).
+  const totalTokens =
+    inputTokens !== null && outputTokens !== null && !hasIncompleteTokenBackfill
+      ? inputTokens +
+        outputTokens +
+        (cacheReadInputTokens ?? 0) +
+        (cacheCreationInputTokens ?? 0)
+      : null;
 
-  const totalUsd = readNonNegNumber(parsed["total_cost_usd"]) ?? modelUsageCost;
+  const topLevelCostUsd = readNonNegNumber(parsed["total_cost_usd"]);
+  const cliReportedUsd = hasIncompleteMultiModelCost
+    ? topLevelCostUsd
+    : (topLevelCostUsd ?? modelUsageCost);
+  const effectiveCompleteCost = hasIncompleteMultiModelCost
+    ? null
+    : (topLevelCostUsd ?? modelUsageCost);
+
   const reportedSource: UsageDataSource =
     executionMode === "fake_cli" ? "simulated_fake_cli" : "cli_reported";
+
+  let totalUsd: number | null;
+  let costSource: UsageDataSource;
+  let costBasis: CostBasis;
+
+  if (effectiveCompleteCost === null) {
+    totalUsd = null;
+    costSource = "unknown";
+    costBasis = "unknown";
+  } else if (executionMode === "fake_cli") {
+    totalUsd = effectiveCompleteCost;
+    costSource = "simulated_fake_cli";
+    costBasis = "simulated";
+  } else if (viaGateway) {
+    // On third-party compatible gateways, CLI-reported USD is a local estimate rather than verified
+    // actual gateway billing (and $0 with consumed tokens indicates unknown local pricing).
+    // Keep totalUsd=null (unknown) while preserving cliReportedUsd and costBasis for transparency.
+    totalUsd = null;
+    costSource = "unknown";
+    costBasis = effectiveCompleteCost > 0 ? "cli_estimated" : "unknown";
+  } else {
+    totalUsd = effectiveCompleteCost;
+    costSource = "cli_reported";
+    costBasis = "cli_reported";
+  }
 
   return {
     usage: {
@@ -728,7 +814,9 @@ function extractUsageAndModel(
     cost: {
       totalUsd,
       currency: "USD",
-      source: totalUsd !== null ? reportedSource : "unknown",
+      source: costSource,
+      costBasis,
+      cliReportedUsd,
       budgetCapUsd,
       // Compatible third-party gateways may not honor CLI-side USD limits strictly.
       hardCapEnforced: false,
@@ -744,6 +832,7 @@ export function parseClaudeCodeJsonOutput(
   cliLaunchCount: number,
   budgetCapUsd: number | null,
   executionMode: "fake_cli" | "real_cli" = "real_cli",
+  options?: { readonly viaGateway?: boolean; readonly extraSecrets?: readonly string[] },
 ): ParsedClaudeJsonResult | null {
   let parsed: unknown;
   try {
@@ -763,12 +852,14 @@ export function parseClaudeCodeJsonOutput(
     return null;
   }
 
+  const extraSecrets = options?.extraSecrets;
+
   // Strict text response check: missing, non-string, empty, or whitespace-only is invalid.
   const rawResult = parsed["result"];
   let textResponse: string | null = null;
   let textResponseValid = false;
   if (typeof rawResult === "string") {
-    const sanitized = redactText(rawResult).trim();
+    const sanitized = redactText(rawResult, extraSecrets).trim();
     if (sanitized.length > 0) {
       textResponse = sanitized;
       textResponseValid = true;
@@ -779,7 +870,7 @@ export function parseClaudeCodeJsonOutput(
   if (Array.isArray(parsed["errors"])) {
     for (const item of parsed["errors"]) {
       if (typeof item === "string" && item.trim().length > 0) {
-        errors.push(redactText(item.trim()));
+        errors.push(redactText(item.trim(), extraSecrets));
       }
     }
   }
@@ -788,14 +879,14 @@ export function parseClaudeCodeJsonOutput(
   if (Array.isArray(parsed["permission_denials"])) {
     for (const item of parsed["permission_denials"]) {
       if (typeof item === "string" && item.trim().length > 0) {
-        permissionDenials.push(redactText(item.trim()));
+        permissionDenials.push(redactText(item.trim(), extraSecrets));
       } else if (isRecord(item) && typeof item["tool_name"] === "string") {
         const toolName = item["tool_name"].trim();
         const reason =
           typeof item["reason"] === "string" && item["reason"].trim().length > 0
             ? `: ${item["reason"].trim()}`
             : "";
-        permissionDenials.push(redactText(`${toolName}${reason}`));
+        permissionDenials.push(redactText(`${toolName}${reason}`, extraSecrets));
       }
     }
   }
@@ -805,6 +896,7 @@ export function parseClaudeCodeJsonOutput(
     cliLaunchCount,
     budgetCapUsd,
     executionMode,
+    options?.viaGateway === true,
   );
 
   let upstreamAttestation: {
@@ -1486,7 +1578,8 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
           ? "verified"
           : "unsupported";
 
-      for (const flag of REQUIRED_ISOLATION_FLAGS) {
+      const requiredIsolationFlags = getRequiredIsolationFlags(profile);
+      for (const flag of requiredIsolationFlags) {
         if (helpText.includes(flag)) {
           enforcedFlags.push(flag);
         } else {
@@ -1530,12 +1623,28 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         message: `Connection protocol "${profile.connection.protocol}" is not compatible with Claude Code CLI.`,
       });
     }
-    if (profile.connection.viaGateway && profile.connection.baseUrl === null) {
+    const endpointCheck = inspectEndpointReference(profile.connection, envSource);
+    if (endpointCheck.required && !endpointCheck.present) {
       configMissing = true;
       issues.push({
-        code: "missing_gateway_base_url",
+        code: profile.connection.viaGateway ? "missing_gateway_base_url" : "missing_custom_base_url",
         severity: "error",
-        message: "Gateway connection requires connection.baseUrl.",
+        message:
+          endpointCheck.source === "env" && endpointCheck.envVarName !== null
+            ? `Required endpoint environment variable "${endpointCheck.envVarName}" is not set or is empty.`
+            : endpointCheck.source === "env"
+              ? "Configured connection.baseUrlEnvVar is empty or invalid."
+              : "Gateway connection requires connection.baseUrl or connection.baseUrlEnvVar.",
+      });
+    } else if (endpointCheck.present && !endpointCheck.validUrl) {
+      configMissing = true;
+      issues.push({
+        code: profile.connection.viaGateway ? "invalid_gateway_base_url" : "invalid_custom_base_url",
+        severity: "error",
+        message:
+          endpointCheck.source === "env" && endpointCheck.envVarName !== null
+            ? `Endpoint environment variable "${endpointCheck.envVarName}" does not contain a valid http:// or https:// URL.`
+            : "Configured connection.baseUrl is not a valid http:// or https:// URL.",
       });
     }
     if (profile.model.requestedModel.trim().length === 0) {
@@ -1552,6 +1661,15 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         code: "missing_credential_env",
         severity: "error",
         message: `Required credential environment variable "${credentialCheck.envVarName ?? "(unset)"}" is not set or is empty.`,
+      });
+    } else if (credentialCheck.required && credentialCheck.valid === false) {
+      configMissing = true;
+      issues.push({
+        code: "invalid_credential_env",
+        severity: "error",
+        message:
+          credentialCheck.reason ??
+          `Required credential environment variable "${credentialCheck.envVarName ?? "(unset)"}" is invalid.`,
       });
     }
 
@@ -1621,6 +1739,7 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
   async execute(input: AdapterExecutionInput): Promise<AdapterExecutionOutput> {
     const { profile } = input;
     const envSource = input.envSource ?? process.env;
+    const runtimeSecrets = collectRuntimeSensitiveValues(profile.connection, envSource);
     const cliVersion = input.preflightResult?.cliVersion ?? null;
     const executionMode: "fake_cli" | "real_cli" =
       input.internalHooks?.fakeCliInvocation !== undefined ? "fake_cli" : "real_cli";
@@ -1631,7 +1750,9 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       executable: string,
       message: string,
       cancelled = false,
-    ): AdapterExecutionOutput => ({
+    ): AdapterExecutionOutput => {
+      const safeMessage = redactText(message, runtimeSecrets);
+      return {
       adapterName: "claude_code_cli",
       executionMode,
       source: "claude_code_cli",
@@ -1651,7 +1772,7 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
           spawnErrorCode: null,
         },
         stdout: "",
-        stderr: message,
+        stderr: safeMessage,
       },
       outcome,
       textResponse: null,
@@ -1664,7 +1785,7 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         verifiedUpstreamModel: null,
         expectedModelFamily: profile.model.expectedModelFamily,
         verificationStatus: "unverified_missing_model",
-        verificationReason: message,
+        verificationReason: safeMessage,
       },
       usage: {
         cliLaunchCount: 0,
@@ -1681,11 +1802,14 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         totalUsd: null,
         currency: "USD",
         source: "unknown",
+        costBasis: "unknown",
+        cliReportedUsd: null,
         budgetCapUsd: profile.policy.maxBudgetUsd,
         hardCapEnforced: false,
       },
-      errorMessage: message,
-    });
+      errorMessage: safeMessage,
+      };
+    };
 
     // Defense-in-depth authorization & cancellation gates inside adapter.
     if (input.signal?.aborted) {
@@ -1771,16 +1895,31 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       ...(resolution.extraEnv ?? {}),
     };
-    if (profile.connection.baseUrl !== null) {
-      childEnv["ANTHROPIC_BASE_URL"] = profile.connection.baseUrl;
+    const endpointCheck = inspectEndpointReference(profile.connection, envSource);
+    const resolvedBaseUrl = resolveBaseUrlForIsolatedChild(profile.connection, envSource);
+    if (endpointCheck.required && resolvedBaseUrl === null) {
+      return buildUnlaunchedResult(
+        "failed",
+        resolution.verifiedPath,
+        endpointCheck.source === "env" && endpointCheck.envVarName !== null
+          ? `Required endpoint environment variable "${endpointCheck.envVarName}" is missing, empty, or does not contain a valid http:// or https:// URL.`
+          : endpointCheck.source === "env"
+            ? "Configured connection.baseUrlEnvVar is empty or invalid."
+            : "Connection requires a valid connection.baseUrl or connection.baseUrlEnvVar.",
+      );
+    }
+    if (resolvedBaseUrl !== null) {
+      childEnv["ANTHROPIC_BASE_URL"] = resolvedBaseUrl;
     }
     if (profile.connection.authType !== "none") {
+      const credCheck = inspectCredentialReference(profile.connection, envSource);
       const credValue = resolveCredentialValueForIsolatedChild(profile.connection, envSource);
       if (credValue === null) {
         return buildUnlaunchedResult(
           "failed",
           resolution.verifiedPath,
-          `Required credential environment variable "${profile.connection.credentialEnvVar ?? "(unset)"}" is missing or empty.`,
+          credCheck.reason ??
+            `Required credential environment variable "${profile.connection.credentialEnvVar ?? "(unset)"}" is missing, empty, or invalid.`,
         );
       }
       if (profile.connection.authType === "api_key_env") {
@@ -1817,7 +1956,11 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
     if (canUseFlag("--no-session-persistence")) {
       cliArgs.push("--no-session-persistence");
     }
-    if (canUseFlag("--bare")) {
+    if (profile.connection.authType === "auth_token_env") {
+      if (canUseFlag("--safe-mode")) {
+        cliArgs.push("--safe-mode");
+      }
+    } else if (canUseFlag("--bare")) {
       cliArgs.push("--bare");
     }
     if (canUseFlag("--restricted")) {
@@ -1876,6 +2019,8 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       totalUsd: null,
       currency: "USD",
       source: "unknown",
+      costBasis: "unknown",
+      cliReportedUsd: null,
       budgetCapUsd: profile.policy.maxBudgetUsd,
       hardCapEnforced: false,
     };
@@ -1927,7 +2072,7 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         cost: unknownCost,
         errorMessage: isMissing
           ? `Claude Code CLI executable was not found: ${profile.tool.executable} (${processResult.summary.spawnErrorCode}).`
-          : `Failed to spawn Claude Code CLI ${profile.tool.executable}: ${processResult.summary.spawnErrorCode} (${redactText(processResult.stderr.trim())}).`,
+          : `Failed to spawn Claude Code CLI ${profile.tool.executable}: ${processResult.summary.spawnErrorCode} (${redactText(processResult.stderr.trim(), runtimeSecrets)}).`,
       };
     }
 
@@ -1977,6 +2122,7 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       cliLaunchCount,
       profile.policy.maxBudgetUsd,
       executionMode,
+      { viaGateway: profile.connection.viaGateway, extraSecrets: runtimeSecrets },
     );
 
     if (parsedJson !== null && parsedJson.permissionDenials.length > 0) {
@@ -2018,7 +2164,7 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       const detail =
         parsedJson !== null && parsedJson.errors.length > 0
           ? parsedJson.errors.join("; ")
-          : redactText(processResult.stderr.trim());
+          : redactText(processResult.stderr.trim(), runtimeSecrets);
       return {
         adapterName: "claude_code_cli",
         executionMode,

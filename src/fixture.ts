@@ -14,6 +14,18 @@ export interface DisposableFixture {
   readonly taskDescription: string;
 }
 
+export interface FixturePreviewFile {
+  readonly path: string;
+  readonly content: string;
+}
+
+export interface DisposableFixturePreview {
+  readonly workspaceMode: "disposable_temp_fixture";
+  readonly allowedPaths: readonly string[];
+  readonly taskPrompt: string;
+  readonly files: readonly FixturePreviewFile[];
+}
+
 const FIXTURE_PACKAGE_JSON = `${JSON.stringify(
   {
     name: "fictional-tag-cleaner",
@@ -81,6 +93,19 @@ export function rejectRealRepositoryPath(requestedRepoPath: string | undefined):
       `V01-A offline boundary violation: real repository paths are not accepted (received: ${requestedRepoPath}). Only disposable temporary fixtures are allowed.`,
     );
   }
+}
+
+export function getDisposableFixturePreview(): DisposableFixturePreview {
+  return {
+    workspaceMode: "disposable_temp_fixture",
+    allowedPaths: FIXTURE_ALLOWED_PATHS,
+    taskPrompt: FIXTURE_TASK_MD,
+    files: [
+      { path: "package.json", content: FIXTURE_PACKAGE_JSON },
+      { path: "TASK.md", content: FIXTURE_TASK_MD },
+      { path: FIXTURE_ALLOWED_FILE, content: BUGGY_TAGS_MJS },
+    ],
+  };
 }
 
 export async function createDisposableFixture(): Promise<DisposableFixture> {

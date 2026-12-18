@@ -96,6 +96,11 @@ export interface ConnectionConfig {
   readonly provider: ConnectionProvider;
   readonly protocol: ConnectionProtocol;
   readonly baseUrl: string | null;
+  /**
+   * Optional environment variable name holding the gateway/API base URL
+   * (e.g. "ANTHROPIC_BASE_URL"), avoiding hardcoded private gateway URLs in config files.
+   */
+  readonly baseUrlEnvVar?: string | null;
   readonly authType: ConnectionAuthType;
   readonly credentialEnvVar: string | null;
   readonly viaGateway: boolean;
@@ -139,10 +144,23 @@ export interface ExecutionProfile {
   readonly policy: ExecutionPolicy;
 }
 
+export const MIN_RUNTIME_CREDENTIAL_LENGTH = 4;
+
 export interface CredentialPresenceCheck {
   readonly required: boolean;
   readonly envVarName: string | null;
   readonly present: boolean;
+  readonly valid?: boolean;
+  readonly reason?: string | null;
+}
+
+export interface EndpointPresenceCheck {
+  readonly required: boolean;
+  readonly source: "literal" | "env" | "none";
+  readonly envVarName: string | null;
+  readonly present: boolean;
+  readonly validUrl: boolean;
+  readonly sanitizedDisplay: string | null;
 }
 
 export interface ProfileValidationResult {
@@ -265,6 +283,7 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
   let provider: ConnectionProvider = "mock";
   let protocol: ConnectionProtocol = "mock";
   let baseUrl: string | null = null;
+  let baseUrlEnvVar: string | null = null;
   let authType: ConnectionAuthType = "none";
   let credentialEnvVar: string | null = null;
   let viaGateway = false;
@@ -305,6 +324,21 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
       } else {
         baseUrl = rawBaseUrl.trim();
       }
+    }
+    const rawBaseUrlEnvVar = rawConnection["baseUrlEnvVar"];
+    if (rawBaseUrlEnvVar !== undefined && rawBaseUrlEnvVar !== null) {
+      if (typeof rawBaseUrlEnvVar !== "string" || !ENV_VAR_NAME_PATTERN.test(rawBaseUrlEnvVar)) {
+        errors.push(
+          "connection.baseUrlEnvVar must be an uppercase environment variable name (e.g. ANTHROPIC_BASE_URL), never a literal URL.",
+        );
+      } else {
+        baseUrlEnvVar = rawBaseUrlEnvVar;
+      }
+    }
+    if (baseUrl !== null && baseUrlEnvVar !== null) {
+      errors.push(
+        "Specify either connection.baseUrl or connection.baseUrlEnvVar, not both.",
+      );
     }
     const rawAuthType = rawConnection["authType"];
     if (
@@ -358,8 +392,10 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
     } else if (rawConnection["trustsUpstreamModelHeader"] !== undefined) {
       errors.push("connection.trustsUpstreamModelHeader must be a boolean.");
     }
-    if (viaGateway && baseUrl === null) {
-      errors.push("connection.baseUrl is required when connection.viaGateway is true.");
+    if (viaGateway && baseUrl === null && baseUrlEnvVar === null) {
+      errors.push(
+        "connection.baseUrl or connection.baseUrlEnvVar is required when connection.viaGateway is true.",
+      );
     }
     if (toolKind === "claude_code_cli" && protocol !== "anthropic_messages_compatible") {
       errors.push(
@@ -574,6 +610,7 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
         provider,
         protocol,
         baseUrl,
+        ...(baseUrlEnvVar !== null ? { baseUrlEnvVar } : {}),
         authType,
         credentialEnvVar,
         viaGateway,
@@ -676,20 +713,47 @@ export function inspectCredentialReference(
   envSource: NodeJS.ProcessEnv = process.env,
 ): CredentialPresenceCheck {
   if (connection.authType === "none") {
-    return { required: false, envVarName: null, present: true };
+    return { required: false, envVarName: null, present: true, valid: true, reason: null };
   }
   const envVarName = connection.credentialEnvVar;
   if (envVarName === null) {
-    return { required: true, envVarName: null, present: false };
+    return {
+      required: true,
+      envVarName: null,
+      present: false,
+      valid: false,
+      reason: "Credential environment variable name is not configured.",
+    };
   }
   const raw = envSource[envVarName];
-  const present = typeof raw === "string" && raw.trim().length > 0;
-  return { required: true, envVarName, present };
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  const present = trimmed.length > 0;
+  if (!present) {
+    return {
+      required: true,
+      envVarName,
+      present: false,
+      valid: false,
+      reason: `Required credential environment variable "${envVarName}" is not set or is empty.`,
+    };
+  }
+  if (trimmed.length < MIN_RUNTIME_CREDENTIAL_LENGTH) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      reason: `Required credential environment variable "${envVarName}" is too short (minimum ${String(MIN_RUNTIME_CREDENTIAL_LENGTH)} characters) to safely inject and redact.`,
+    };
+  }
+  return { required: true, envVarName, present: true, valid: true, reason: null };
 }
 
 /**
  * Internal helper that reads the configured credential ONLY for passing into the
  * isolated child process environment. Never log or serialize its return value.
+ * Rejects credentials shorter than MIN_RUNTIME_CREDENTIAL_LENGTH so overly short
+ * tokens cannot be injected without safe redaction.
  */
 export function resolveCredentialValueForIsolatedChild(
   connection: ConnectionConfig,
@@ -699,8 +763,243 @@ export function resolveCredentialValueForIsolatedChild(
     return null;
   }
   const raw = envSource[connection.credentialEnvVar];
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < MIN_RUNTIME_CREDENTIAL_LENGTH) {
+    return null;
+  }
+  return trimmed;
+}
+
+export interface ExecutionProfileOverrides {
+  readonly timeoutMs?: number;
+}
+
+export function applyExecutionProfileOverrides(
+  profile: ExecutionProfile,
+  overrides?: ExecutionProfileOverrides,
+): ExecutionProfile {
+  if (overrides === undefined) {
+    return profile;
+  }
+  if (overrides.timeoutMs === undefined) {
+    return profile;
+  }
+  if (!isPositiveInteger(overrides.timeoutMs)) {
+    throw new Error(
+      `Invalid timeoutMs override: expected a positive integer, received ${String(overrides.timeoutMs)}.`,
+    );
+  }
+  return {
+    ...profile,
+    policy: {
+      ...profile.policy,
+      timeoutMs: overrides.timeoutMs,
+    },
+  };
+}
+
+export function inspectEndpointReference(
+  connection: ConnectionConfig,
+  envSource: NodeJS.ProcessEnv = process.env,
+): EndpointPresenceCheck {
+  const hasExplicitBaseUrl = connection.baseUrl !== null;
+  const hasExplicitBaseUrlEnvVar =
+    connection.baseUrlEnvVar !== undefined && connection.baseUrlEnvVar !== null;
+  const required = connection.viaGateway || hasExplicitBaseUrl || hasExplicitBaseUrlEnvVar;
+  if (connection.baseUrl !== null) {
+    const trimmed = connection.baseUrl.trim();
+    const validUrl = isSafeHttpUrl(trimmed);
+    let sanitizedDisplay: string | null = null;
+    if (validUrl) {
+      const parsed = new URL(trimmed);
+      sanitizedDisplay = `${parsed.protocol}//${parsed.host}`;
+    }
+    return {
+      required,
+      source: "literal",
+      envVarName: null,
+      present: trimmed.length > 0,
+      validUrl,
+      sanitizedDisplay,
+    };
+  }
+  if (hasExplicitBaseUrlEnvVar) {
+    const envVarName = connection.baseUrlEnvVar!.trim();
+    if (envVarName.length === 0) {
+      return {
+        required: true,
+        source: "env",
+        envVarName: null,
+        present: false,
+        validUrl: false,
+        sanitizedDisplay: "env:(empty) (invalid)",
+      };
+    }
+    const raw = envSource[envVarName];
+    const present = typeof raw === "string" && raw.trim().length > 0;
+    if (!present) {
+      return {
+        required,
+        source: "env",
+        envVarName,
+        present: false,
+        validUrl: false,
+        sanitizedDisplay: `env:${envVarName} (unset)`,
+      };
+    }
+    const trimmed = raw.trim();
+    const validUrl = isSafeHttpUrl(trimmed);
+    const protocolLabel = validUrl ? new URL(trimmed).protocol.replace(/:$/, "") : "invalid";
+    return {
+      required,
+      source: "env",
+      envVarName,
+      present: true,
+      validUrl,
+      sanitizedDisplay: validUrl
+        ? `env:${envVarName} (valid ${protocolLabel} URL)`
+        : `env:${envVarName} (invalid URL)`,
+    };
+  }
+  return {
+    required,
+    source: "none",
+    envVarName: null,
+    present: false,
+    validUrl: false,
+    sanitizedDisplay: null,
+  };
+}
+
+/**
+ * Internal helper that reads the configured gateway/API base URL ONLY for passing
+ * into the isolated child process environment. Never logs or serializes env values.
+ */
+export function resolveBaseUrlForIsolatedChild(
+  connection: ConnectionConfig,
+  envSource: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (connection.baseUrl !== null) {
+    const trimmed = connection.baseUrl.trim();
+    return isSafeHttpUrl(trimmed) ? trimmed : null;
+  }
+  const envVarName = connection.baseUrlEnvVar?.trim() ?? null;
+  if (envVarName === null || envVarName.length === 0) {
+    return null;
+  }
+  const raw = envSource[envVarName];
   if (typeof raw !== "string" || raw.trim().length === 0) {
     return null;
   }
-  return raw.trim();
+  const trimmed = raw.trim();
+  return isSafeHttpUrl(trimmed) ? trimmed : null;
+}
+
+const GENERIC_NON_SENSITIVE_HOSTS: ReadonlySet<string> = new Set([
+  "localhost",
+  "127.0.0.1",
+  "::1",
+  "[::1]",
+]);
+
+/**
+ * Collects exact runtime-injected sensitive values (credentials and custom/private endpoint URLs)
+ * so that logs, reports, diffs, and errors redact them even when they lack standard prefixes.
+ */
+export function collectRuntimeSensitiveValues(
+  connection: ConnectionConfig,
+  envSource: NodeJS.ProcessEnv = process.env,
+): readonly string[] {
+  const collected = new Set<string>();
+  const addWithEscapedVariants = (value: string | null | undefined, minLength = 4): void => {
+    if (typeof value !== "string") {
+      return;
+    }
+    const trimmed = value.trim();
+    if (trimmed.length < minLength) {
+      return;
+    }
+    collected.add(trimmed);
+    const jsonEscaped = JSON.stringify(trimmed).slice(1, -1);
+    if (jsonEscaped !== trimmed) {
+      collected.add(jsonEscaped);
+    }
+    const slashEscaped = jsonEscaped.replace(/\//g, "\\/");
+    if (slashEscaped !== jsonEscaped) {
+      collected.add(slashEscaped);
+    }
+    const doubleJsonEscaped = JSON.stringify(jsonEscaped).slice(1, -1);
+    if (doubleJsonEscaped !== jsonEscaped) {
+      collected.add(doubleJsonEscaped);
+    }
+  };
+
+  const addUrlVariants = (rawUrl: string | null | undefined): void => {
+    if (typeof rawUrl !== "string") {
+      return;
+    }
+    const trimmed = rawUrl.trim();
+    if (trimmed.length < 4) {
+      return;
+    }
+    addWithEscapedVariants(trimmed);
+    addWithEscapedVariants(trimmed.replace(/\/+$/, ""));
+    try {
+      const parsed = new URL(trimmed);
+      addWithEscapedVariants(parsed.href);
+      addWithEscapedVariants(parsed.href.replace(/\/+$/, ""));
+      if (parsed.origin && parsed.origin !== "null") {
+        addWithEscapedVariants(parsed.origin);
+      }
+      if (parsed.host && !GENERIC_NON_SENSITIVE_HOSTS.has(parsed.host.toLowerCase())) {
+        addWithEscapedVariants(parsed.host);
+      }
+      if (parsed.hostname && !GENERIC_NON_SENSITIVE_HOSTS.has(parsed.hostname.toLowerCase())) {
+        addWithEscapedVariants(parsed.hostname);
+      }
+      if (parsed.username.length > 0) {
+        addWithEscapedVariants(parsed.username, 2);
+      }
+      if (parsed.password.length > 0) {
+        addWithEscapedVariants(parsed.password, 2);
+      }
+      if (parsed.search.length >= 4) {
+        addWithEscapedVariants(parsed.search);
+      }
+    } catch {
+      // Even invalid raw URLs from baseUrlEnvVar are already added as literal candidates.
+    }
+  };
+
+  // 1. Actually-injected runtime credential (never skipped by generic length limits;
+  // overly short credentials are rejected before execution by resolveCredentialValueForIsolatedChild).
+  const credValue = resolveCredentialValueForIsolatedChild(connection, envSource);
+  if (credValue !== null) {
+    addWithEscapedVariants(credValue, 1);
+    try {
+      const encoded = encodeURIComponent(credValue);
+      if (encoded !== credValue) {
+        addWithEscapedVariants(encoded, 1);
+      }
+    } catch {
+      // Ignore encoding errors
+    }
+  }
+
+  // 2. Runtime custom/private gateway URLs (both literal baseUrl and baseUrlEnvVar value)
+  if (connection.baseUrl !== null) {
+    addUrlVariants(connection.baseUrl);
+  }
+  const baseUrlEnvName = connection.baseUrlEnvVar?.trim() ?? null;
+  if (baseUrlEnvName !== null && baseUrlEnvName.length > 0) {
+    const rawEnvUrl = envSource[baseUrlEnvName];
+    if (typeof rawEnvUrl === "string") {
+      addUrlVariants(rawEnvUrl);
+    }
+  }
+
+  return [...collected].sort((a, b) => b.length - a.length);
 }

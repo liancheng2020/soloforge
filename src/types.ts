@@ -74,6 +74,17 @@ export const USAGE_DATA_SOURCES = [
 ] as const;
 export type UsageDataSource = (typeof USAGE_DATA_SOURCES)[number];
 
+export const COST_BASES = [
+  "verified_actual",
+  "cli_reported",
+  "cli_estimated",
+  "simulated",
+  "unknown",
+  "not_applicable",
+  "legacy_unverified",
+] as const;
+export type CostBasis = (typeof COST_BASES)[number];
+
 export const ISOLATION_EFFECTIVE_MODES = ["strict_isolated", "supervised_degraded"] as const;
 export type IsolationEffectiveMode = (typeof ISOLATION_EFFECTIVE_MODES)[number];
 
@@ -174,6 +185,10 @@ export function isModelVerificationStatus(value: unknown): value is ModelVerific
 
 export function isUsageDataSource(value: unknown): value is UsageDataSource {
   return typeof value === "string" && (USAGE_DATA_SOURCES as readonly string[]).includes(value);
+}
+
+export function isCostBasis(value: unknown): value is CostBasis {
+  return typeof value === "string" && (COST_BASES as readonly string[]).includes(value);
 }
 
 export function isIsolationEffectiveMode(value: unknown): value is IsolationEffectiveMode {
@@ -279,6 +294,8 @@ export interface CostSummary {
   readonly totalUsd: number | null;
   readonly currency: "USD";
   readonly source: UsageDataSource;
+  readonly costBasis?: CostBasis;
+  readonly cliReportedUsd?: number | null;
   readonly budgetCapUsd: number | null;
   readonly hardCapEnforced: boolean;
 }
@@ -328,6 +345,7 @@ export interface RunReport {
   readonly executionMode?: ExecutionMode;
   readonly role?: AgentRole;
   readonly connectionName?: string | null;
+  readonly connectionProvider?: string | null;
   readonly adapter?: AdapterSummary;
   readonly model?: ModelVerificationSummary;
   readonly usage?: UsageSummary;
@@ -825,12 +843,16 @@ function isCostSummary(value: unknown): value is CostSummary {
   const totalUsd = value["totalUsd"];
   const currency = value["currency"];
   const source = value["source"];
+  const costBasis = value["costBasis"];
+  const cliReportedUsd = value["cliReportedUsd"];
   const budgetCapUsd = value["budgetCapUsd"];
   const hardCapEnforced = value["hardCapEnforced"];
   if (
     !isNullableNonNegativeFiniteNumber(totalUsd) ||
     currency !== "USD" ||
     !isUsageDataSource(source) ||
+    (costBasis !== undefined && !isCostBasis(costBasis)) ||
+    (cliReportedUsd !== undefined && !isNullableNonNegativeFiniteNumber(cliReportedUsd)) ||
     !isNullableNonNegativeFiniteNumber(budgetCapUsd) ||
     typeof hardCapEnforced !== "boolean"
   ) {
@@ -838,6 +860,34 @@ function isCostSummary(value: unknown): value is CostSummary {
   }
   if (source === "unknown" && totalUsd !== null) {
     return false;
+  }
+  if (costBasis !== undefined) {
+    if (costBasis === "unknown" && (source !== "unknown" || totalUsd !== null)) {
+      return false;
+    }
+    if (costBasis === "not_applicable" && (source !== "not_applicable" || totalUsd !== null)) {
+      return false;
+    }
+    if (costBasis === "simulated" && source !== "simulated_fake_cli") {
+      return false;
+    }
+    if (costBasis === "legacy_unverified" && source !== "legacy_unverified") {
+      return false;
+    }
+    if (costBasis === "cli_estimated") {
+      if (source !== "unknown" || totalUsd !== null) {
+        return false;
+      }
+      if (typeof cliReportedUsd !== "number") {
+        return false;
+      }
+    }
+    if (costBasis === "cli_reported" && (source !== "cli_reported" || totalUsd === null)) {
+      return false;
+    }
+    if (costBasis === "verified_actual" && (source !== "cli_reported" || totalUsd === null)) {
+      return false;
+    }
   }
   return true;
 }
@@ -965,6 +1015,7 @@ export function isRunReport(
   const executionMode = value["executionMode"];
   const role = value["role"];
   const connectionName = value["connectionName"];
+  const connectionProvider = value["connectionProvider"];
   const adapter = value["adapter"];
   const model = value["model"];
   const usage = value["usage"];
@@ -981,6 +1032,7 @@ export function isRunReport(
       !isExecutionMode(executionMode) ||
       !isAgentRole(role) ||
       !isNullableNonEmptyString(connectionName) ||
+      (connectionProvider !== undefined && !isNullableNonEmptyString(connectionProvider)) ||
       !isAdapterSummary(adapter) ||
       adapter.name !== source ||
       !isModelVerificationSummary(model) ||
@@ -1009,7 +1061,8 @@ export function isRunReport(
         executionMode === "legacy_unverified" ||
         model.verificationStatus === "legacy_unverified" ||
         usage.source === "legacy_unverified" ||
-        cost.source === "legacy_unverified"
+        cost.source === "legacy_unverified" ||
+        cost.costBasis === "legacy_unverified"
       ) {
         return false;
       }
@@ -1048,7 +1101,8 @@ export function isRunReport(
         model.verificationStatus !== "not_applicable" ||
         model.verifiedUpstreamModel !== null ||
         usage.source !== "not_applicable" ||
-        cost.source !== "not_applicable"
+        cost.source !== "not_applicable" ||
+        (cost.costBasis !== undefined && cost.costBasis !== "not_applicable")
       ) {
         return false;
       }
@@ -1059,7 +1113,10 @@ export function isRunReport(
         model.verificationStatus === "verified" ||
         model.verifiedUpstreamModel !== null ||
         usage.source === "cli_reported" ||
-        cost.source === "cli_reported"
+        cost.source === "cli_reported" ||
+        (cost.costBasis !== undefined &&
+          cost.costBasis !== "simulated" &&
+          cost.costBasis !== "unknown")
       ) {
         return false;
       }
@@ -1068,7 +1125,8 @@ export function isRunReport(
         source !== "claude_code_cli" ||
         isAi !== true ||
         usage.source === "simulated_fake_cli" ||
-        cost.source === "simulated_fake_cli"
+        cost.source === "simulated_fake_cli" ||
+        cost.costBasis === "simulated"
       ) {
         return false;
       }

@@ -1,0 +1,53 @@
+{
+  "role": "developer",
+  "tool": {
+    "kind": "claude_code_cli",
+    "executable": "claude",
+    "minVersion": "2.0.0",
+    "approvedExecutablePath": null
+  },
+  "connection": {
+    "name": "local-gemini-compatible-gateway",
+    "provider": "gemini_via_compatible_gateway",
+    "protocol": "anthropic_messages_compatible",
+    "baseUrl": null,
+    "baseUrlEnvVar": "ANTHROPIC_BASE_URL",
+    "authType": "auth_token_env",
+    "credentialEnvVar": "ANTHROPIC_AUTH_TOKEN",
+    "viaGateway": true,
+    "gatewayName": "user-configured-compatible-gateway",
+    "declaredUpstream": "gemini-api",
+    "trustsUpstreamModelHeader": false
+  },
+  "model": {
+    "requestedModel": "gemini-2.5-pro",
+    "expectedModelFamily": "gemini",
+    "strictModelVerification": true,
+    "trustedAliasTarget": null
+  },
+  "policy": {
+    "allowRealExecution": false,
+    "allowSendRepoContent": false,
+    "workspaceMode": "disposable_temp_fixture",
+    "permissionMode": "acceptEdits",
+    "allowedTools": [
+      "Read",
+      "Edit"
+    ],
+    "disallowedTools": [
+      "Bash",
+      "PowerShell",
+      "WebFetch",
+      "WebSearch",
+      "Write",
+      "NotebookEdit"
+    ],
+    "isolationMode": "supervised_degraded",
+    "timeoutMs": 60000,
+    "killGraceMs": 400,
+    "confirmExitTimeoutMs": 1500,
+    "maxOutputBytes": 262144,
+    "maxBudgetUsd": 0.5,
+    "maxCliLaunches": 1
+  }
+}

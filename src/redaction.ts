@@ -1,4 +1,5 @@
 import path from "node:path";
+import type { AdapterPreflightResult } from "./adapter.js";
 import {
   isRecord,
   isSafeEvidenceFilePath,
@@ -32,12 +33,58 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\b(?:FAKE|TEST)_SECRET_[A-Za-z0-9_-]+\b/g,
 ];
 
-export function redactText(input: string): string {
+const SENSITIVE_JSON_KEY_PATTERN =
+  /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|gemini[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|openai[_-]?api[_-]?key|password|passwd|token|secret)$/i;
+
+function normalizeExtraSecrets(extraSecrets?: readonly string[]): readonly string[] {
+  if (extraSecrets === undefined || extraSecrets.length === 0) {
+    return [];
+  }
+  const unique = new Set<string>();
+  const addVariant = (candidate: string): void => {
+    if (candidate.length > 0 && candidate !== REDACTED) {
+      unique.add(candidate);
+    }
+  };
+  for (const item of extraSecrets) {
+    if (typeof item !== "string" || item.length === 0 || item === REDACTED) {
+      continue;
+    }
+    addVariant(item);
+    const jsonEscaped = JSON.stringify(item).slice(1, -1);
+    if (jsonEscaped !== item) {
+      addVariant(jsonEscaped);
+    }
+    const slashEscaped = jsonEscaped.replace(/\//g, "\\/");
+    if (slashEscaped !== jsonEscaped) {
+      addVariant(slashEscaped);
+    }
+    const doubleJsonEscaped = JSON.stringify(jsonEscaped).slice(1, -1);
+    if (doubleJsonEscaped !== jsonEscaped) {
+      addVariant(doubleJsonEscaped);
+    }
+  }
+  return [...unique].sort((a, b) => b.length - a.length);
+}
+
+function redactPlainText(input: string, orderedSecrets: readonly string[]): string {
   let result = input;
+  for (const secret of orderedSecrets) {
+    if (result.includes(secret)) {
+      result = result.split(secret).join(REDACTED);
+    }
+  }
   for (const pattern of SECRET_PATTERNS) {
     result = result.replace(pattern, (...args: unknown[]) => {
       const fullMatch = typeof args[0] === "string" ? args[0] : "";
       const group1 = typeof args[1] === "string" ? args[1] : undefined;
+      const secretPart =
+        group1 !== undefined && fullMatch.startsWith(group1)
+          ? fullMatch.slice(group1.length)
+          : fullMatch;
+      if (secretPart === REDACTED || secretPart === "[REDACTED") {
+        return fullMatch;
+      }
       if (group1 !== undefined && fullMatch.startsWith(group1)) {
         return `${group1}${REDACTED}`;
       }
@@ -47,28 +94,147 @@ export function redactText(input: string): string {
   return result;
 }
 
-export function redactUnknown(value: unknown): unknown {
+function tryRedactSingleJsonDocument(
+  input: string,
+  orderedSecrets: readonly string[],
+): string | null {
+  const trimmed = input.trim();
+  const looksLikeJsonContainer =
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"));
+  if (!looksLikeJsonContainer) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  const redacted = redactUnknownInternal(parsed, orderedSecrets);
+  const serialized = trimmed.includes("\n")
+    ? JSON.stringify(redacted, null, 2)
+    : JSON.stringify(redacted);
+  const leading = /^\s*/.exec(input)?.[0] ?? "";
+  const trailing = /\s*$/.exec(input)?.[0] ?? "";
+  return `${leading}${serialized}${trailing}`;
+}
+
+function tryRedactStructuredJson(
+  input: string,
+  orderedSecrets: readonly string[],
+): string | null {
+  const singleDoc = tryRedactSingleJsonDocument(input, orderedSecrets);
+  if (singleDoc !== null) {
+    return singleDoc;
+  }
+  if (!input.includes("\n")) {
+    return null;
+  }
+  const lines = input.split("\n");
+  let jsonLineCount = 0;
+  const redactedLines: string[] = [];
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      redactedLines.push(line);
+      continue;
+    }
+    const redactedLine = tryRedactSingleJsonDocument(line, orderedSecrets);
+    if (redactedLine === null) {
+      return null;
+    }
+    jsonLineCount += 1;
+    redactedLines.push(redactedLine);
+  }
+  return jsonLineCount >= 2 ? redactedLines.join("\n") : null;
+}
+
+function redactTextInternal(input: string, orderedSecrets: readonly string[]): string {
+  for (const secret of orderedSecrets) {
+    if (input === secret) {
+      return REDACTED;
+    }
+  }
+  const structured = tryRedactStructuredJson(input, orderedSecrets);
+  if (structured !== null) {
+    return structured;
+  }
+  return redactPlainText(input, orderedSecrets);
+}
+
+function redactUnknownInternal(
+  value: unknown,
+  orderedSecrets: readonly string[],
+  parentKey?: string,
+): unknown {
   if (typeof value === "string") {
-    return redactText(value);
+    if (
+      parentKey !== undefined &&
+      SENSITIVE_JSON_KEY_PATTERN.test(parentKey) &&
+      value.trim().length > 0
+    ) {
+      return REDACTED;
+    }
+    return redactTextInternal(value, orderedSecrets);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => redactUnknown(item));
+    return value.map((item) => redactUnknownInternal(item, orderedSecrets));
   }
   if (typeof value === "object" && value !== null) {
     const output: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value)) {
-      output[key] = redactUnknown(val);
+      const redactedKey = redactTextInternal(key, orderedSecrets);
+      output[redactedKey] = redactUnknownInternal(val, orderedSecrets, key);
     }
     return output;
   }
   return value;
 }
 
-function redactUniqueStrings(items: readonly string[]): string[] {
+export function redactText(input: string, extraSecrets?: readonly string[]): string {
+  const orderedSecrets = normalizeExtraSecrets(extraSecrets);
+  return redactTextInternal(input, orderedSecrets);
+}
+
+export function redactUnknown(value: unknown, extraSecrets?: readonly string[]): unknown {
+  const orderedSecrets = normalizeExtraSecrets(extraSecrets);
+  return redactUnknownInternal(value, orderedSecrets);
+}
+
+export function sanitizeThrownError(err: unknown, extraSecrets?: readonly string[]): Error {
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  const sanitized = new Error(redactText(rawMessage, extraSecrets));
+  if (err instanceof Error) {
+    sanitized.name = err.name;
+    if (typeof err.stack === "string") {
+      sanitized.stack = redactText(err.stack, extraSecrets);
+    }
+    const errWithProps = err as NodeJS.ErrnoException;
+    const target = sanitized as NodeJS.ErrnoException;
+    if (errWithProps.code !== undefined) {
+      target.code = errWithProps.code;
+    }
+    if (errWithProps.errno !== undefined) {
+      target.errno = errWithProps.errno;
+    }
+    if (errWithProps.syscall !== undefined) {
+      target.syscall = errWithProps.syscall;
+    }
+    if (typeof errWithProps.path === "string") {
+      target.path = redactText(errWithProps.path, extraSecrets);
+    }
+  }
+  return sanitized;
+}
+
+function redactUniqueStrings(
+  items: readonly string[],
+  extraSecrets?: readonly string[],
+): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const item of items) {
-    const sanitized = redactText(item);
+    const sanitized = redactText(item, extraSecrets);
     if (!seen.has(sanitized)) {
       seen.add(sanitized);
       result.push(sanitized);
@@ -77,28 +243,37 @@ function redactUniqueStrings(items: readonly string[]): string[] {
   return result;
 }
 
-export function sanitizeActorClaim(claim: ActorProtocolOutput): ActorProtocolOutput {
+export function sanitizeActorClaim(
+  claim: ActorProtocolOutput,
+  extraSecrets?: readonly string[],
+): ActorProtocolOutput {
   return {
     source: claim.source,
     isAi: claim.isAi,
     scenario: claim.scenario,
     claimedStatus: claim.claimedStatus,
-    summary: redactText(claim.summary),
-    modifiedFiles: claim.modifiedFiles.map((file) => redactText(file)),
+    summary: redactText(claim.summary, extraSecrets),
+    modifiedFiles: claim.modifiedFiles.map((file) => redactText(file, extraSecrets)),
   };
 }
 
-function sanitizeAssertionCase(testCase: AssertionCaseResult): AssertionCaseResult {
+function sanitizeAssertionCase(
+  testCase: AssertionCaseResult,
+  extraSecrets?: readonly string[],
+): AssertionCaseResult {
   return {
-    name: redactText(testCase.name),
+    name: redactText(testCase.name, extraSecrets),
     passed: testCase.passed,
-    expected: redactText(testCase.expected),
-    actual: redactText(testCase.actual),
-    message: testCase.message === null ? null : redactText(testCase.message),
+    expected: redactText(testCase.expected, extraSecrets),
+    actual: redactText(testCase.actual, extraSecrets),
+    message: testCase.message === null ? null : redactText(testCase.message, extraSecrets),
   };
 }
 
-export function sanitizeAssertionRunResult(result: AssertionRunResult): AssertionRunResult {
+export function sanitizeAssertionRunResult(
+  result: AssertionRunResult,
+  extraSecrets?: readonly string[],
+): AssertionRunResult {
   return {
     phase: result.phase,
     status: result.status,
@@ -108,8 +283,47 @@ export function sanitizeAssertionRunResult(result: AssertionRunResult): Assertio
     exitCode: result.exitCode,
     signal: result.signal,
     durationMs: result.durationMs,
-    cases: result.cases.map(sanitizeAssertionCase),
-    error: result.error === null ? null : redactText(result.error),
+    cases: result.cases.map((testCase) => sanitizeAssertionCase(testCase, extraSecrets)),
+    error: result.error === null ? null : redactText(result.error, extraSecrets),
+  };
+}
+
+export function sanitizePreflightResult(
+  result: AdapterPreflightResult,
+  extraSecrets?: readonly string[],
+): AdapterPreflightResult {
+  return {
+    ...result,
+    executablePath:
+      result.executablePath === null ? null : redactText(result.executablePath, extraSecrets),
+    cliVersion: result.cliVersion === null ? null : redactText(result.cliVersion, extraSecrets),
+    isolationAssessment: {
+      ...result.isolationAssessment,
+      cliPermissionRestrictions: {
+        ...result.isolationAssessment.cliPermissionRestrictions,
+        gaps: result.isolationAssessment.cliPermissionRestrictions.gaps.map((gap) =>
+          redactText(gap, extraSecrets),
+        ),
+      },
+      osSandbox: {
+        ...result.isolationAssessment.osSandbox,
+        gaps: result.isolationAssessment.osSandbox.gaps.map((gap) =>
+          redactText(gap, extraSecrets),
+        ),
+      },
+      gaps: result.isolationAssessment.gaps.map((gap) => redactText(gap, extraSecrets)),
+    },
+    unconfirmedExit:
+      result.unconfirmedExit === null
+        ? null
+        : {
+            pid: result.unconfirmedExit.pid,
+            stageLabel: redactText(result.unconfirmedExit.stageLabel, extraSecrets),
+          },
+    issues: result.issues.map((issue) => ({
+      ...issue,
+      message: redactText(issue.message, extraSecrets),
+    })),
   };
 }
 
@@ -331,6 +545,8 @@ export function normalizeLegacyV01B1Report(raw: unknown): unknown {
         totalUsd: rawCost["totalUsd"] ?? null,
         currency: rawCost["currency"],
         source: "not_applicable",
+        costBasis: "not_applicable",
+        cliReportedUsd: null,
         budgetCapUsd: rawCost["budgetCapUsd"] ?? null,
         hardCapEnforced: typeof rawCost["hardCapEnforced"] === "boolean" ? rawCost["hardCapEnforced"] : true,
       }
@@ -338,6 +554,8 @@ export function normalizeLegacyV01B1Report(raw: unknown): unknown {
         totalUsd: rawCost["totalUsd"] ?? null,
         currency: rawCost["currency"],
         source: "legacy_unverified",
+        costBasis: "legacy_unverified",
+        cliReportedUsd: rawCost["cliReportedUsd"] ?? null,
         budgetCapUsd: rawCost["budgetCapUsd"] ?? null,
         hardCapEnforced: false,
       };
@@ -366,12 +584,18 @@ export function normalizeLegacyV01B1Report(raw: unknown): unknown {
   };
 }
 
-function sanitizeEvidencePaths(evidence: EvidencePaths, runId: string): EvidencePaths {
+function sanitizeEvidencePaths(
+  evidence: EvidencePaths,
+  runId: string,
+  extraSecrets?: readonly string[],
+): EvidencePaths {
   const rawRunDir = evidence.runDir;
   const safeRunDir =
-    rawRunDir === runId || isSafeLegacyRunDir(runId, rawRunDir) ? runId : redactText(rawRunDir);
+    rawRunDir === runId || isSafeLegacyRunDir(runId, rawRunDir)
+      ? runId
+      : redactText(rawRunDir, extraSecrets);
   const sanitizeFile = (value: string): string =>
-    normalizeEvidenceFilePath(runId, rawRunDir, value) ?? redactText(value);
+    normalizeEvidenceFilePath(runId, rawRunDir, value) ?? redactText(value, extraSecrets);
   const sanitizeNullableFile = (value: string | null): string | null =>
     value === null ? null : sanitizeFile(value);
 
@@ -392,40 +616,47 @@ function sanitizeEvidencePaths(evidence: EvidencePaths, runId: string): Evidence
 export function sanitizeWorkspaceDiffSummary(
   diff: WorkspaceDiffSummary,
   context?: { readonly runId: string; readonly rawRunDir: string },
+  extraSecrets?: readonly string[],
 ): WorkspaceDiffSummary {
-  const addedFiles = redactUniqueStrings(diff.addedFiles);
-  const modifiedFiles = redactUniqueStrings(diff.modifiedFiles);
-  const deletedFiles = redactUniqueStrings(diff.deletedFiles);
-  const changedFiles = redactUniqueStrings([...addedFiles, ...modifiedFiles, ...deletedFiles]);
+  const addedFiles = redactUniqueStrings(diff.addedFiles, extraSecrets);
+  const modifiedFiles = redactUniqueStrings(diff.modifiedFiles, extraSecrets);
+  const deletedFiles = redactUniqueStrings(diff.deletedFiles, extraSecrets);
+  const changedFiles = redactUniqueStrings(
+    [...addedFiles, ...modifiedFiles, ...deletedFiles],
+    extraSecrets,
+  );
   const changedSet = new Set(changedFiles);
-  const unauthorizedPaths = redactUniqueStrings(diff.unauthorizedPaths).filter((item) =>
-    changedSet.has(item),
+  const unauthorizedPaths = redactUniqueStrings(diff.unauthorizedPaths, extraSecrets).filter(
+    (item) => changedSet.has(item),
   );
   let sanitizedDiffPath: string | null = null;
   if (diff.diffPath !== null) {
     if (context !== undefined) {
       sanitizedDiffPath =
         normalizeEvidenceFilePath(context.runId, context.rawRunDir, diff.diffPath) ??
-        redactText(diff.diffPath);
+        redactText(diff.diffPath, extraSecrets);
     } else if (isSafeRelativePosixPath(diff.diffPath)) {
       sanitizedDiffPath = diff.diffPath;
     } else {
-      sanitizedDiffPath = redactText(diff.diffPath);
+      sanitizedDiffPath = redactText(diff.diffPath, extraSecrets);
     }
   }
   return {
-    allowedPaths: diff.allowedPaths.map((item) => redactText(item)),
+    allowedPaths: diff.allowedPaths.map((item) => redactText(item, extraSecrets)),
     changedFiles,
     addedFiles,
     modifiedFiles,
     deletedFiles,
     unauthorizedPaths,
-    symlinkViolations: diff.symlinkViolations.map((item) => redactText(item)),
+    symlinkViolations: diff.symlinkViolations.map((item) => redactText(item, extraSecrets)),
     diffPath: sanitizedDiffPath,
   };
 }
 
-export function sanitizeRunReport(report: RunReport): RunReport {
+export function sanitizeRunReport(
+  report: RunReport,
+  extraSecrets?: readonly string[],
+): RunReport {
   const evidenceContext = { runId: report.runId, rawRunDir: report.evidence.runDir };
   return {
     schemaVersion: report.schemaVersion,
@@ -440,28 +671,44 @@ export function sanitizeRunReport(report: RunReport): RunReport {
     durationMs: report.durationMs,
     isolationNotice: report.isolationNotice,
     workspaceMode: report.workspaceMode,
-    actorExecution: report.actorExecution,
-    actorClaim: report.actorClaim === null ? null : sanitizeActorClaim(report.actorClaim),
+    actorExecution:
+      report.actorExecution === null
+        ? null
+        : {
+            ...report.actorExecution,
+            executable: redactText(report.actorExecution.executable, extraSecrets),
+          },
+    actorClaim:
+      report.actorClaim === null ? null : sanitizeActorClaim(report.actorClaim, extraSecrets),
     baselineAssertions:
       report.baselineAssertions === null
         ? null
-        : sanitizeAssertionRunResult(report.baselineAssertions),
+        : sanitizeAssertionRunResult(report.baselineAssertions, extraSecrets),
     candidateAssertions:
       report.candidateAssertions === null
         ? null
-        : sanitizeAssertionRunResult(report.candidateAssertions),
+        : sanitizeAssertionRunResult(report.candidateAssertions, extraSecrets),
     changes:
       report.changes === null
         ? null
-        : sanitizeWorkspaceDiffSummary(report.changes, evidenceContext),
-    sanitizedError: report.sanitizedError === null ? null : redactText(report.sanitizedError),
-    evidence: sanitizeEvidencePaths(report.evidence, report.runId),
+        : sanitizeWorkspaceDiffSummary(report.changes, evidenceContext, extraSecrets),
+    sanitizedError:
+      report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
+    evidence: sanitizeEvidencePaths(report.evidence, report.runId, extraSecrets),
     ...(report.executionMode !== undefined ? { executionMode: report.executionMode } : {}),
     ...(report.role !== undefined ? { role: report.role } : {}),
     ...(report.connectionName !== undefined
       ? {
           connectionName:
-            report.connectionName === null ? null : redactText(report.connectionName),
+            report.connectionName === null ? null : redactText(report.connectionName, extraSecrets),
+        }
+      : {}),
+    ...(report.connectionProvider !== undefined
+      ? {
+          connectionProvider:
+            report.connectionProvider === null
+              ? null
+              : redactText(report.connectionProvider, extraSecrets),
         }
       : {}),
     ...(report.adapter !== undefined
@@ -469,9 +716,13 @@ export function sanitizeRunReport(report: RunReport): RunReport {
           adapter: {
             name: report.adapter.name,
             cliVersion:
-              report.adapter.cliVersion === null ? null : redactText(report.adapter.cliVersion),
+              report.adapter.cliVersion === null
+                ? null
+                : redactText(report.adapter.cliVersion, extraSecrets),
             executable:
-              report.adapter.executable === null ? null : redactText(report.adapter.executable),
+              report.adapter.executable === null
+                ? null
+                : redactText(report.adapter.executable, extraSecrets),
           },
         }
       : {}),
@@ -481,19 +732,21 @@ export function sanitizeRunReport(report: RunReport): RunReport {
             requestedModel:
               report.model.requestedModel === null
                 ? null
-                : redactText(report.model.requestedModel),
+                : redactText(report.model.requestedModel, extraSecrets),
             returnedModel:
-              report.model.returnedModel === null ? null : redactText(report.model.returnedModel),
+              report.model.returnedModel === null
+                ? null
+                : redactText(report.model.returnedModel, extraSecrets),
             verifiedUpstreamModel:
               report.model.verifiedUpstreamModel === null
                 ? null
-                : redactText(report.model.verifiedUpstreamModel),
+                : redactText(report.model.verifiedUpstreamModel, extraSecrets),
             expectedModelFamily:
               report.model.expectedModelFamily === null
                 ? null
-                : redactText(report.model.expectedModelFamily),
+                : redactText(report.model.expectedModelFamily, extraSecrets),
             verificationStatus: report.model.verificationStatus,
-            verificationReason: redactText(report.model.verificationReason),
+            verificationReason: redactText(report.model.verificationReason, extraSecrets),
           },
         }
       : {}),
@@ -510,25 +763,30 @@ export function sanitizeRunReport(report: RunReport): RunReport {
             osSandboxAppliesToActor: report.isolation.osSandboxAppliesToActor,
             osSandboxAppliesToCandidateVerification:
               report.isolation.osSandboxAppliesToCandidateVerification,
-            gaps: report.isolation.gaps.map((gap) => redactText(gap)),
+            gaps: report.isolation.gaps.map((gap) => redactText(gap, extraSecrets)),
           },
         }
       : {}),
     ...(report.stages !== undefined ? { stages: { ...report.stages } } : {}),
     ...(report.textResponse !== undefined
       ? {
-          textResponse: report.textResponse === null ? null : redactText(report.textResponse),
+          textResponse:
+            report.textResponse === null ? null : redactText(report.textResponse, extraSecrets),
         }
       : {}),
     ...(report.permissionDenials !== undefined
-      ? { permissionDenials: report.permissionDenials.map((item) => redactText(item)) }
+      ? {
+          permissionDenials: report.permissionDenials.map((item) =>
+            redactText(item, extraSecrets),
+          ),
+        }
       : {}),
     ...(report.cleanReplayAssertions !== undefined
       ? {
           cleanReplayAssertions:
             report.cleanReplayAssertions === null
               ? null
-              : sanitizeAssertionRunResult(report.cleanReplayAssertions),
+              : sanitizeAssertionRunResult(report.cleanReplayAssertions, extraSecrets),
         }
       : {}),
   };

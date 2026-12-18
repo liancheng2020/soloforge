@@ -1,32 +1,42 @@
 import type { AdapterPreflightResult } from "./adapter.js";
-import { loadExecutionProfileFromFile } from "./executionConfig.js";
+import {
+  applyExecutionProfileOverrides,
+  collectRuntimeSensitiveValues,
+  loadExecutionProfileFromFile,
+  type ExecutionProfile,
+} from "./executionConfig.js";
 import { redactText, sanitizeRunReport } from "./redaction.js";
 import {
+  buildRealExecutionDisclosure,
   getDefaultEvidenceBaseDir,
   listRunIds,
   readRunReport,
   runAdapterPreflight,
   runAgentTask,
   runOfflineTask,
+  type RealExecutionDisclosure,
 } from "./runner.js";
 import { isMockScenario, MOCK_SCENARIOS, type MockScenario, type RunReport } from "./types.js";
 
-const USAGE = `SoloForge V01-B1 Executor & Offline Preflight CLI
+let activeRuntimeSecrets: readonly string[] = [];
+
+const USAGE = `SoloForge V01-B2 Executor & Offline Preflight CLI
 
 Usage:
   node dist/src/cli.js demo [--evidence-dir <dir>] [--json]
-  node dist/src/cli.js preflight --config <profile.json> [--json]
+  node dist/src/cli.js preflight --config <profile.json> [--disclosure] [--timeout-ms <ms>] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js run [options]
   node dist/src/cli.js report <runId|runId/report.json|path.json> [--evidence-dir <dir>] [--json]
   node dist/src/cli.js list [--evidence-dir <dir>]
 
-Run options:
+Run / Preflight options:
   --config <file>          Execution profile JSON (enables adapter mode; real CLI disabled by default)
+  --disclosure             With preflight: display exact fixture payload, model, permissions, timeout & cost bounds
   --allow-real-execution   Explicitly authorize real AI CLI execution (must also be enabled in profile)
   --scenario <name>        Mock scenario (${MOCK_SCENARIOS.join(", ")})
   --evidence-dir <dir>     Directory for per-run reports/logs (default: .soloforge/runs)
   --timeout-ms <ms>        Execution timeout in milliseconds (default: 15000 for mock)
-  --repo <path>            Rejected in V01-A/V01-B1 (demonstrates real-repo boundary)
+  --repo <path>            Rejected in V01-A/V01-B (demonstrates real-repo boundary)
   --simulate-zero-tests    Simulate verifier exiting 0 with 0 assertions
   --json                   Output structured JSON
 `;
@@ -34,6 +44,7 @@ Run options:
 interface ParsedFlags {
   readonly configPath?: string;
   readonly allowRealExecution: boolean;
+  readonly disclosure: boolean;
   readonly scenario: MockScenario;
   readonly evidenceBaseDir: string;
   readonly timeoutMs?: number;
@@ -46,6 +57,7 @@ interface ParsedFlags {
 function parseFlags(argv: readonly string[]): ParsedFlags {
   let configPath: string | undefined;
   let allowRealExecution = false;
+  let disclosure = false;
   let scenario: MockScenario = "fix_valid";
   let evidenceBaseDir = getDefaultEvidenceBaseDir();
   let timeoutMs: number | undefined;
@@ -68,6 +80,8 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
       i += 1;
     } else if (token === "--allow-real-execution") {
       allowRealExecution = true;
+    } else if (token === "--disclosure") {
+      disclosure = true;
     } else if (token === "--scenario") {
       if (next === undefined || !isMockScenario(next)) {
         throw new Error(
@@ -109,6 +123,7 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
   return {
     ...(configPath !== undefined ? { configPath } : {}),
     allowRealExecution,
+    disclosure,
     scenario,
     evidenceBaseDir,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
@@ -117,6 +132,30 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
     json,
     positional,
   };
+}
+
+function formatRealExecutionDisclosure(disclosure: RealExecutionDisclosure): string {
+  const lines: string[] = [
+    "",
+    "=== Pre-Execution Disclosure (Authorization Preview) ===",
+    `Role / Tool:   ${disclosure.role} / ${disclosure.tool.kind} (cliVersion=${disclosure.tool.cliVersion ?? "unknown"})`,
+    `Connection:    ${disclosure.connection.name} (provider=${disclosure.connection.provider}, protocol=${disclosure.connection.protocol}, viaGateway=${String(disclosure.connection.viaGateway)}, gateway=${disclosure.connection.gatewayName ?? "(none)"}, declaredUpstream=${disclosure.connection.declaredUpstream ?? "(none)"})`,
+    `Endpoint:      ${disclosure.connection.endpointDisplay ?? "(default)"} (ready=${String(disclosure.connection.endpointReady)})`,
+    `Auth / Cred:   authType=${disclosure.connection.authType} envVar=${disclosure.connection.credentialEnvVar ?? "(none)"} present=${String(disclosure.connection.credentialPresent)}`,
+    `Model Policy:  requested=${disclosure.model.requestedModel} expectedFamily=${disclosure.model.expectedModelFamily ?? "(none)"} strictVerify=${String(disclosure.model.strictModelVerification)} trustedAliasTarget=${disclosure.model.trustedAliasTarget ?? "(none)"}`,
+    `Permissions:   workspace=${disclosure.permissions.workspaceMode} mode=${disclosure.permissions.permissionMode} allowedTools=[${disclosure.permissions.allowedTools.join(", ")}] disallowedTools=[${disclosure.permissions.disallowedTools.join(", ")}]`,
+    `Isolation:     requested=${disclosure.permissions.isolationRequested} effective=${disclosure.permissions.isolationEffective} cliFlags=[${disclosure.permissions.cliEnforcedFlags.join(", ")}] osSandbox=${String(disclosure.permissions.osSandboxEnforced)}`,
+    `Bounds:        timeoutMs=${String(disclosure.bounds.timeoutMs)} maxCliLaunches=${String(disclosure.bounds.maxCliLaunches)} autoRetry=${String(disclosure.bounds.autoRetryEnabled)} maxBudgetUsd=${disclosure.bounds.maxBudgetUsd === null ? "(unset)" : String(disclosure.bounds.maxBudgetUsd)} hardCapEnforced=${String(disclosure.bounds.hardBudgetCapEnforced)}`,
+    `Billing Risk:  ${disclosure.bounds.billingRiskNotice}`,
+    `Auth Gates:    preflight=${disclosure.authorization.preflightStatus} profile.allowRealExecution=${String(disclosure.authorization.profileAllowRealExecution)} profile.allowSendRepoContent=${String(disclosure.authorization.profileAllowSendRepoContent)} cliFlag=${disclosure.authorization.requiresExplicitCliFlag}`,
+    `Allowed Paths: [${disclosure.fixturePayload.allowedPaths.join(", ")}]`,
+    "Fixture Payload (fictional data to be sent):",
+  ];
+  for (const file of disclosure.fixturePayload.files) {
+    lines.push(`--- ${file.path} ---`);
+    lines.push(file.content.trimEnd());
+  }
+  return `${lines.join("\n")}\n`;
 }
 
 function formatPreflightSummary(result: AdapterPreflightResult): string {
@@ -132,7 +171,9 @@ function formatPreflightSummary(result: AdapterPreflightResult): string {
     `IsolationMode: requested=${result.isolationAssessment.requestedMode} effective=${result.isolationAssessment.effectiveMode}`,
   ];
   for (const issue of result.issues) {
-    lines.push(`Issue [${issue.severity}/${issue.code}]: ${redactText(issue.message)}`);
+    lines.push(
+      `Issue [${issue.severity}/${issue.code}]: ${redactText(issue.message, activeRuntimeSecrets)}`,
+    );
   }
   return `${lines.join("\n")}\n`;
 }
@@ -152,8 +193,12 @@ function formatHumanSummary(report: RunReport): string {
     );
   }
   if (report.role !== undefined) {
+    const providerNote =
+      report.connectionProvider !== undefined && report.connectionProvider !== null
+        ? `, provider=${report.connectionProvider}`
+        : "";
     lines.push(
-      `Role / Conn:   ${report.role} / ${report.connectionName ?? "(none)"} (isolation=${report.isolationMode ?? "unknown"})`,
+      `Role / Conn:   ${report.role} / ${report.connectionName ?? "(none)"} (isolation=${report.isolationMode ?? "unknown"}${providerNote})`,
     );
   }
   if (report.isolation !== undefined) {
@@ -167,8 +212,19 @@ function formatHumanSummary(report: RunReport): string {
     );
   }
   if (report.usage !== undefined && report.cost !== undefined) {
+    const costParts: string[] = [report.cost.source];
+    if (report.cost.costBasis !== undefined) {
+      costParts.push(`basis=${report.cost.costBasis}`);
+    }
+    if (
+      report.cost.cliReportedUsd !== undefined &&
+      report.cost.cliReportedUsd !== null &&
+      report.cost.totalUsd === null
+    ) {
+      costParts.push(`cliReportedUsd=${String(report.cost.cliReportedUsd)}`);
+    }
     lines.push(
-      `Usage / Cost:  cliLaunches=${String(report.usage.cliLaunchCount)} turns=${report.usage.conversationTurns === null ? "unknown" : String(report.usage.conversationTurns)} apiRequests=${report.usage.apiRequestCount === null ? "unknown" : String(report.usage.apiRequestCount)} tokens=${report.usage.totalTokens === null ? "unknown" : String(report.usage.totalTokens)} (${report.usage.source}) costUsd=${report.cost.totalUsd === null ? "unknown" : String(report.cost.totalUsd)} (${report.cost.source})`,
+      `Usage / Cost:  cliLaunches=${String(report.usage.cliLaunchCount)} turns=${report.usage.conversationTurns === null ? "unknown" : String(report.usage.conversationTurns)} apiRequests=${report.usage.apiRequestCount === null ? "unknown" : String(report.usage.apiRequestCount)} tokens=${report.usage.totalTokens === null ? "unknown" : String(report.usage.totalTokens)} (${report.usage.source}) costUsd=${report.cost.totalUsd === null ? "unknown" : String(report.cost.totalUsd)} (${costParts.join(", ")})`,
     );
   }
 
@@ -200,6 +256,28 @@ function formatHumanSummary(report: RunReport): string {
     lines.push(
       `Stages:        text=${String(report.stages.textResponseSucceeded)} codeMod=${String(report.stages.codeModificationSucceeded)} verify=${String(report.stages.taskVerificationSucceeded)} cleanReplay=${String(report.stages.cleanReplaySucceeded)}`,
     );
+    const withinBounds =
+      report.changes !== null &&
+      report.changes.unauthorizedPaths.length === 0 &&
+      report.changes.symlinkViolations.length === 0 &&
+      (report.permissionDenials?.length ?? 0) === 0;
+    const codeModVerdict = report.stages.codeModificationSucceeded && withinBounds ? "passed" : "failed";
+    const verifyVerdict =
+      report.stages.taskVerificationSucceeded && report.stages.cleanReplaySucceeded ? "passed" : "failed";
+    const timeoutCancelVerdict =
+      report.actorExecution === null
+        ? "not_launched"
+        : !report.actorExecution.exitConfirmed
+          ? "exit_unconfirmed"
+          : report.actorExecution.timedOut
+            ? "timed_out_confirmed"
+            : report.actorExecution.cancelled
+              ? "cancelled_confirmed"
+              : "normal_exit_confirmed_probe_untested";
+    const upstreamModelVerdict = report.model?.verificationStatus ?? "unknown";
+    lines.push(
+      `Conclusions:   text=${report.stages.textResponseSucceeded ? "passed" : "failed"} codeMod=${codeModVerdict} verifyReplay=${verifyVerdict} timeoutCancel=${timeoutCancelVerdict} upstreamModel=${upstreamModelVerdict}`,
+    );
   }
 
   if (report.changes !== null) {
@@ -224,12 +302,24 @@ function formatHumanSummary(report: RunReport): string {
 }
 
 function emitReport(report: RunReport, asJson: boolean): void {
-  const sanitized = sanitizeRunReport(report);
+  const sanitized = sanitizeRunReport(report, activeRuntimeSecrets);
   if (asJson) {
     process.stdout.write(`${JSON.stringify(sanitized, null, 2)}\n`);
   } else {
     process.stdout.write(formatHumanSummary(sanitized));
   }
+}
+
+async function resolveEffectiveCliProfile(
+  configPath: string,
+  flags: ParsedFlags,
+): Promise<ExecutionProfile> {
+  const loaded = await loadExecutionProfileFromFile(configPath);
+  const effective = applyExecutionProfileOverrides(loaded, {
+    ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs } : {}),
+  });
+  activeRuntimeSecrets = collectRuntimeSensitiveValues(effective.connection, process.env);
+  return effective;
 }
 
 async function main(): Promise<void> {
@@ -254,13 +344,21 @@ async function main(): Promise<void> {
     process.once("SIGINT", onSignal);
     process.once("SIGTERM", onSignal);
     try {
-      const profile = await loadExecutionProfileFromFile(flags.configPath);
+      const profile = await resolveEffectiveCliProfile(flags.configPath, flags);
       const result = await runAdapterPreflight(profile, {
         ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs } : {}),
         evidenceBaseDir: flags.evidenceBaseDir,
         signal: controller.signal,
       });
-      if (flags.json) {
+      if (flags.disclosure) {
+        const disclosure = buildRealExecutionDisclosure(profile, result);
+        if (flags.json) {
+          process.stdout.write(`${JSON.stringify({ preflight: result, disclosure }, null, 2)}\n`);
+        } else {
+          process.stdout.write(formatPreflightSummary(result));
+          process.stdout.write(formatRealExecutionDisclosure(disclosure));
+        }
+      } else if (flags.json) {
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       } else {
         process.stdout.write(formatPreflightSummary(result));
@@ -284,11 +382,7 @@ async function main(): Promise<void> {
     try {
       let report: RunReport;
       if (command === "run" && flags.configPath !== undefined) {
-        const loaded = await loadExecutionProfileFromFile(flags.configPath);
-        const profile =
-          flags.timeoutMs !== undefined
-            ? { ...loaded, policy: { ...loaded.policy, timeoutMs: flags.timeoutMs } }
-            : loaded;
+        const profile = await resolveEffectiveCliProfile(flags.configPath, flags);
         report = await runAgentTask({
           profile,
           evidenceBaseDir: flags.evidenceBaseDir,
@@ -345,6 +439,6 @@ async function main(): Promise<void> {
 
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`Error: ${redactText(message)}\n`);
+  process.stderr.write(`Error: ${redactText(message, activeRuntimeSecrets)}\n`);
   process.exitCode = 1;
 });

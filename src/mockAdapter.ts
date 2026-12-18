@@ -275,6 +275,8 @@ export class MockAdapter implements ExecutionAdapter {
         totalUsd: null,
         currency: "USD" as const,
         source: "not_applicable" as const,
+        costBasis: "not_applicable" as const,
+        cliReportedUsd: null,
         budgetCapUsd: null,
         hardCapEnforced: true,
       },
