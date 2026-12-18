@@ -13,9 +13,17 @@ import {
   isProcessGroupAlive,
   type ProcessExecutionOptions,
 } from "./processExecutor.js";
-import { redactText, sanitizeActorClaim, sanitizeRunReport } from "./redaction.js";
+import {
+  normalizeLegacyReportEvidence,
+  redactText,
+  resolveEvidencePath,
+  sanitizeActorClaim,
+  sanitizeRunReport,
+  toRelativeEvidencePath,
+} from "./redaction.js";
 import {
   isRunReport,
+  isSafeRunId,
   parseActorProtocolOutput,
   type ActorProtocolOutput,
   type AssertionRunResult,
@@ -41,6 +49,8 @@ export const MOCK_ACTOR_SCRIPT = path.join(CURRENT_DIR, "mockActor.js");
 export const ISOLATION_NOTICE =
   "Workspace diff and path/symlink scans enforce V01-A fixture boundaries but do not replace OS-level process/filesystem sandboxing.";
 
+export { resolveEvidencePath };
+
 export interface OfflineRunOptions {
   readonly scenario?: MockScenario;
   readonly evidenceBaseDir?: string;
@@ -51,7 +61,6 @@ export interface OfflineRunOptions {
   readonly maxOutputBytes?: number;
   readonly signal?: AbortSignal;
   readonly simulateZeroTests?: boolean;
-  readonly childPidFile?: string;
 }
 
 /**
@@ -60,7 +69,10 @@ export interface OfflineRunOptions {
  */
 export interface InternalTestHooks {
   readonly simulateMissingExecutable?: boolean;
+  readonly childPidFile?: string;
   readonly confirmExitProbe?: (pid: number) => Promise<boolean>;
+  readonly baselineConfirmExitProbe?: (pid: number) => Promise<boolean>;
+  readonly candidateConfirmExitProbe?: (pid: number) => Promise<boolean>;
   readonly beforeBaselineVerify?: () => void | Promise<void>;
   readonly afterActorExit?: () => void | Promise<void>;
   readonly beforeCandidateVerify?: () => void | Promise<void>;
@@ -119,8 +131,8 @@ async function executeOfflineRun(
     baselineVerifierPath: string | null;
     candidateVerifierPath: string | null;
   } = {
-    runDir,
-    reportPath,
+    runDir: runId,
+    reportPath: toRelativeEvidencePath(runId, "report.json"),
     actorStdoutPath: null,
     actorStderrPath: null,
     diffPath: null,
@@ -202,19 +214,24 @@ async function executeOfflineRun(
   const blockOnUnconfirmedExit = async (
     pid: number | null,
     stageLabel: string,
+    persistEvidence?: () => Promise<void>,
   ): Promise<RunReport> => {
+    // Protect lock state BEFORE any potentially failing evidence or report IO.
     shouldReleaseLock = false;
     if (pid !== null && isProcessGroupAlive(pid)) {
       preserveFixture = true;
     }
     const reason = `${stageLabel} process exit could not be confirmed for run ${runId} (pid=${String(pid)}). Subsequent writer runs are blocked until manual verification clears the writer lock.`;
     await markWriterBlockedUnconfirmedExit(evidenceBaseDir, runId, pid, reason);
+    if (persistEvidence !== undefined) {
+      await persistEvidence();
+    }
     return finalize("blocked", "exit_unconfirmed", reason);
   };
 
   try {
     if (isCancelled()) {
-      return finalize("cancelled", "cancelled", "Run was cancelled before fixture setup.");
+      return await finalize("cancelled", "cancelled", "Run was cancelled before fixture setup.");
     }
 
     const fixture = await createDisposableFixture();
@@ -222,7 +239,11 @@ async function executeOfflineRun(
 
     await hooks?.beforeBaselineVerify?.();
     if (isCancelled()) {
-      return finalize("cancelled", "cancelled", "Run was cancelled before baseline verification.");
+      return await finalize(
+        "cancelled",
+        "cancelled",
+        "Run was cancelled before baseline verification.",
+      );
     }
 
     // Step 1: Run independent baseline assertions (saved outside fixture) to prove defect exists.
@@ -235,19 +256,31 @@ async function executeOfflineRun(
         ? { confirmExitTimeoutMs: options.confirmExitTimeoutMs }
         : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      ...(hooks?.baselineConfirmExitProbe !== undefined
+        ? { confirmExitProbe: hooks.baselineConfirmExitProbe }
+        : {}),
     });
     baselineAssertions = baselineOutcome.result;
-    evidence.baselineVerifierPath = await writeJsonFile(
-      path.join(runDir, "baseline-verifier.json"),
-      baselineOutcome,
-    );
+    const persistBaselineEvidence = async (): Promise<void> => {
+      await writeJsonFile(path.join(runDir, "baseline-verifier.json"), baselineOutcome);
+      evidence.baselineVerifierPath = toRelativeEvidencePath(runId, "baseline-verifier.json");
+    };
 
     if (!baselineOutcome.exitConfirmed) {
-      return blockOnUnconfirmedExit(baselineOutcome.pid, "Baseline verifier");
+      return await blockOnUnconfirmedExit(
+        baselineOutcome.pid,
+        "Baseline verifier",
+        persistBaselineEvidence,
+      );
     }
+    await persistBaselineEvidence();
 
     if (baselineOutcome.cancelled || baselineOutcome.result.status === "cancelled" || isCancelled()) {
-      return finalize("cancelled", "cancelled", "Run was cancelled during baseline verification.");
+      return await finalize(
+        "cancelled",
+        "cancelled",
+        "Run was cancelled during baseline verification.",
+      );
     }
 
     if (baselineOutcome.result.status !== "failed") {
@@ -255,7 +288,7 @@ async function executeOfflineRun(
         baselineOutcome.result.status === "passed"
           ? "Baseline fixture unexpectedly passed assertions before mock actor ran."
           : `Baseline verifier did not report expected failure (status=${baselineOutcome.result.status}): ${baselineOutcome.result.error ?? "unknown error"}`;
-      return finalize(
+      return await finalize(
         "failed",
         baselineOutcome.result.status === "passed"
           ? "baseline_unexpectedly_passed"
@@ -268,12 +301,16 @@ async function executeOfflineRun(
     const beforeSnapshot = await captureWorkspaceSnapshot(fixture.rootDir);
 
     if (isCancelled()) {
-      return finalize("cancelled", "cancelled", "Run was cancelled before starting mock actor.");
+      return await finalize(
+        "cancelled",
+        "cancelled",
+        "Run was cancelled before starting mock actor.",
+      );
     }
 
     // Step 3: Execute fixed local mock actor as a controlled child process (shell: false).
-    // Production entry point never accepts arbitrary executables; missing-executable fault
-    // injection is restricted strictly to internal tests using a nonexistent sentinel path.
+    // Production entry point never accepts arbitrary executables or external PID file paths;
+    // fault-injection hooks are restricted strictly to internal tests.
     const executable =
       hooks?.simulateMissingExecutable === true
         ? path.join(fixture.rootDir, "__soloforge_nonexistent_mock_actor__")
@@ -287,8 +324,8 @@ async function executeOfflineRun(
       "--target",
       FIXTURE_ALLOWED_FILE,
     ];
-    if (options.childPidFile !== undefined) {
-      actorArgs.push("--child-pid-file", options.childPidFile);
+    if (hooks?.childPidFile !== undefined) {
+      actorArgs.push("--child-pid-file", hooks.childPidFile);
     }
 
     const execOptions: ProcessExecutionOptions = {
@@ -309,32 +346,29 @@ async function executeOfflineRun(
 
     const execResult = await executeProcess(execOptions);
     actorExecution = execResult.summary;
-    evidence.actorStdoutPath = await writeEvidenceText(
-      path.join(runDir, "actor.stdout.log"),
-      execResult.stdout,
-    );
-    evidence.actorStderrPath = await writeEvidenceText(
-      path.join(runDir, "actor.stderr.log"),
-      execResult.stderr,
-    );
+    const persistActorLogs = async (): Promise<void> => {
+      await writeEvidenceText(path.join(runDir, "actor.stdout.log"), execResult.stdout);
+      evidence.actorStdoutPath = toRelativeEvidencePath(runId, "actor.stdout.log");
+      await writeEvidenceText(path.join(runDir, "actor.stderr.log"), execResult.stderr);
+      evidence.actorStderrPath = toRelativeEvidencePath(runId, "actor.stderr.log");
+    };
 
-    // Step 4: Verify exit confirmation before releasing writer lock or accepting any state.
+    // Step 4: Protect writer lock BEFORE any potentially failing evidence IO if exit is unconfirmed.
     if (!execResult.summary.exitConfirmed) {
-      return blockOnUnconfirmedExit(execResult.summary.pid, "Mock actor");
+      return await blockOnUnconfirmedExit(execResult.summary.pid, "Mock actor", persistActorLogs);
     }
+    await persistActorLogs();
 
     // Capture workspace diff after actor exit for auditability (even on failure or cancel).
     const captureAndSaveDiff = async (): Promise<WorkspaceDiffSummary> => {
       const afterSnapshot = await captureWorkspaceSnapshot(fixture.rootDir);
       const computed = computeWorkspaceDiff(beforeSnapshot, afterSnapshot, fixture.allowedPaths);
-      const diffFilePath = await writeEvidenceText(
-        path.join(runDir, "workspace.diff"),
-        computed.diffText,
-      );
-      evidence.diffPath = diffFilePath;
+      await writeEvidenceText(path.join(runDir, "workspace.diff"), computed.diffText);
+      const diffRelPath = toRelativeEvidencePath(runId, "workspace.diff");
+      evidence.diffPath = diffRelPath;
       const summaryWithPath: WorkspaceDiffSummary = {
         ...computed.summary,
-        diffPath: diffFilePath,
+        diffPath: diffRelPath,
       };
       changes = summaryWithPath;
       return summaryWithPath;
@@ -344,7 +378,7 @@ async function executeOfflineRun(
 
     if (execResult.summary.spawnErrorCode !== null) {
       const isMissing = execResult.summary.spawnErrorCode === "ENOENT";
-      return finalize(
+      return await finalize(
         "failed",
         isMissing ? "executable_not_found" : "spawn_error",
         isMissing
@@ -355,7 +389,7 @@ async function executeOfflineRun(
 
     if (execResult.summary.timedOut) {
       await captureAndSaveDiff();
-      return finalize(
+      return await finalize(
         "timed_out",
         "timed_out",
         `Mock actor exceeded timeout of ${String(execOptions.timeoutMs)}ms and process group termination was confirmed.`,
@@ -364,7 +398,7 @@ async function executeOfflineRun(
 
     if (execResult.summary.cancelled || isCancelled()) {
       await captureAndSaveDiff();
-      return finalize(
+      return await finalize(
         "cancelled",
         "cancelled",
         execResult.summary.cancelled
@@ -375,7 +409,7 @@ async function executeOfflineRun(
 
     if (execResult.summary.exitCode !== 0) {
       await captureAndSaveDiff();
-      return finalize(
+      return await finalize(
         "failed",
         "non_zero_exit",
         `Mock actor exited with non-zero status (exitCode=${String(execResult.summary.exitCode)}, signal=${String(execResult.summary.signal)}): ${execResult.stderr.trim()}`,
@@ -386,7 +420,7 @@ async function executeOfflineRun(
     const parsedClaim = parseActorProtocolOutput(execResult.stdout);
     if (parsedClaim === null) {
       await captureAndSaveDiff();
-      return finalize(
+      return await finalize(
         "failed",
         "corrupted_output",
         "Mock actor exited 0 but emitted corrupted or schema-invalid protocol output.",
@@ -398,7 +432,7 @@ async function executeOfflineRun(
     const diffSummary = await captureAndSaveDiff();
 
     if (diffSummary.symlinkViolations.length > 0) {
-      return finalize(
+      return await finalize(
         "failed",
         "symlink_escape",
         `Rejected symlink escape/violation in workspace: ${diffSummary.symlinkViolations.join("; ")}`,
@@ -406,7 +440,7 @@ async function executeOfflineRun(
     }
 
     if (diffSummary.unauthorizedPaths.length > 0) {
-      return finalize(
+      return await finalize(
         "failed",
         "out_of_bounds_modification",
         `Rejected unauthorized file modifications outside allowedPaths (${diffSummary.allowedPaths.join(", ")}): ${diffSummary.unauthorizedPaths.join(", ")}`,
@@ -415,7 +449,7 @@ async function executeOfflineRun(
 
     await hooks?.beforeCandidateVerify?.();
     if (isCancelled()) {
-      return finalize(
+      return await finalize(
         "cancelled",
         "cancelled",
         "Run was cancelled before candidate verification started.",
@@ -433,20 +467,28 @@ async function executeOfflineRun(
         : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
       ...(options.simulateZeroTests === true ? { simulateZeroTests: true } : {}),
+      ...(hooks?.candidateConfirmExitProbe !== undefined
+        ? { confirmExitProbe: hooks.candidateConfirmExitProbe }
+        : {}),
     });
     candidateAssertions = candidateOutcome.result;
-    evidence.candidateVerifierPath = await writeJsonFile(
-      path.join(runDir, "candidate-verifier.json"),
-      candidateOutcome,
-    );
+    const persistCandidateEvidence = async (): Promise<void> => {
+      await writeJsonFile(path.join(runDir, "candidate-verifier.json"), candidateOutcome);
+      evidence.candidateVerifierPath = toRelativeEvidencePath(runId, "candidate-verifier.json");
+    };
 
     if (!candidateOutcome.exitConfirmed) {
-      return blockOnUnconfirmedExit(candidateOutcome.pid, "Candidate verifier");
+      return await blockOnUnconfirmedExit(
+        candidateOutcome.pid,
+        "Candidate verifier",
+        persistCandidateEvidence,
+      );
     }
+    await persistCandidateEvidence();
 
     await hooks?.afterCandidateVerify?.();
     if (candidateOutcome.cancelled || candidateOutcome.result.status === "cancelled" || isCancelled()) {
-      return finalize(
+      return await finalize(
         "cancelled",
         "cancelled",
         "Run was cancelled during or after candidate verification.",
@@ -454,7 +496,7 @@ async function executeOfflineRun(
     }
 
     if (candidateOutcome.result.status === "zero_tests") {
-      return finalize(
+      return await finalize(
         "failed",
         "zero_tests",
         candidateOutcome.result.error ??
@@ -463,7 +505,7 @@ async function executeOfflineRun(
     }
 
     if (candidateOutcome.result.status === "error") {
-      return finalize(
+      return await finalize(
         "failed",
         "verifier_error",
         candidateOutcome.result.error ?? "Independent assertion verifier encountered an error.",
@@ -475,7 +517,7 @@ async function executeOfflineRun(
         .filter((testCase) => !testCase.passed)
         .map((testCase) => testCase.name)
         .join(", ");
-      return finalize(
+      return await finalize(
         "failed",
         "assertion_failed",
         `Independent assertions failed (${String(candidateOutcome.result.failedTests)}/${String(candidateOutcome.result.totalTests)} failed: ${failedNames}), overriding actor claim (${actorClaim.claimedStatus}).`,
@@ -483,14 +525,14 @@ async function executeOfflineRun(
     }
 
     if (actorClaim.claimedStatus !== "completed") {
-      return finalize(
+      return await finalize(
         "failed",
         "non_zero_exit",
         `Actor claimed status "${actorClaim.claimedStatus}" despite passing assertions.`,
       );
     }
 
-    return finalize("passed", null, null);
+    return await finalize("passed", null, null);
   } finally {
     if (fixtureRootDir !== null && !preserveFixture) {
       await cleanupDisposableFixture(fixtureRootDir).catch(() => {
@@ -516,8 +558,6 @@ export async function runOfflineTaskForTest(
   return executeOfflineRun(options, hooks);
 }
 
-const SAFE_RUN_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
-
 export async function readRunReport(
   runIdOrPath: string,
   evidenceBaseDir: string = getDefaultEvidenceBaseDir(),
@@ -525,7 +565,7 @@ export async function readRunReport(
   const reportPath = runIdOrPath.endsWith(".json")
     ? path.resolve(runIdOrPath)
     : (() => {
-        if (!SAFE_RUN_ID_PATTERN.test(runIdOrPath)) {
+        if (!isSafeRunId(runIdOrPath)) {
           throw new Error(`Invalid runId format: ${runIdOrPath}`);
         }
         return path.join(path.resolve(evidenceBaseDir), runIdOrPath, "report.json");
@@ -538,10 +578,11 @@ export async function readRunReport(
   } catch {
     throw new Error(`Report file is not valid JSON: ${reportPath}`);
   }
-  if (!isRunReport(parsed)) {
+  const normalized = normalizeLegacyReportEvidence(parsed);
+  if (!isRunReport(normalized)) {
     throw new Error(`File does not match V01-A RunReport schema: ${reportPath}`);
   }
-  return parsed;
+  return sanitizeRunReport(normalized);
 }
 
 export async function listRunIds(

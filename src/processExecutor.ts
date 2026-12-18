@@ -315,7 +315,11 @@ export async function executeProcess(
     }
     exitConfirmed = await waitForProcessGroupExit(pid, confirmExitTimeoutMs);
     if (exitConfirmed && options.confirmExitProbe !== undefined) {
-      exitConfirmed = await options.confirmExitProbe(pid);
+      try {
+        exitConfirmed = await options.confirmExitProbe(pid);
+      } catch {
+        exitConfirmed = false;
+      }
     }
   }
 

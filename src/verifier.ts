@@ -16,6 +16,10 @@ export interface VerifierOptions {
   readonly confirmExitTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly simulateZeroTests?: boolean;
+  /**
+   * Optional override used in automated tests to deterministically simulate an unconfirmed exit.
+   */
+  readonly confirmExitProbe?: (pid: number) => Promise<boolean>;
 }
 
 export interface VerifierOutcome {
@@ -126,6 +130,9 @@ export async function runIndependentAssertions(
       ? { confirmExitTimeoutMs: options.confirmExitTimeoutMs }
       : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options.confirmExitProbe !== undefined
+      ? { confirmExitProbe: options.confirmExitProbe }
+      : {}),
   });
 
   const redactedStdout = redactText(execResult.stdout);

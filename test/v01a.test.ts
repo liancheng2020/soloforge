@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { executeProcess, isPidAlive } from "../src/processExecutor.js";
-import { redactText, sanitizeRunReport } from "../src/redaction.js";
+import { redactText, resolveEvidencePath, sanitizeRunReport } from "../src/redaction.js";
 import {
   listRunIds,
   readRunReport,
@@ -14,7 +14,7 @@ import {
 } from "../src/runner.js";
 import { isRunReport, type RunReport } from "../src/types.js";
 import { runIndependentAssertions } from "../src/verifier.js";
-import { readWriterLockState } from "../src/writerLock.js";
+import { getWriterLockPath, readWriterLockState } from "../src/writerLock.js";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
@@ -104,7 +104,12 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       assert.deepEqual(report.changes.unauthorizedPaths, []);
       assert.deepEqual(report.changes.symlinkViolations, []);
       assert.ok(report.changes.diffPath !== null);
-      const diffText = await readFile(report.changes.diffPath, "utf8");
+      assert.equal(report.evidence.runDir, report.runId);
+      assert.equal(report.changes.diffPath, `${report.runId}/workspace.diff`);
+      const diffText = await readFile(
+        resolveEvidencePath(evidenceBaseDir, report.changes.diffPath),
+        "utf8",
+      );
       assert.match(diffText, /--- a\/src\/tags\.mjs/);
       assert.match(diffText, /\+\+\+ b\/src\/tags\.mjs/);
 
@@ -265,13 +270,17 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       const evidenceBaseDir = path.join(tempRoot, "runs");
       const childPidFile = path.join(tempRoot, "timeout-pids.json");
 
-      const report = await runOfflineTask({
-        scenario: "hang_with_child",
-        timeoutMs: 600,
-        killGraceMs: 150,
-        childPidFile,
-        evidenceBaseDir,
-      });
+      const report = await runOfflineTaskForTest(
+        {
+          scenario: "hang_with_child",
+          timeoutMs: 600,
+          killGraceMs: 150,
+          evidenceBaseDir,
+        },
+        {
+          childPidFile,
+        },
+      );
 
       assert.equal(report.status, "timed_out");
       assert.equal(report.failureCode, "timed_out");
@@ -291,14 +300,18 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       const childPidFile = path.join(tempRoot, "cancel-pids.json");
       const controller = new AbortController();
 
-      const runPromise = runOfflineTask({
-        scenario: "hang_with_child",
-        timeoutMs: 15_000,
-        killGraceMs: 150,
-        signal: controller.signal,
-        childPidFile,
-        evidenceBaseDir,
-      });
+      const runPromise = runOfflineTaskForTest(
+        {
+          scenario: "hang_with_child",
+          timeoutMs: 15_000,
+          killGraceMs: 150,
+          signal: controller.signal,
+          evidenceBaseDir,
+        },
+        {
+          childPidFile,
+        },
+      );
 
       const rawPidRecord = await waitForFile(childPidFile, 5_000);
       const pids = parsePidRecord(rawPidRecord);
@@ -625,7 +638,7 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       }
 
       for (const filePath of filesToInspect) {
-        const content = await readFile(filePath, "utf8");
+        const content = await readFile(resolveEvidencePath(evidenceBaseDir, filePath), "utf8");
         for (const secret of forbiddenSecrets) {
           assert.equal(
             content.includes(secret),
@@ -636,14 +649,17 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       }
 
       assert.ok(report.evidence.actorStderrPath !== null);
-      const stderrLog = await readFile(report.evidence.actorStderrPath, "utf8");
+      const stderrLog = await readFile(
+        resolveEvidencePath(evidenceBaseDir, report.evidence.actorStderrPath),
+        "utf8",
+      );
       assert.match(stderrLog, /\[REDACTED\]/);
     });
   });
 
   it("Unified redaction (P2-4): memory, CLI --json, and disk match identically while keeping evidence paths accessible", async () => {
     await withTempDir(async (tempRoot) => {
-      // Use a directory name that matches a secret-like prefix (cli_...) to verify local evidence paths are not mangled
+      // Use a directory name that matches a secret-like prefix (cli_...) to verify local evidence paths stay safe, relative, and accessible without leaking parent dirs
       const patternMatchingEvidenceDir = path.join(tempRoot, "cli_1234567890ab", "runs");
 
       const cliExec = await executeProcess({
@@ -663,6 +679,7 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       assert.equal(cliExec.summary.exitCode, 0, cliExec.stderr);
       const forbiddenSecret = ["sk", "ant", "FAKE_TEST_KEY_1234567890"].join("-");
       assert.equal(cliExec.stdout.includes(forbiddenSecret), false);
+      assert.equal(cliExec.stdout.includes("cli_1234567890ab"), false);
 
       const cliReport: unknown = JSON.parse(cliExec.stdout);
       assert.equal(isRunReport(cliReport), true);
@@ -673,7 +690,7 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       const diskReport = await readRunReport(cliReport.runId, patternMatchingEvidenceDir);
       assert.deepEqual(cliReport, diskReport);
 
-      // Every recorded evidence path must actually exist and remain accessible on disk
+      // Every recorded relative evidence path must resolve safely and exist on disk
       const evidencePaths = [
         diskReport.evidence.runDir,
         diskReport.evidence.reportPath,
@@ -686,7 +703,7 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       ].filter((filePath): filePath is string => filePath !== null);
       assert.ok(evidencePaths.length >= 7);
       for (const filePath of evidencePaths) {
-        await access(filePath);
+        await access(resolveEvidencePath(patternMatchingEvidenceDir, filePath));
       }
 
       // sanitizeRunReport must also redact secrets in changes/unauthorizedPaths/symlinkViolations while preserving diffPath
@@ -944,14 +961,18 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
       const childPidFile = path.join(tempRoot, "concurrent-pids.json");
       const controller = new AbortController();
 
-      const firstRunPromise = runOfflineTask({
-        scenario: "hang_with_child",
-        timeoutMs: 15_000,
-        killGraceMs: 150,
-        signal: controller.signal,
-        childPidFile,
-        evidenceBaseDir,
-      });
+      const firstRunPromise = runOfflineTaskForTest(
+        {
+          scenario: "hang_with_child",
+          timeoutMs: 15_000,
+          killGraceMs: 150,
+          signal: controller.signal,
+          evidenceBaseDir,
+        },
+        {
+          childPidFile,
+        },
+      );
 
       await waitForFile(childPidFile, 5_000);
 
@@ -979,5 +1000,495 @@ describe("V01-A Offline Executor & Reproducible Fixture", () => {
     assert.equal(redacted.includes(fakeVal), false);
     assert.match(redacted, /\[REDACTED\]/);
     assert.match(redacted, /"safe":"ok"/);
+  });
+
+  it("R2-P1-1: unconfirmed exit + IO exception protects writer lock across baseline, actor, candidate, and lock write failures", async () => {
+    // 1. Mock actor unconfirmed exit + EISDIR when writing actor.stdout.log
+    await withTempDir(async (evidenceBaseDir) => {
+      await assert.rejects(
+        () =>
+          runOfflineTaskForTest(
+            {
+              scenario: "hang_with_child",
+              timeoutMs: 250,
+              killGraceMs: 80,
+              evidenceBaseDir,
+            },
+            {
+              confirmExitProbe: async () => {
+                const ids = await listRunIds(evidenceBaseDir);
+                assert.equal(ids.length, 1);
+                const runId = ids[0];
+                assert.ok(runId !== undefined);
+                await mkdir(path.join(evidenceBaseDir, runId, "actor.stdout.log"));
+                return false;
+              },
+            },
+          ),
+        /EISDIR/,
+      );
+      const lockState = await readWriterLockState(evidenceBaseDir);
+      assert.ok(lockState !== null);
+      assert.equal(lockState.status, "blocked_unconfirmed_exit");
+      const nextRun = await runOfflineTask({ scenario: "fix_valid", evidenceBaseDir });
+      assert.equal(nextRun.status, "blocked");
+      assert.equal(nextRun.failureCode, "writer_blocked_unconfirmed_exit");
+    });
+
+    // 2. Mock actor unconfirmed exit + ENOENT when runDir disappears before log write
+    await withTempDir(async (evidenceBaseDir) => {
+      await assert.rejects(
+        () =>
+          runOfflineTaskForTest(
+            {
+              scenario: "hang_with_child",
+              timeoutMs: 250,
+              killGraceMs: 80,
+              evidenceBaseDir,
+            },
+            {
+              confirmExitProbe: async () => {
+                const ids = await listRunIds(evidenceBaseDir);
+                for (const id of ids) {
+                  await rm(path.join(evidenceBaseDir, id), { recursive: true, force: true });
+                }
+                return false;
+              },
+            },
+          ),
+        /ENOENT/,
+      );
+      const lockState = await readWriterLockState(evidenceBaseDir);
+      assert.ok(lockState !== null);
+      assert.equal(lockState.status, "blocked_unconfirmed_exit");
+      const nextRun = await runOfflineTask({ scenario: "fix_valid", evidenceBaseDir });
+      assert.equal(nextRun.status, "blocked");
+      assert.equal(nextRun.failureCode, "writer_blocked_unconfirmed_exit");
+    });
+
+    // 3. Baseline verifier unconfirmed exit + EISDIR when writing baseline-verifier.json
+    await withTempDir(async (evidenceBaseDir) => {
+      await assert.rejects(
+        () =>
+          runOfflineTaskForTest(
+            {
+              scenario: "fix_valid",
+              evidenceBaseDir,
+            },
+            {
+              baselineConfirmExitProbe: async () => {
+                const ids = await listRunIds(evidenceBaseDir);
+                assert.equal(ids.length, 1);
+                const runId = ids[0];
+                assert.ok(runId !== undefined);
+                await mkdir(path.join(evidenceBaseDir, runId, "baseline-verifier.json"));
+                return false;
+              },
+            },
+          ),
+        /EISDIR/,
+      );
+      const lockState = await readWriterLockState(evidenceBaseDir);
+      assert.ok(lockState !== null);
+      assert.equal(lockState.status, "blocked_unconfirmed_exit");
+      const nextRun = await runOfflineTask({ scenario: "fix_valid", evidenceBaseDir });
+      assert.equal(nextRun.status, "blocked");
+      assert.equal(nextRun.failureCode, "writer_blocked_unconfirmed_exit");
+    });
+
+    // 4. Candidate verifier unconfirmed exit + EISDIR when writing candidate-verifier.json
+    await withTempDir(async (evidenceBaseDir) => {
+      await assert.rejects(
+        () =>
+          runOfflineTaskForTest(
+            {
+              scenario: "fix_valid",
+              evidenceBaseDir,
+            },
+            {
+              candidateConfirmExitProbe: async () => {
+                const ids = await listRunIds(evidenceBaseDir);
+                assert.equal(ids.length, 1);
+                const runId = ids[0];
+                assert.ok(runId !== undefined);
+                await mkdir(path.join(evidenceBaseDir, runId, "candidate-verifier.json"));
+                return false;
+              },
+            },
+          ),
+        /EISDIR/,
+      );
+      const lockState = await readWriterLockState(evidenceBaseDir);
+      assert.ok(lockState !== null);
+      assert.equal(lockState.status, "blocked_unconfirmed_exit");
+      const nextRun = await runOfflineTask({ scenario: "fix_valid", evidenceBaseDir });
+      assert.equal(nextRun.status, "blocked");
+      assert.equal(nextRun.failureCode, "writer_blocked_unconfirmed_exit");
+    });
+
+    // 5. Unconfirmed exit when persisting lock update itself fails (read-only lock file)
+    await withTempDir(async (evidenceBaseDir) => {
+      const lockPath = getWriterLockPath(evidenceBaseDir);
+      try {
+        await assert.rejects(
+          () =>
+            runOfflineTaskForTest(
+              {
+                scenario: "hang_with_child",
+                timeoutMs: 250,
+                killGraceMs: 80,
+                evidenceBaseDir,
+              },
+              {
+                confirmExitProbe: async () => {
+                  await chmod(lockPath, 0o444);
+                  return false;
+                },
+              },
+            ),
+          /EACCES|EPERM/,
+        );
+        // Lock file must NOT have been released in finally
+        await access(lockPath);
+        const nextRun = await runOfflineTask({ scenario: "fix_valid", evidenceBaseDir });
+        assert.equal(nextRun.status, "blocked");
+        assert.ok(
+          nextRun.failureCode === "writer_busy" ||
+            nextRun.failureCode === "writer_blocked_unconfirmed_exit",
+        );
+      } finally {
+        await chmod(lockPath, 0o644).catch(() => {});
+      }
+    });
+  });
+
+  it("R2-P1-2: production runOfflineTask and CLI reject or ignore external childPidFile", async () => {
+    await withTempDir(async (tempRoot) => {
+      const evidenceBaseDir = path.join(tempRoot, "runs");
+      const outsideTarget = path.join(tempRoot, "should-not-be-written.json");
+
+      // Untyped runtime injection into runOfflineTask must not write outside workspace
+      const untypedOptions = {
+        scenario: "hang_with_child",
+        timeoutMs: 250,
+        killGraceMs: 80,
+        evidenceBaseDir,
+        childPidFile: outsideTarget,
+      } as Parameters<typeof runOfflineTask>[0];
+      const report = await runOfflineTask(untypedOptions);
+      assert.equal(report.status, "timed_out");
+      await assert.rejects(() => access(outsideTarget), /ENOENT/);
+
+      // CLI must reject --child-pid-file as an unknown option
+      const cliAttempt = await executeProcess({
+        executable: process.execPath,
+        args: [
+          CLI_SCRIPT,
+          "run",
+          "--scenario",
+          "hang_with_child",
+          "--child-pid-file",
+          outsideTarget,
+          "--evidence-dir",
+          evidenceBaseDir,
+        ],
+        cwd: process.cwd(),
+        timeoutMs: 10_000,
+      });
+      assert.equal(cliAttempt.summary.exitCode, 1);
+      assert.match(cliAttempt.stderr, /Unknown option: --child-pid-file/);
+      await assert.rejects(() => access(outsideTarget), /ENOENT/);
+    });
+  });
+
+  it("R2-P2-3: isRunReport enforces approved changes, independent allowedPaths check, full evidence, and no exitCode/signal conflict", async () => {
+    await withTempDir(async (evidenceBaseDir) => {
+      const valid = await runOfflineTask({ scenario: "fix_valid", evidenceBaseDir });
+      assert.equal(isRunReport(valid), true);
+      assert.ok(valid.changes !== null);
+      assert.ok(valid.actorExecution !== null);
+      assert.ok(valid.baselineAssertions !== null);
+      assert.ok(valid.candidateAssertions !== null);
+
+      const invalidCases: readonly [string, unknown][] = [
+        [
+          "passed with no file changes",
+          {
+            ...valid,
+            changes: {
+              ...valid.changes,
+              changedFiles: [],
+              addedFiles: [],
+              modifiedFiles: [],
+              deletedFiles: [],
+              unauthorizedPaths: [],
+            },
+          },
+        ],
+        [
+          "passed with unauthorized file omitted from unauthorizedPaths",
+          {
+            ...valid,
+            changes: {
+              ...valid.changes,
+              changedFiles: ["src/tags.mjs", "evil.txt"],
+              addedFiles: ["evil.txt"],
+              modifiedFiles: ["src/tags.mjs"],
+              unauthorizedPaths: [],
+            },
+          },
+        ],
+        [
+          "failed report with unauthorized file omitted from unauthorizedPaths",
+          {
+            ...valid,
+            status: "failed",
+            failureCode: "assertion_failed",
+            sanitizedError: "failed",
+            changes: {
+              ...valid.changes,
+              changedFiles: ["src/tags.mjs", "evil.txt"],
+              addedFiles: ["evil.txt"],
+              modifiedFiles: ["src/tags.mjs"],
+              unauthorizedPaths: [],
+            },
+          },
+        ],
+        [
+          "traversal path inside allowedPaths",
+          {
+            ...valid,
+            changes: {
+              ...valid.changes,
+              allowedPaths: ["../outside.mjs"],
+              changedFiles: ["../outside.mjs"],
+              modifiedFiles: ["../outside.mjs"],
+            },
+          },
+        ],
+        [
+          "passed missing actorStdoutPath",
+          {
+            ...valid,
+            evidence: { ...valid.evidence, actorStdoutPath: null },
+          },
+        ],
+        [
+          "passed missing actorStderrPath",
+          {
+            ...valid,
+            evidence: { ...valid.evidence, actorStderrPath: null },
+          },
+        ],
+        [
+          "passed missing diffPath",
+          {
+            ...valid,
+            changes: { ...valid.changes, diffPath: null },
+            evidence: { ...valid.evidence, diffPath: null },
+          },
+        ],
+        [
+          "passed missing baselineVerifierPath",
+          {
+            ...valid,
+            evidence: { ...valid.evidence, baselineVerifierPath: null },
+          },
+        ],
+        [
+          "passed missing candidateVerifierPath",
+          {
+            ...valid,
+            evidence: { ...valid.evidence, candidateVerifierPath: null },
+          },
+        ],
+        [
+          "actorExecution exitCode and signal conflict",
+          {
+            ...valid,
+            actorExecution: { ...valid.actorExecution, exitCode: 0, signal: "SIGKILL" },
+          },
+        ],
+        [
+          "baselineAssertions exitCode and signal conflict",
+          {
+            ...valid,
+            baselineAssertions: { ...valid.baselineAssertions, exitCode: 1, signal: "SIGTERM" },
+          },
+        ],
+        [
+          "candidateAssertions exitCode and signal conflict",
+          {
+            ...valid,
+            candidateAssertions: { ...valid.candidateAssertions, exitCode: 0, signal: "SIGTERM" },
+          },
+        ],
+        [
+          "actorExecution pid null with non-null exitCode",
+          {
+            ...valid,
+            status: "failed",
+            failureCode: "non_zero_exit",
+            sanitizedError: "failed",
+            actorExecution: { ...valid.actorExecution, pid: null, exitCode: 2 },
+          },
+        ],
+        [
+          "actorExecution negative exitCode",
+          {
+            ...valid,
+            status: "failed",
+            failureCode: "non_zero_exit",
+            sanitizedError: "failed",
+            actorExecution: { ...valid.actorExecution, exitCode: -1 },
+          },
+        ],
+        [
+          "null actorExecution with non-null actorStdoutPath",
+          {
+            ...valid,
+            status: "blocked",
+            failureCode: "real_repo_rejected",
+            sanitizedError: "blocked",
+            actorExecution: null,
+            actorClaim: null,
+            baselineAssertions: null,
+            candidateAssertions: null,
+            changes: null,
+            evidence: {
+              runDir: valid.runId,
+              reportPath: `${valid.runId}/report.json`,
+              actorStdoutPath: `${valid.runId}/actor.stdout.log`,
+              actorStderrPath: null,
+              diffPath: null,
+              baselineVerifierPath: null,
+              candidateVerifierPath: null,
+            },
+          },
+        ],
+        [
+          "path traversal in evidence.diffPath",
+          {
+            ...valid,
+            changes: { ...valid.changes, diffPath: `${valid.runId}/../../etc/passwd` },
+            evidence: { ...valid.evidence, diffPath: `${valid.runId}/../../etc/passwd` },
+          },
+        ],
+        [
+          "absolute path in evidence.reportPath",
+          {
+            ...valid,
+            evidence: { ...valid.evidence, reportPath: `/tmp/${valid.runId}/report.json` },
+          },
+        ],
+      ];
+
+      for (const [label, sample] of invalidCases) {
+        assert.equal(isRunReport(sample), false, `Expected invalid report to be rejected: ${label}`);
+      }
+    });
+  });
+
+  it("R2-P2-4: safe relative evidence paths prevent secret dir leakage, support legacy report re-read, and block traversal", async () => {
+    await withTempDir(async (tempRoot) => {
+      const dirSecret = ["sk", "ant", "FAKE_DIR_SECRET_9876543210"].join("-");
+      const secretEvidenceDir = path.join(tempRoot, dirSecret, "runs");
+
+      // 1. Programmatic run + CLI human output + disk report must never leak dirSecret
+      const report = await runOfflineTask({ scenario: "fix_valid", evidenceBaseDir: secretEvidenceDir });
+      assert.equal(report.status, "passed");
+      assert.equal(JSON.stringify(report).includes(dirSecret), false);
+      assert.equal(report.evidence.runDir, report.runId);
+      assert.equal(report.evidence.reportPath, `${report.runId}/report.json`);
+      assert.equal(report.changes?.diffPath, `${report.runId}/workspace.diff`);
+
+      const diskRaw = await readFile(
+        resolveEvidencePath(secretEvidenceDir, report.evidence.reportPath),
+        "utf8",
+      );
+      assert.equal(diskRaw.includes(dirSecret), false);
+
+      const allEvidence = [
+        report.evidence.runDir,
+        report.evidence.reportPath,
+        report.evidence.actorStdoutPath,
+        report.evidence.actorStderrPath,
+        report.evidence.diffPath,
+        report.evidence.baselineVerifierPath,
+        report.evidence.candidateVerifierPath,
+      ].filter((p): p is string => p !== null);
+      assert.equal(allEvidence.length, 7);
+      for (const relPath of allEvidence) {
+        await access(resolveEvidencePath(secretEvidenceDir, relPath));
+      }
+
+      const cliHuman = await executeProcess({
+        executable: process.execPath,
+        args: [CLI_SCRIPT, "report", report.runId, "--evidence-dir", secretEvidenceDir],
+        cwd: process.cwd(),
+        timeoutMs: 10_000,
+      });
+      assert.equal(cliHuman.summary.exitCode, 0, cliHuman.stderr);
+      assert.equal(cliHuman.stdout.includes(dirSecret), false);
+
+      // 2. Historical legacy report with absolute paths containing a secret directory name can be re-read safely
+      const legacyRunDir = path.join(secretEvidenceDir, report.runId);
+      const legacyReport = {
+        ...report,
+        changes: {
+          ...report.changes,
+          diffPath: `${legacyRunDir}/workspace.diff`,
+        },
+        evidence: {
+          runDir: legacyRunDir,
+          reportPath: `${legacyRunDir}/report.json`,
+          actorStdoutPath: `${legacyRunDir}/actor.stdout.log`,
+          actorStderrPath: `${legacyRunDir}/actor.stderr.log`,
+          diffPath: `${legacyRunDir}/workspace.diff`,
+          baselineVerifierPath: `${legacyRunDir}/baseline-verifier.json`,
+          candidateVerifierPath: `${legacyRunDir}/candidate-verifier.json`,
+        },
+      };
+      const legacyPath = path.join(tempRoot, "legacy-report.json");
+      await writeFile(legacyPath, `${JSON.stringify(legacyReport, null, 2)}\n`, "utf8");
+      const reloadedLegacy = await readRunReport(legacyPath);
+      assert.equal(isRunReport(reloadedLegacy), true);
+      assert.equal(JSON.stringify(reloadedLegacy).includes(dirSecret), false);
+      assert.equal(reloadedLegacy.evidence.runDir, report.runId);
+      assert.equal(reloadedLegacy.evidence.diffPath, `${report.runId}/workspace.diff`);
+      assert.equal(reloadedLegacy.changes?.diffPath, `${report.runId}/workspace.diff`);
+      assert.ok(reloadedLegacy.evidence.diffPath !== null);
+      await access(resolveEvidencePath(secretEvidenceDir, reloadedLegacy.evidence.diffPath));
+
+      // 3. Tampered legacy report with path traversal must be rejected
+      const tamperedLegacyTraversal = {
+        ...legacyReport,
+        evidence: {
+          ...legacyReport.evidence,
+          actorStdoutPath: `${legacyRunDir}/../escape.log`,
+        },
+      };
+      const tamperedLegacyPath = path.join(tempRoot, "tampered-legacy-traversal.json");
+      await writeFile(tamperedLegacyPath, JSON.stringify(tamperedLegacyTraversal), "utf8");
+      await assert.rejects(
+        () => readRunReport(tamperedLegacyPath),
+        /does not match V01-A RunReport schema/,
+      );
+
+      // 4. resolveEvidencePath blocks path traversal and absolute paths
+      for (const unsafePath of [
+        "",
+        "../secret.txt",
+        "run-1/../../etc/passwd",
+        "/etc/passwd",
+        "run-1\\..\\evil.txt",
+        "run-1/./report.json",
+      ]) {
+        assert.throws(
+          () => resolveEvidencePath(secretEvidenceDir, unsafePath),
+          /Unsafe evidence path|escapes evidence base directory/,
+        );
+      }
+    });
   });
 });

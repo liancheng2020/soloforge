@@ -1,9 +1,15 @@
-import type {
-  ActorProtocolOutput,
-  AssertionCaseResult,
-  AssertionRunResult,
-  RunReport,
-  WorkspaceDiffSummary,
+import path from "node:path";
+import {
+  isRecord,
+  isSafeEvidenceFilePath,
+  isSafeRelativePosixPath,
+  isSafeRunId,
+  type ActorProtocolOutput,
+  type AssertionCaseResult,
+  type AssertionRunResult,
+  type EvidencePaths,
+  type RunReport,
+  type WorkspaceDiffSummary,
 } from "./types.js";
 
 const REDACTED = "[REDACTED]";
@@ -107,7 +113,150 @@ export function sanitizeAssertionRunResult(result: AssertionRunResult): Assertio
   };
 }
 
-export function sanitizeWorkspaceDiffSummary(diff: WorkspaceDiffSummary): WorkspaceDiffSummary {
+export function toRelativeEvidencePath(runId: string, fileName: string): string {
+  if (!isSafeRunId(runId)) {
+    throw new Error(`Unsafe runId for relative evidence path: ${redactText(runId)}`);
+  }
+  if (!isSafeRelativePosixPath(fileName)) {
+    throw new Error(`Unsafe evidence file name: ${redactText(fileName)}`);
+  }
+  return `${runId}/${fileName}`;
+}
+
+export function resolveEvidencePath(evidenceBaseDir: string, relativeEvidencePath: string): string {
+  if (!isSafeRelativePosixPath(relativeEvidencePath)) {
+    throw new Error(`Unsafe evidence path rejected: ${redactText(relativeEvidencePath)}`);
+  }
+  const baseAbs = path.resolve(evidenceBaseDir);
+  const resolved = path.resolve(baseAbs, ...relativeEvidencePath.split("/"));
+  const rel = path.relative(baseAbs, resolved);
+  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(
+      `Evidence path escapes evidence base directory: ${redactText(relativeEvidencePath)}`,
+    );
+  }
+  return resolved;
+}
+
+function isSafeLegacyRunDir(runId: string, rawRunDir: string): boolean {
+  if (!isSafeRunId(runId) || rawRunDir.length === 0) {
+    return false;
+  }
+  if (rawRunDir.includes("\0") || rawRunDir.includes("\\")) {
+    return false;
+  }
+  if (!rawRunDir.startsWith("/") && !rawRunDir.startsWith("<repo>/")) {
+    return false;
+  }
+  const body = rawRunDir.startsWith("/") ? rawRunDir.slice(1) : rawRunDir;
+  const segments = body.split("/");
+  if (segments.length === 0) {
+    return false;
+  }
+  if (!segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..")) {
+    return false;
+  }
+  return segments[segments.length - 1] === runId;
+}
+
+function normalizeEvidenceFilePath(
+  runId: string,
+  rawRunDir: string,
+  rawPath: string,
+): string | null {
+  if (!isSafeRunId(runId)) {
+    return null;
+  }
+  if (isSafeEvidenceFilePath(runId, rawPath)) {
+    return rawPath;
+  }
+  if (isSafeLegacyRunDir(runId, rawRunDir)) {
+    const prefix = `${rawRunDir}/`;
+    if (rawPath.startsWith(prefix)) {
+      const suffix = rawPath.slice(prefix.length);
+      if (isSafeRelativePosixPath(suffix)) {
+        return `${runId}/${suffix}`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Safely migrates historical V01-A reports that stored absolute or <repo>-prefixed
+ * paths into safe run-scoped relative paths without allowing path traversal.
+ */
+export function normalizeLegacyReportEvidence(raw: unknown): unknown {
+  if (!isRecord(raw)) {
+    return raw;
+  }
+  const runId = raw["runId"];
+  const evidence = raw["evidence"];
+  if (typeof runId !== "string" || !isSafeRunId(runId) || !isRecord(evidence)) {
+    return raw;
+  }
+  const rawRunDir = evidence["runDir"];
+  if (typeof rawRunDir !== "string" || rawRunDir === runId || !isSafeLegacyRunDir(runId, rawRunDir)) {
+    return raw;
+  }
+
+  const normalizeField = (value: unknown): unknown => {
+    if (typeof value !== "string") {
+      return value;
+    }
+    return normalizeEvidenceFilePath(runId, rawRunDir, value) ?? value;
+  };
+
+  const normalizedEvidence: Record<string, unknown> = {
+    ...evidence,
+    runDir: runId,
+    reportPath: normalizeField(evidence["reportPath"]),
+    actorStdoutPath: normalizeField(evidence["actorStdoutPath"]),
+    actorStderrPath: normalizeField(evidence["actorStderrPath"]),
+    diffPath: normalizeField(evidence["diffPath"]),
+    baselineVerifierPath: normalizeField(evidence["baselineVerifierPath"]),
+    candidateVerifierPath: normalizeField(evidence["candidateVerifierPath"]),
+  };
+
+  const rawChanges = raw["changes"];
+  const normalizedChanges = isRecord(rawChanges)
+    ? {
+        ...rawChanges,
+        diffPath: normalizeField(rawChanges["diffPath"]),
+      }
+    : rawChanges;
+
+  return {
+    ...raw,
+    evidence: normalizedEvidence,
+    changes: normalizedChanges,
+  };
+}
+
+function sanitizeEvidencePaths(evidence: EvidencePaths, runId: string): EvidencePaths {
+  const rawRunDir = evidence.runDir;
+  const safeRunDir =
+    rawRunDir === runId || isSafeLegacyRunDir(runId, rawRunDir) ? runId : redactText(rawRunDir);
+  const sanitizeFile = (value: string): string =>
+    normalizeEvidenceFilePath(runId, rawRunDir, value) ?? redactText(value);
+  const sanitizeNullableFile = (value: string | null): string | null =>
+    value === null ? null : sanitizeFile(value);
+
+  return {
+    runDir: safeRunDir,
+    reportPath: sanitizeFile(evidence.reportPath),
+    actorStdoutPath: sanitizeNullableFile(evidence.actorStdoutPath),
+    actorStderrPath: sanitizeNullableFile(evidence.actorStderrPath),
+    diffPath: sanitizeNullableFile(evidence.diffPath),
+    baselineVerifierPath: sanitizeNullableFile(evidence.baselineVerifierPath),
+    candidateVerifierPath: sanitizeNullableFile(evidence.candidateVerifierPath),
+  };
+}
+
+export function sanitizeWorkspaceDiffSummary(
+  diff: WorkspaceDiffSummary,
+  context?: { readonly runId: string; readonly rawRunDir: string },
+): WorkspaceDiffSummary {
   const addedFiles = redactUniqueStrings(diff.addedFiles);
   const modifiedFiles = redactUniqueStrings(diff.modifiedFiles);
   const deletedFiles = redactUniqueStrings(diff.deletedFiles);
@@ -116,6 +265,18 @@ export function sanitizeWorkspaceDiffSummary(diff: WorkspaceDiffSummary): Worksp
   const unauthorizedPaths = redactUniqueStrings(diff.unauthorizedPaths).filter((item) =>
     changedSet.has(item),
   );
+  let sanitizedDiffPath: string | null = null;
+  if (diff.diffPath !== null) {
+    if (context !== undefined) {
+      sanitizedDiffPath =
+        normalizeEvidenceFilePath(context.runId, context.rawRunDir, diff.diffPath) ??
+        redactText(diff.diffPath);
+    } else if (isSafeRelativePosixPath(diff.diffPath)) {
+      sanitizedDiffPath = diff.diffPath;
+    } else {
+      sanitizedDiffPath = redactText(diff.diffPath);
+    }
+  }
   return {
     allowedPaths: diff.allowedPaths.map((item) => redactText(item)),
     changedFiles,
@@ -124,12 +285,12 @@ export function sanitizeWorkspaceDiffSummary(diff: WorkspaceDiffSummary): Worksp
     deletedFiles,
     unauthorizedPaths,
     symlinkViolations: diff.symlinkViolations.map((item) => redactText(item)),
-    // Preserve actual local evidence path so callers can locate and inspect workspace.diff.
-    diffPath: diff.diffPath,
+    diffPath: sanitizedDiffPath,
   };
 }
 
 export function sanitizeRunReport(report: RunReport): RunReport {
+  const evidenceContext = { runId: report.runId, rawRunDir: report.evidence.runDir };
   return {
     schemaVersion: report.schemaVersion,
     runId: report.runId,
@@ -153,9 +314,11 @@ export function sanitizeRunReport(report: RunReport): RunReport {
       report.candidateAssertions === null
         ? null
         : sanitizeAssertionRunResult(report.candidateAssertions),
-    changes: report.changes === null ? null : sanitizeWorkspaceDiffSummary(report.changes),
+    changes:
+      report.changes === null
+        ? null
+        : sanitizeWorkspaceDiffSummary(report.changes, evidenceContext),
     sanitizedError: report.sanitizedError === null ? null : redactText(report.sanitizedError),
-    // Preserve local evidence paths untouched so persisted and in-memory reports remain traceable.
-    evidence: { ...report.evidence },
+    evidence: sanitizeEvidencePaths(report.evidence, report.runId),
   };
 }

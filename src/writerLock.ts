@@ -126,7 +126,7 @@ export async function acquireWriterLock(
     return {
       acquired: false,
       failureCode: "writer_blocked_unconfirmed_exit",
-      reason: `Rerun blocked: previous run ${state.runId} could not confirm process exit (${state.reason}). Manual verification is required before clearing ${lockPath}.`,
+      reason: `Rerun blocked: previous run ${state.runId} could not confirm process exit (${state.reason}). Manual verification is required before clearing ${LOCK_FILENAME}.`,
       state,
     };
   }

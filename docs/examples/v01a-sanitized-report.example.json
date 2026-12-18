@@ -129,16 +129,16 @@
     "deletedFiles": [],
     "unauthorizedPaths": [],
     "symlinkViolations": [],
-    "diffPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/workspace.diff"
+    "diffPath": "run-20261217-144816-example1/workspace.diff"
   },
   "sanitizedError": null,
   "evidence": {
-    "runDir": "<repo>/.soloforge/runs/run-20261217-144816-example1",
-    "reportPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/report.json",
-    "actorStdoutPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/actor.stdout.log",
-    "actorStderrPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/actor.stderr.log",
-    "diffPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/workspace.diff",
-    "baselineVerifierPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/baseline-verifier.json",
-    "candidateVerifierPath": "<repo>/.soloforge/runs/run-20261217-144816-example1/candidate-verifier.json"
+    "runDir": "run-20261217-144816-example1",
+    "reportPath": "run-20261217-144816-example1/report.json",
+    "actorStdoutPath": "run-20261217-144816-example1/actor.stdout.log",
+    "actorStderrPath": "run-20261217-144816-example1/actor.stderr.log",
+    "diffPath": "run-20261217-144816-example1/workspace.diff",
+    "baselineVerifierPath": "run-20261217-144816-example1/baseline-verifier.json",
+    "candidateVerifierPath": "run-20261217-144816-example1/candidate-verifier.json"
   }
 }

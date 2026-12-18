@@ -1,3 +1,5 @@
+import path from "node:path";
+
 export type RunSource = "mock";
 
 export const RUN_STATUSES = ["passed", "failed", "timed_out", "cancelled", "blocked"] as const;
@@ -175,6 +177,33 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export const SAFE_RUN_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+export function isSafeRunId(value: unknown): value is string {
+  return typeof value === "string" && SAFE_RUN_ID_PATTERN.test(value);
+}
+
+export function isSafeRelativePosixPath(value: string): boolean {
+  if (value.length === 0) {
+    return false;
+  }
+  if (value.includes("\0") || value.includes("\\")) {
+    return false;
+  }
+  if (path.posix.isAbsolute(value) || path.win32.isAbsolute(value)) {
+    return false;
+  }
+  const segments = value.split("/");
+  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+export function isSafeEvidenceFilePath(runId: string, value: string): boolean {
+  if (!isSafeRunId(runId) || !isSafeRelativePosixPath(value)) {
+    return false;
+  }
+  return value.startsWith(`${runId}/`) && value.length > runId.length + 1;
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -268,10 +297,16 @@ function isProcessExecutionSummary(value: unknown): value is ProcessExecutionSum
   if (pid !== null && (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0)) {
     return false;
   }
-  if (exitCode !== null && (typeof exitCode !== "number" || !Number.isInteger(exitCode))) {
+  if (exitCode !== null && (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 0)) {
     return false;
   }
   if (!isNullableNonEmptyString(signal)) {
+    return false;
+  }
+  if (exitCode !== null && signal !== null) {
+    return false;
+  }
+  if (pid === null && (exitCode !== null || signal !== null)) {
     return false;
   }
   if (
@@ -291,7 +326,10 @@ function isProcessExecutionSummary(value: unknown): value is ProcessExecutionSum
   if (!isNullableNonEmptyString(spawnErrorCode)) {
     return false;
   }
-  if (spawnErrorCode !== null && (exitCode !== null || signal !== null)) {
+  if (
+    spawnErrorCode !== null &&
+    (pid !== null || exitCode !== null || signal !== null || timedOut || cancelled)
+  ) {
     return false;
   }
   return true;
@@ -341,10 +379,13 @@ function isAssertionRunResult(
   if (passedTests + failedTests !== totalTests) {
     return false;
   }
-  if (exitCode !== null && (typeof exitCode !== "number" || !Number.isInteger(exitCode))) {
+  if (exitCode !== null && (typeof exitCode !== "number" || !Number.isInteger(exitCode) || exitCode < 0)) {
     return false;
   }
   if (!isNullableNonEmptyString(signal)) {
+    return false;
+  }
+  if (exitCode !== null && signal !== null) {
     return false;
   }
   if (!isNonNegativeFiniteNumber(durationMs)) {
@@ -372,9 +413,16 @@ function isAssertionRunResult(
 
   switch (status) {
     case "passed":
-      return totalTests > 0 && failedTests === 0 && passedTests === totalTests && exitCode === 0 && error === null;
+      return (
+        totalTests > 0 &&
+        failedTests === 0 &&
+        passedTests === totalTests &&
+        exitCode === 0 &&
+        signal === null &&
+        error === null
+      );
     case "failed":
-      return totalTests > 0 && (failedTests > 0 || exitCode !== 0);
+      return totalTests > 0 && (failedTests > 0 || exitCode !== 0 || signal !== null);
     case "zero_tests":
       return totalTests === 0 && passedTests === 0 && failedTests === 0;
     case "cancelled":
@@ -382,6 +430,13 @@ function isAssertionRunResult(
     case "error":
       return typeof error === "string" && error.length > 0;
   }
+}
+
+function isAllowedWorkspacePath(relPath: string, allowedSet: ReadonlySet<string>): boolean {
+  if (!isSafeRelativePosixPath(relPath)) {
+    return false;
+  }
+  return allowedSet.has(relPath);
 }
 
 function isWorkspaceDiffSummary(value: unknown): value is WorkspaceDiffSummary {
@@ -405,13 +460,34 @@ function isWorkspaceDiffSummary(value: unknown): value is WorkspaceDiffSummary {
     !isStringArray(deletedFiles) ||
     !isStringArray(unauthorizedPaths) ||
     !isStringArray(symlinkViolations) ||
-    !isNullableNonEmptyString(diffPath)
+    (diffPath !== null && (typeof diffPath !== "string" || !isSafeRelativePosixPath(diffPath)))
   ) {
     return false;
   }
 
+  const allowedSet = new Set<string>();
+  for (const allowedPath of allowedPaths) {
+    if (!isSafeRelativePosixPath(allowedPath) || allowedSet.has(allowedPath)) {
+      return false;
+    }
+    allowedSet.add(allowedPath);
+  }
+
   const changedSet = new Set(changedFiles);
   if (changedSet.size !== changedFiles.length) {
+    return false;
+  }
+  const addedSet = new Set(addedFiles);
+  const modifiedSet = new Set(modifiedFiles);
+  const deletedSet = new Set(deletedFiles);
+  if (
+    addedSet.size !== addedFiles.length ||
+    modifiedSet.size !== modifiedFiles.length ||
+    deletedSet.size !== deletedFiles.length
+  ) {
+    return false;
+  }
+  if (addedFiles.length + modifiedFiles.length + deletedFiles.length !== changedSet.size) {
     return false;
   }
   const unionSet = new Set<string>([...addedFiles, ...modifiedFiles, ...deletedFiles]);
@@ -423,26 +499,44 @@ function isWorkspaceDiffSummary(value: unknown): value is WorkspaceDiffSummary {
       return false;
     }
   }
-  for (const item of unauthorizedPaths) {
-    if (!changedSet.has(item)) {
+
+  // Independently verify unauthorizedPaths against allowedPaths.
+  const unauthorizedSet = new Set(unauthorizedPaths);
+  if (unauthorizedSet.size !== unauthorizedPaths.length) {
+    return false;
+  }
+  const expectedUnauthorized = changedFiles.filter(
+    (relPath) => !isAllowedWorkspacePath(relPath, allowedSet),
+  );
+  if (unauthorizedSet.size !== expectedUnauthorized.length) {
+    return false;
+  }
+  for (const item of expectedUnauthorized) {
+    if (!unauthorizedSet.has(item)) {
       return false;
     }
   }
   return true;
 }
 
-function isEvidencePaths(value: unknown): value is EvidencePaths {
+function isNullableSafeEvidenceFilePath(runId: string, value: unknown): value is string | null {
+  return value === null || (typeof value === "string" && isSafeEvidenceFilePath(runId, value));
+}
+
+function isEvidencePaths(value: unknown, runId: string): value is EvidencePaths {
   if (!isRecord(value)) {
     return false;
   }
+  const reportPath = value["reportPath"];
   return (
-    isNonEmptyString(value["runDir"]) &&
-    isNonEmptyString(value["reportPath"]) &&
-    isNullableNonEmptyString(value["actorStdoutPath"]) &&
-    isNullableNonEmptyString(value["actorStderrPath"]) &&
-    isNullableNonEmptyString(value["diffPath"]) &&
-    isNullableNonEmptyString(value["baselineVerifierPath"]) &&
-    isNullableNonEmptyString(value["candidateVerifierPath"])
+    value["runDir"] === runId &&
+    typeof reportPath === "string" &&
+    isSafeEvidenceFilePath(runId, reportPath) &&
+    isNullableSafeEvidenceFilePath(runId, value["actorStdoutPath"]) &&
+    isNullableSafeEvidenceFilePath(runId, value["actorStderrPath"]) &&
+    isNullableSafeEvidenceFilePath(runId, value["diffPath"]) &&
+    isNullableSafeEvidenceFilePath(runId, value["baselineVerifierPath"]) &&
+    isNullableSafeEvidenceFilePath(runId, value["candidateVerifierPath"])
   );
 }
 
@@ -472,7 +566,7 @@ export function isRunReport(value: unknown): value is RunReport {
 
   if (
     schemaVersion !== "v01-a.1" ||
-    !isNonEmptyString(runId) ||
+    !isSafeRunId(runId) ||
     source !== "mock" ||
     isAi !== false ||
     typeof scenario !== "string" ||
@@ -491,13 +585,19 @@ export function isRunReport(value: unknown): value is RunReport {
     (candidateAssertions !== null && !isAssertionRunResult(candidateAssertions, "candidate")) ||
     (changes !== null && !isWorkspaceDiffSummary(changes)) ||
     (sanitizedError !== null && typeof sanitizedError !== "string") ||
-    !isEvidencePaths(evidence)
+    !isEvidencePaths(evidence, runId)
   ) {
     return false;
   }
 
   // Cross-field consistency checks
   if (actorClaim !== null && (actorExecution === null || actorClaim.scenario !== scenario)) {
+    return false;
+  }
+  if (
+    actorExecution === null &&
+    (evidence.actorStdoutPath !== null || evidence.actorStderrPath !== null)
+  ) {
     return false;
   }
   if (changes === null && evidence.diffPath !== null) {
@@ -514,26 +614,44 @@ export function isRunReport(value: unknown): value is RunReport {
   }
 
   switch (status) {
-    case "passed":
-      return (
-        failureCode === null &&
-        sanitizedError === null &&
-        actorExecution !== null &&
-        actorExecution.exitCode === 0 &&
-        actorExecution.exitConfirmed &&
-        !actorExecution.timedOut &&
-        !actorExecution.cancelled &&
-        actorExecution.spawnErrorCode === null &&
-        actorClaim !== null &&
-        actorClaim.claimedStatus === "completed" &&
-        baselineAssertions !== null &&
-        baselineAssertions.status === "failed" &&
-        candidateAssertions !== null &&
-        candidateAssertions.status === "passed" &&
-        changes !== null &&
-        changes.unauthorizedPaths.length === 0 &&
-        changes.symlinkViolations.length === 0
-      );
+    case "passed": {
+      if (
+        failureCode !== null ||
+        sanitizedError !== null ||
+        actorExecution === null ||
+        actorExecution.pid === null ||
+        actorExecution.exitCode !== 0 ||
+        actorExecution.signal !== null ||
+        !actorExecution.exitConfirmed ||
+        actorExecution.timedOut ||
+        actorExecution.cancelled ||
+        actorExecution.spawnErrorCode !== null ||
+        actorClaim === null ||
+        actorClaim.claimedStatus !== "completed" ||
+        baselineAssertions === null ||
+        baselineAssertions.status !== "failed" ||
+        baselineAssertions.signal !== null ||
+        candidateAssertions === null ||
+        candidateAssertions.status !== "passed" ||
+        candidateAssertions.exitCode !== 0 ||
+        candidateAssertions.signal !== null ||
+        changes === null ||
+        changes.allowedPaths.length === 0 ||
+        changes.changedFiles.length === 0 ||
+        changes.unauthorizedPaths.length > 0 ||
+        changes.symlinkViolations.length > 0 ||
+        evidence.actorStdoutPath === null ||
+        evidence.actorStderrPath === null ||
+        evidence.diffPath === null ||
+        evidence.baselineVerifierPath === null ||
+        evidence.candidateVerifierPath === null ||
+        changes.diffPath === null
+      ) {
+        return false;
+      }
+      const allowedSet = new Set(changes.allowedPaths);
+      return changes.changedFiles.every((filePath) => isAllowedWorkspacePath(filePath, allowedSet));
+    }
     case "timed_out":
       return failureCode === "timed_out" && typeof sanitizedError === "string" && sanitizedError.length > 0;
     case "cancelled":

@@ -38,7 +38,7 @@ npm run soloforge -- report <runId>
 npm run soloforge -- report <runId> --json
 ```
 
-每次运行都会在 `.soloforge/runs/<runId>/`（默认已被 `.gitignore` 忽略，不入 Git）下独立落盘 `report.json`、`workspace.diff`、`actor.stdout.log`、`actor.stderr.log`、`baseline-verifier.json` 与 `candidate-verifier.json`，多次运行互不覆盖。
+每次运行都会在 `--evidence-dir`（默认 `.soloforge/runs`，已被 `.gitignore` 忽略，不入 Git）下的 `<runId>/` 目录独立落盘 `report.json`、`workspace.diff`、`actor.stdout.log`、`actor.stderr.log`、`baseline-verifier.json` 与 `candidate-verifier.json`，多次运行互不覆盖。报告内仅记录相对 `--evidence-dir` 的安全路径（如 `<runId>/workspace.diff`），避免暴露宿主机目录名中的敏感信息并拒绝路径穿越；`report` 命令重读旧版绝对路径历史报告时会自动安全归一化为相对路径。
 
 ## A1–A5 命令行场景速查
 
@@ -58,7 +58,7 @@ npm run soloforge -- report <runId> --json
 | A5 日志含假密钥 | `npm run soloforge -- run --scenario secret_in_logs` | 内存报告、CLI `--json`、终端摘要与磁盘证据统一脱敏为 `[REDACTED]`，同时保持证据路径可访问 |
 | 边界：拒绝真实仓库 | `npm run soloforge -- run --repo .` | 直接阻塞（`real_repo_rejected`），不启动子进程 |
 
-> 生产 CLI 与 `runOfflineTask` 仅允许运行固定本地测试替身，不提供 `--executable` 覆盖入口。A3 的“程序不存在（`executable_not_found`）”以及 A4 的全生命周期取消（`AbortSignal`）、`SIGTERM → SIGKILL` 强制回收与“退出无法确认时阻塞重跑”均由 `test/v01a.test.ts` 中的内部测试钩子与自动化用例覆盖。
+> 生产 CLI 与 `runOfflineTask` 仅允许运行固定本地测试替身，不提供 `--executable` 覆盖入口，也不接受外部 `childPidFile` 路径。A3 的“程序不存在（`executable_not_found`）”以及 A4 的全生命周期取消（`AbortSignal`）、`SIGTERM → SIGKILL` 强制回收与“退出无法确认时优先锁定再落盘（含 IO 异常组合故障）”均由 `test/v01a.test.ts` 中的内部测试钩子与自动化用例覆盖。
 
 ## 脱敏报告示例
 
