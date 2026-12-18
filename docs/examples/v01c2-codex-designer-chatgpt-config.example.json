@@ -1,0 +1,53 @@
+{
+  "role": "designer",
+  "tool": {
+    "kind": "codex_cli",
+    "executable": "codex",
+    "minVersion": "0.100.0"
+  },
+  "connection": {
+    "name": "codex-chatgpt-subscription-designer",
+    "provider": "openai_direct",
+    "protocol": "openai_responses_compatible",
+    "baseUrl": null,
+    "authType": "account_session_home_env",
+    "credentialEnvVar": null,
+    "sessionHomeEnvVar": "SOLOFORGE_CODEX_DESIGNER_HOME",
+    "billingMode": "subscription_quota",
+    "viaGateway": false,
+    "gatewayName": null,
+    "declaredUpstream": "OpenAI (ChatGPT Subscription)",
+    "trustsUpstreamModelHeader": false
+  },
+  "model": {
+    "requestedModel": "gpt-6.3-astra",
+    "expectedModelFamily": "openai",
+    "strictModelVerification": true,
+    "trustedAliasTarget": null
+  },
+  "policy": {
+    "allowRealExecution": false,
+    "allowSendRepoContent": false,
+    "workspaceMode": "disposable_temp_fixture",
+    "permissionMode": "plan",
+    "allowedTools": [
+      "Read"
+    ],
+    "disallowedTools": [
+      "Edit",
+      "Write",
+      "Bash",
+      "PowerShell",
+      "WebFetch",
+      "WebSearch",
+      "NotebookEdit"
+    ],
+    "isolationMode": "supervised_degraded",
+    "timeoutMs": 120000,
+    "killGraceMs": 500,
+    "confirmExitTimeoutMs": 2000,
+    "maxOutputBytes": 524288,
+    "maxBudgetUsd": null,
+    "maxCliLaunches": 1
+  }
+}

@@ -7,7 +7,11 @@ import { evaluateRoleModelIdentityPolicy } from "./adapterCommon.js";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter.js";
 import { CodexCliAdapter } from "./codexCliAdapter.js";
 import { resolveParticipantCanonicalFamily } from "./crossModelIndependence.js";
-import { collectRuntimeSensitiveValues, type ExecutionProfile } from "./executionConfig.js";
+import {
+  collectRuntimeSensitiveValues,
+  resolveEffectiveBillingMode,
+  type ExecutionProfile,
+} from "./executionConfig.js";
 import {
   cleanupDisposableFixture,
   createDisposableFixture,
@@ -109,11 +113,11 @@ export const DESIGN_OUTPUT_JSON_SCHEMA: Readonly<Record<string, unknown>> = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["id", "description"],
+        required: ["id", "description", "verificationMethod"],
         properties: {
           id: { type: "string", minLength: 1, pattern: "^[A-Z]{2,10}-[1-9][0-9]*$" },
           description: { type: "string", minLength: 1 },
-          verificationMethod: { type: "string", minLength: 1 },
+          verificationMethod: { type: ["string", "null"] },
         },
       },
     },
@@ -181,6 +185,29 @@ export function parseStructuredDesignOutput(
     parsed = JSON.parse(trimmed);
   } catch {
     return null;
+  }
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    !Array.isArray(parsed) &&
+    Array.isArray((parsed as Record<string, unknown>)["acceptanceCriteria"])
+  ) {
+    const rawRecord = parsed as Record<string, unknown>;
+    const normalizedCriteria = (rawRecord["acceptanceCriteria"] as unknown[]).map((item) => {
+      if (typeof item === "object" && item !== null && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        if (rec["verificationMethod"] === null) {
+          const copy: Record<string, unknown> = { ...rec };
+          delete copy["verificationMethod"];
+          return copy;
+        }
+      }
+      return item;
+    });
+    parsed = {
+      ...rawRecord,
+      acceptanceCriteria: normalizedCriteria,
+    };
   }
   if (!isStructuredDesignOutput(parsed)) {
     return null;
@@ -315,11 +342,13 @@ async function runDesignAnalysisInternal(
     totalTokens: null,
     source: adapter.source === "mock" ? "not_applicable" : "unknown",
   };
+  const designerBillingMode = resolveEffectiveBillingMode(profile.connection);
   let designerCost: CostSummary = {
     totalUsd: null,
     currency: "USD",
     source: adapter.source === "mock" ? "not_applicable" : "unknown",
     costBasis: adapter.source === "mock" ? "not_applicable" : "unknown",
+    billingMode: designerBillingMode,
     cliReportedUsd: null,
     budgetCapUsd: profile.policy.maxBudgetUsd,
     hardCapEnforced: false,
@@ -347,6 +376,10 @@ async function runDesignAnalysisInternal(
     const finishedMs = Date.now();
     const finishedAt = new Date(finishedMs).toISOString();
     const durationMs = Math.max(0, finishedMs - startedMs);
+    const effectiveDesignerCost: CostSummary =
+      designerCost.billingMode !== undefined
+        ? designerCost
+        : { ...designerCost, billingMode: designerBillingMode };
     const designerParticipant: RoleParticipantSummary = {
       role: "designer",
       runId: designId,
@@ -356,10 +389,12 @@ async function runDesignAnalysisInternal(
       isAi: designerExecutionMode === "real_cli",
       connectionName: profile.connection.name,
       connectionProvider: profile.connection.provider,
+      authType: profile.connection.authType,
+      billingMode: effectiveDesignerCost.billingMode ?? designerBillingMode,
       model: designerModel,
       canonicalModelFamily: resolveParticipantCanonicalFamily(designerModel),
       usage: designerUsage,
-      cost: designerCost,
+      cost: effectiveDesignerCost,
       durationMs,
     };
     const evidence: DesignEvidencePaths = {

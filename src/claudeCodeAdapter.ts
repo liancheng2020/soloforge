@@ -36,6 +36,7 @@ import {
   inspectEndpointReference,
   resolveBaseUrlForIsolatedChild,
   resolveCredentialValueForIsolatedChild,
+  resolveEffectiveBillingMode,
   TRUSTED_CLAUDE_BASENAME_PATTERN,
   TRUSTED_CLAUDE_CLI_NAME,
   type ExecutionProfile,
@@ -45,6 +46,7 @@ import { redactText } from "./redaction.js";
 import { validateRoleExecutionPolicy } from "./rolePermissions.js";
 import {
   isRecord,
+  type BillingMode,
   type CostBasis,
   type CostSummary,
   type ExecutionMode,
@@ -130,6 +132,7 @@ function extractUsageAndModel(
   budgetCapUsd: number | null,
   executionMode: "fake_cli" | "real_cli",
   viaGateway: boolean,
+  billingMode?: BillingMode,
 ): {
   readonly usage: UsageSummary;
   readonly cost: CostSummary;
@@ -330,6 +333,7 @@ function extractUsageAndModel(
       currency: "USD",
       source: costSource,
       costBasis,
+      ...(billingMode !== undefined ? { billingMode } : {}),
       cliReportedUsd,
       budgetCapUsd,
       // Compatible third-party gateways may not honor CLI-side USD limits strictly.
@@ -346,7 +350,11 @@ export function parseClaudeCodeJsonOutput(
   cliLaunchCount: number,
   budgetCapUsd: number | null,
   executionMode: "fake_cli" | "real_cli" = "real_cli",
-  options?: { readonly viaGateway?: boolean; readonly extraSecrets?: readonly string[] },
+  options?: {
+    readonly viaGateway?: boolean;
+    readonly billingMode?: BillingMode;
+    readonly extraSecrets?: readonly string[];
+  },
 ): ParsedClaudeJsonResult | null {
   let parsed: unknown;
   try {
@@ -411,6 +419,7 @@ export function parseClaudeCodeJsonOutput(
     budgetCapUsd,
     executionMode,
     options?.viaGateway === true,
+    options?.billingMode,
   );
 
   let upstreamAttestation: {
@@ -1261,11 +1270,13 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       totalTokens: null,
       source: "unknown",
     };
+    const billingMode = resolveEffectiveBillingMode(profile.connection);
     const unknownCost: CostSummary = {
       totalUsd: null,
       currency: "USD",
       source: "unknown",
       costBasis: "unknown",
+      billingMode,
       cliReportedUsd: null,
       budgetCapUsd: profile.policy.maxBudgetUsd,
       hardCapEnforced: false,
@@ -1368,7 +1379,7 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       cliLaunchCount,
       profile.policy.maxBudgetUsd,
       executionMode,
-      { viaGateway: profile.connection.viaGateway, extraSecrets: runtimeSecrets },
+      { viaGateway: profile.connection.viaGateway, billingMode, extraSecrets: runtimeSecrets },
     );
 
     if (parsedJson !== null && parsedJson.permissionDenials.length > 0) {

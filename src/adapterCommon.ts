@@ -9,7 +9,11 @@ import type {
   ExecutableIdentity,
   ExecutableTrustSource,
 } from "./adapter.js";
-import { isShortModelAlias, type ExecutionProfile } from "./executionConfig.js";
+import {
+  isShortModelAlias,
+  resolveEffectiveBillingMode,
+  type ExecutionProfile,
+} from "./executionConfig.js";
 import { redactText } from "./redaction.js";
 import {
   isRecord,
@@ -954,6 +958,7 @@ export function buildUnlaunchedAdapterOutput(params: {
       currency: "USD",
       source: isMock ? "not_applicable" : "unknown",
       costBasis: isMock ? "not_applicable" : "unknown",
+      billingMode: resolveEffectiveBillingMode(params.profile.connection),
       cliReportedUsd: null,
       budgetCapUsd: params.profile.policy.maxBudgetUsd,
       hardCapEnforced: false,

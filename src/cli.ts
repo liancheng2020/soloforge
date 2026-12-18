@@ -1,5 +1,12 @@
 import type { AdapterPreflightResult } from "./adapter.js";
 import {
+  listCollabIds,
+  readCollabReport,
+  runCollabPreflightAndDisclosure,
+  runMultiRoleCollab,
+  type CollabPreExecutionPlan,
+} from "./collabRunner.js";
+import {
   listDesignIds,
   readDesignReport,
   runDesignAnalysis,
@@ -12,6 +19,7 @@ import {
 } from "./executionConfig.js";
 import {
   redactText,
+  sanitizeCollabReport,
   sanitizeCrossReviewReport,
   sanitizeDesignReport,
   sanitizeRunReport,
@@ -38,6 +46,8 @@ import {
   isIndependencePolicy,
   isMockScenario,
   MOCK_SCENARIOS,
+  type CollabReport,
+  type CollabRoleLedgerEntry,
   type CrossReviewReport,
   type DesignReport,
   type IndependencePolicy,
@@ -47,37 +57,46 @@ import {
 
 let activeRuntimeSecrets: readonly string[] = [];
 
-const USAGE = `SoloForge V01-C1 Executor, Offline Preflight, Designer & Independent Review CLI
+const USAGE = `SoloForge V01-C2 Multi-Role Collaboration, Offline Preflight, Designer & Independent Review CLI
 
 Usage:
   node dist/src/cli.js demo [--evidence-dir <dir>] [--json]
   node dist/src/cli.js preflight --config <profile.json> [--disclosure] [--timeout-ms <ms>] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js design --config <designer.json> [--requirement <text>] [--guidelines <text>] [options]
-  node dist/src/cli.js run [options]
+  node dist/src/cli.js run [--config <profile.json>] [--design-report <designId|path>] [options]
   node dist/src/cli.js review --developer-report <runId|path> --config <reviewer.json> [--design-report <designId|path>] [options]
-  node dist/src/cli.js report <runId|designId|reviewId|path.json> [--check-freshness] [--evidence-dir <dir>] [--json]
+  node dist/src/cli.js collab --designer-config <designer.json> --developer-config <developer.json> --reviewer-config <reviewer.json> [--preflight] [--disclosure] [options]
+  node dist/src/cli.js report <runId|designId|reviewId|collabId|path.json> [--check-freshness] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js list [--evidence-dir <dir>]
 
-Run / Preflight / Design / Review options:
+Run / Preflight / Design / Review / Collab options:
   --config <file>                Execution profile JSON (real CLI disabled by default)
-  --requirement <text>           Raw product requirement for design analysis
-  --guidelines <text>            Project guidelines text for design analysis
+  --designer-config <file>       Designer execution profile JSON for collab command
+  --developer-config <file>      Developer execution profile JSON for collab command
+  --reviewer-config <file>       Reviewer execution profile JSON for collab command
+  --preflight                    With collab: run offline preflight across all 3 roles without launching models
+  --requirement <text>           Raw product requirement for design / collab analysis
+  --guidelines <text>            Project guidelines text for design / collab analysis
   --developer-report <id|path>   Developer runId or report.json path for independent review
   --design-report <id|path>      Ready designId or report.json path supplying frozen requirement & AC-N criteria
   --independence-policy <mode>   Cross-model policy (${INDEPENDENCE_POLICIES.join(", ")}; default: strict_cross_model)
   --check-freshness              With report <reviewId|path>: evaluate current freshness & reusability vs historical status
-  --disclosure                   With preflight: display exact fixture payload, model, permissions, timeout & cost bounds
+  --disclosure                   With preflight or collab: display exact fixture payload, model, permissions, timeout & cost bounds
   --allow-real-execution         Explicitly authorize real AI CLI execution (must also be enabled in profile)
   --scenario <name>              Mock scenario (${MOCK_SCENARIOS.join(", ")})
-  --evidence-dir <dir>           Directory for per-run/design/review reports/logs (default: .soloforge/runs)
+  --evidence-dir <dir>           Directory for per-run/design/review/collab reports/logs (default: .soloforge/runs)
   --timeout-ms <ms>              Execution timeout in milliseconds (default: 15000 for mock)
-  --repo <path>                  Rejected in V01-A/B/C1 (demonstrates real-repo boundary)
+  --repo <path>                  Rejected in V01-A/B/C1/C2 (demonstrates real-repo boundary)
   --simulate-zero-tests          Simulate verifier exiting 0 with 0 assertions
   --json                         Output structured JSON
 `;
 
 interface ParsedFlags {
   readonly configPath?: string;
+  readonly designerConfigPath?: string;
+  readonly developerConfigPath?: string;
+  readonly reviewerConfigPath?: string;
+  readonly preflight: boolean;
   readonly requirement?: string;
   readonly guidelines?: string;
   readonly developerReportPath?: string;
@@ -97,6 +116,10 @@ interface ParsedFlags {
 
 function parseFlags(argv: readonly string[]): ParsedFlags {
   let configPath: string | undefined;
+  let designerConfigPath: string | undefined;
+  let developerConfigPath: string | undefined;
+  let reviewerConfigPath: string | undefined;
+  let preflight = false;
   let requirement: string | undefined;
   let guidelines: string | undefined;
   let developerReportPath: string | undefined;
@@ -125,6 +148,26 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
       }
       configPath = next;
       i += 1;
+    } else if (token === "--designer-config") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --designer-config.");
+      }
+      designerConfigPath = next;
+      i += 1;
+    } else if (token === "--developer-config") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --developer-config.");
+      }
+      developerConfigPath = next;
+      i += 1;
+    } else if (token === "--reviewer-config") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --reviewer-config.");
+      }
+      reviewerConfigPath = next;
+      i += 1;
+    } else if (token === "--preflight") {
+      preflight = true;
     } else if (token === "--requirement") {
       if (next === undefined || next.trim().length === 0) {
         throw new Error("Missing value for --requirement.");
@@ -203,6 +246,10 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
 
   return {
     ...(configPath !== undefined ? { configPath } : {}),
+    ...(designerConfigPath !== undefined ? { designerConfigPath } : {}),
+    ...(developerConfigPath !== undefined ? { developerConfigPath } : {}),
+    ...(reviewerConfigPath !== undefined ? { reviewerConfigPath } : {}),
+    preflight,
     ...(requirement !== undefined ? { requirement } : {}),
     ...(guidelines !== undefined ? { guidelines } : {}),
     ...(developerReportPath !== undefined ? { developerReportPath } : {}),
@@ -222,13 +269,17 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
 }
 
 function formatRealExecutionDisclosure(disclosure: RealExecutionDisclosure): string {
+  const authLine =
+    disclosure.connection.authType === "account_session_home_env"
+      ? `Auth / Cred:   authType=${disclosure.connection.authType} sessionHomeEnvVar=${disclosure.connection.sessionHomeEnvVar ?? "(none)"} present=${String(disclosure.connection.sessionHomePresent)} valid=${String(disclosure.connection.sessionHomeValid)} billing=${disclosure.connection.billingMode}`
+      : `Auth / Cred:   authType=${disclosure.connection.authType} envVar=${disclosure.connection.credentialEnvVar ?? "(none)"} present=${String(disclosure.connection.credentialPresent)}${disclosure.connection.customProviderEnvKey !== null ? ` childEnvKey=${disclosure.connection.customProviderEnvKey}` : ""} billing=${disclosure.connection.billingMode}`;
   const lines: string[] = [
     "",
     "=== Pre-Execution Disclosure (Authorization Preview) ===",
     `Role / Tool:   ${disclosure.role} / ${disclosure.tool.kind} (cliVersion=${disclosure.tool.cliVersion ?? "unknown"})`,
-    `Connection:    ${disclosure.connection.name} (provider=${disclosure.connection.provider}, protocol=${disclosure.connection.protocol}, viaGateway=${String(disclosure.connection.viaGateway)}, gateway=${disclosure.connection.gatewayName ?? "(none)"}, declaredUpstream=${disclosure.connection.declaredUpstream ?? "(none)"})`,
+    `Connection:    ${disclosure.connection.name} (provider=${disclosure.connection.provider}${disclosure.connection.customProviderId !== null ? `/${disclosure.connection.customProviderId}` : ""}, protocol=${disclosure.connection.protocol}, viaGateway=${String(disclosure.connection.viaGateway)}, gateway=${disclosure.connection.gatewayName ?? "(none)"}, declaredUpstream=${disclosure.connection.declaredUpstream ?? "(none)"})`,
     `Endpoint:      ${disclosure.connection.endpointDisplay ?? "(default)"} (ready=${String(disclosure.connection.endpointReady)})`,
-    `Auth / Cred:   authType=${disclosure.connection.authType} envVar=${disclosure.connection.credentialEnvVar ?? "(none)"} present=${String(disclosure.connection.credentialPresent)}`,
+    authLine,
     `Model Policy:  requested=${disclosure.model.requestedModel} expectedFamily=${disclosure.model.expectedModelFamily ?? "(none)"} strictVerify=${String(disclosure.model.strictModelVerification)} trustedAliasTarget=${disclosure.model.trustedAliasTarget ?? "(none)"}`,
     `Permissions:   workspace=${disclosure.permissions.workspaceMode} mode=${disclosure.permissions.permissionMode} allowedTools=[${disclosure.permissions.allowedTools.join(", ")}] disallowedTools=[${disclosure.permissions.disallowedTools.join(", ")}]`,
     `Isolation:     requested=${disclosure.permissions.isolationRequested} effective=${disclosure.permissions.isolationEffective} cliFlags=[${disclosure.permissions.cliEnforcedFlags.join(", ")}] osSandbox=${String(disclosure.permissions.osSandboxEnforced)}`,
@@ -253,6 +304,11 @@ function formatPreflightSummary(result: AdapterPreflightResult): string {
     `CLI Version:   ${result.cliVersion ?? "(unknown)"}`,
     `Capabilities:  print=${result.capabilities.nonInteractivePrint} json=${result.capabilities.structuredJsonOutput} permissions=${result.capabilities.permissionControls} isolation=${result.capabilities.isolationFlags}`,
     `Credential:    required=${String(result.credentialCheck.required)} envVar=${result.credentialCheck.envVarName ?? "(none)"} present=${String(result.credentialCheck.present)}`,
+    ...(result.sessionHomeCheck?.required === true
+      ? [
+          `Session Home:  envVar=${result.sessionHomeCheck.envVarName ?? "(none)"} present=${String(result.sessionHomeCheck.present)} valid=${String(result.sessionHomeCheck.valid)}`,
+        ]
+      : []),
     `CLI Restrict:  enforceable=${String(result.isolationAssessment.cliPermissionRestrictions.enforceable)} tools=[${result.isolationAssessment.cliPermissionRestrictions.allowedTools.join(", ")}]`,
     `OS Sandbox:    enforced=${String(result.isolationAssessment.osSandbox.enforced)} actor=${String(result.isolationAssessment.osSandbox.appliesToActor)} candidateVerify=${String(result.isolationAssessment.osSandbox.appliesToCandidateVerification)}`,
     `IsolationMode: requested=${result.isolationAssessment.requestedMode} effective=${result.isolationAssessment.effectiveMode}`,
@@ -286,6 +342,11 @@ function formatHumanSummary(report: RunReport): string {
         : "";
     lines.push(
       `Role / Conn:   ${report.role} / ${report.connectionName ?? "(none)"} (isolation=${report.isolationMode ?? "unknown"}${providerNote})`,
+    );
+  }
+  if (report.frozenDesignId !== undefined && report.frozenDesignId !== null) {
+    lines.push(
+      `Frozen Design: ${report.frozenDesignId} (criteria=${String(report.frozenAcceptanceCriteria?.length ?? 0)})`,
     );
   }
   if (report.isolation !== undefined) {
@@ -502,6 +563,124 @@ function emitDesignReport(report: DesignReport, asJson: boolean): void {
   }
 }
 
+function formatRoleLedgerLine(entry: CollabRoleLedgerEntry): string {
+  const label = entry.role.charAt(0).toUpperCase() + entry.role.slice(1);
+  const padded = `${label}:`.padEnd(15, " ");
+  if (!entry.executed || entry.participant === null) {
+    return `${padded}executed=${String(entry.executed)} status=${entry.status}${entry.failureCode !== null ? ` (${entry.failureCode})` : ""}`;
+  }
+  const p = entry.participant;
+  const tokensStr = p.usage.totalTokens === null ? "unknown" : String(p.usage.totalTokens);
+  const billing = p.billingMode ?? p.cost.billingMode ?? "unknown";
+  const costStr =
+    billing === "subscription_quota"
+      ? "subscription_quota"
+      : p.cost.totalUsd === null
+        ? "unknown"
+        : `$${String(p.cost.totalUsd)}`;
+  const authSuffix = p.authType !== undefined && p.authType !== null ? ` auth=${p.authType}` : "";
+  return `${padded}status=${entry.status}${entry.failureCode !== null ? ` (${entry.failureCode})` : ""} tool=${p.adapterName}(${p.cliVersion ?? "unknown"}) provider=${p.connectionProvider ?? "(none)"}${authSuffix} billing=${billing} mode=${p.executionMode} req=${p.model.requestedModel ?? "(none)"} ret=${p.model.returnedModel ?? "(unknown)"} up=${p.model.verifiedUpstreamModel ?? "(unverified)"} verify=${p.model.verificationStatus} tokens=${tokensStr} cost=${costStr} duration=${String(p.durationMs)}ms report=${entry.reportPath ?? "(none)"}`;
+}
+
+function formatCollabSummary(report: CollabReport): string {
+  const lines: string[] = [
+    `Collab ID:     ${report.collabId}`,
+    `Status:        ${report.status}${report.failureCode !== null ? ` (${report.failureCode})` : ""}`,
+    `Delivery:      ${report.deliveryEligible ? "eligible" : "NOT eligible"}`,
+    `Stopped At:    ${report.stoppedAtStage}`,
+    `Duration:      ${String(report.durationMs)}ms`,
+    `Policy:        ${report.requestedIndependencePolicy}`,
+    `Shared Basis:  designId=${report.sharedAcceptanceBasis.designId ?? "(none)"} criteria=[${report.sharedAcceptanceBasis.criterionIds.join(", ")}] devMatched=${String(report.sharedAcceptanceBasis.developerMatchedDesign)} revMatched=${String(report.sharedAcceptanceBasis.reviewerMatchedDesign)}`,
+    `Programmatic:  passed=${String(report.programmaticVerification.passed)} baseline=${report.programmaticVerification.baselineStatus ?? "(none)"} candidate=${report.programmaticVerification.candidateStatus ?? "(none)"} cleanReplay=${report.programmaticVerification.cleanReplayStatus ?? "(none)"}`,
+    formatRoleLedgerLine(report.roles.designer),
+    formatRoleLedgerLine(report.roles.developer),
+    formatRoleLedgerLine(report.roles.reviewer),
+  ];
+  if (report.independence !== null) {
+    lines.push(
+      `Independence:  policy=${report.independence.policy} passed=${String(report.independence.passed)} level=${report.independence.effectiveLevel} tools=${String(report.independence.differentTools)} sessions=${String(report.independence.differentSessions)} models=${String(report.independence.differentModels)} families=${String(report.independence.differentModelFamilies)} autoDowngraded=${String(report.independence.autoDowngraded)}`,
+    );
+  }
+  const billingBreakdown =
+    report.totals.subscriptionQuotaLaunches !== undefined ||
+    report.totals.apiPayAsYouGoLaunches !== undefined ||
+    report.totals.gatewayBilledLaunches !== undefined
+      ? ` | billingSplit(subLaunches=${String(report.totals.subscriptionQuotaLaunches ?? 0)}, apiLaunches=${String(report.totals.apiPayAsYouGoLaunches ?? 0)}, apiCostUsd=${report.totals.apiPayAsYouGoCostUsd === null || report.totals.apiPayAsYouGoCostUsd === undefined ? "unknown" : String(report.totals.apiPayAsYouGoCostUsd)}, gatewayLaunches=${String(report.totals.gatewayBilledLaunches ?? 0)})`
+      : "";
+  lines.push(
+    `Totals:        cliLaunches=${String(report.totals.totalCliLaunches)} tokens=${report.totals.totalTokens === null ? "unknown" : String(report.totals.totalTokens)} (complete=${String(report.totals.tokensComplete)}) costUsd=${report.totals.totalCostUsd === null ? "unknown" : String(report.totals.totalCostUsd)} (complete=${String(report.totals.costComplete)})${billingBreakdown} duration=${String(report.totals.durationMs)}ms`,
+  );
+  lines.push(`Decision:      ${report.orchestratorDecision}`);
+  if (report.sanitizedError !== null) {
+    lines.push(`Error:         ${report.sanitizedError}`);
+  }
+  lines.push(`Report Path:   ${report.evidence.reportPath}`);
+  lines.push(`Notice:        ${report.isolationNotice}`);
+  return `${lines.join("\n")}\n`;
+}
+
+function emitCollabReport(report: CollabReport, asJson: boolean): void {
+  const sanitized = sanitizeCollabReport(report, activeRuntimeSecrets);
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(sanitized, null, 2)}\n`);
+  } else {
+    process.stdout.write(formatCollabSummary(sanitized));
+  }
+}
+
+function formatCollabPlan(plan: CollabPreExecutionPlan, includeDisclosure: boolean): string {
+  const lines: string[] = [
+    "=== SoloForge V01-C2 Multi-Role Offline Preflight & Call Plan ===",
+    `Offline Only:  ${String(plan.offlineOnly)}`,
+    `Ready To Ask:  ${String(plan.readyForUserApproval)}`,
+    `Indep Policy:  ${plan.requestedIndependencePolicy} (strictOutcome=${plan.independenceProjection.strictCrossModelOutcome}, willBlockUnderCurrentConfig=${String(plan.independenceProjection.willBlockUnderCurrentConfig)})`,
+    `Indep Reason:  ${plan.independenceProjection.reason}`,
+    `Isolation:     allRolePermissionsValid=${String(plan.isolationChecks.allRolePermissionsValid)} separateConfigDirs=${String(plan.isolationChecks.separateRoleConfigDirsGuaranteed)} globalCliUntouched=${String(plan.isolationChecks.globalUserCliConfigUntouched)}`,
+    `Call Bounds:   maxCliLaunches=${String(plan.callPlan.maxTotalCliLaunches)} (designer=${String(plan.callPlan.maxCliLaunchesPerRole.designer)}, developer=${String(plan.callPlan.maxCliLaunchesPerRole.developer)}, reviewer=${String(plan.callPlan.maxCliLaunchesPerRole.reviewer)}) autoRetry=${String(plan.callPlan.autoRetryEnabled)} apiMaxBudgetUsdSum=${plan.callPlan.configuredMaxBudgetUsdSum === null ? "(unset)" : String(plan.callPlan.configuredMaxBudgetUsdSum)} hardCapEnforced=${String(plan.callPlan.hardBudgetCapEnforced)}`,
+    `Billing Risk:  ${plan.callPlan.billingRiskNotice}`,
+    "",
+    "--- Role Preflight Summary ---",
+  ];
+  for (const roleSummary of [plan.roles.designer, plan.roles.developer, plan.roles.reviewer]) {
+    const p = roleSummary.preflight;
+    const d = roleSummary.disclosure;
+    const authSummary =
+      d.connection.authType === "account_session_home_env"
+        ? `${d.connection.authType}/${d.connection.sessionHomeEnvVar ?? "(none)"}(present=${String(d.connection.sessionHomePresent)}, valid=${String(d.connection.sessionHomeValid)})`
+        : `${d.connection.authType}/${d.connection.credentialEnvVar ?? "(none)"}(present=${String(d.connection.credentialPresent)})`;
+    lines.push(
+      `[${roleSummary.role.toUpperCase()}] status=${p.status} tool=${d.tool.kind} cliVersion=${p.cliVersion ?? "unknown"} executable=${p.executablePath ?? "(not found)"} conn=${d.connection.name}(${d.connection.provider}) endpoint=${d.connection.endpointDisplay ?? "(default)"} auth=${authSummary} billing=${d.connection.billingMode} model=${d.model.requestedModel}(strict=${String(d.model.strictModelVerification)}) isolation=${p.isolationAssessment.effectiveMode} cliFlags=[${p.isolationAssessment.cliPermissionRestrictions.enforcedFlags.join(", ")}]`,
+    );
+    for (const issue of p.issues) {
+      lines.push(
+        `  Issue [${issue.severity}/${issue.code}]: ${redactText(issue.message, activeRuntimeSecrets)}`,
+      );
+    }
+  }
+  lines.push("");
+  lines.push("--- Stop Conditions ---");
+  for (const cond of plan.callPlan.stopConditions) {
+    lines.push(`- ${cond}`);
+  }
+  if (plan.blockers.length > 0) {
+    lines.push("");
+    lines.push("--- Blockers ---");
+    for (const blocker of plan.blockers) {
+      lines.push(`- ${redactText(blocker, activeRuntimeSecrets)}`);
+    }
+  }
+  if (includeDisclosure) {
+    lines.push("");
+    lines.push("--- Fixture Payload (Fictional Data To Be Sent) ---");
+    lines.push(`Allowed Paths: [${plan.fixturePayload.allowedPaths.join(", ")}]`);
+    for (const file of plan.fixturePayload.files) {
+      lines.push(`--- ${file.path} ---`);
+      lines.push(file.content.trimEnd());
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 async function resolveEffectiveCliProfile(
   configPath: string,
   flags: ParsedFlags,
@@ -512,6 +691,39 @@ async function resolveEffectiveCliProfile(
   });
   activeRuntimeSecrets = collectRuntimeSensitiveValues(effective.connection, process.env);
   return effective;
+}
+
+async function resolveEffectiveCollabProfiles(
+  designerConfigPath: string,
+  developerConfigPath: string,
+  reviewerConfigPath: string,
+  flags: ParsedFlags,
+): Promise<{
+  readonly designerProfile: ExecutionProfile;
+  readonly developerProfile: ExecutionProfile;
+  readonly reviewerProfile: ExecutionProfile;
+}> {
+  const overrides = {
+    ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs } : {}),
+  };
+  const designerProfile = applyExecutionProfileOverrides(
+    await loadExecutionProfileFromFile(designerConfigPath),
+    overrides,
+  );
+  const developerProfile = applyExecutionProfileOverrides(
+    await loadExecutionProfileFromFile(developerConfigPath),
+    overrides,
+  );
+  const reviewerProfile = applyExecutionProfileOverrides(
+    await loadExecutionProfileFromFile(reviewerConfigPath),
+    overrides,
+  );
+  activeRuntimeSecrets = [
+    ...collectRuntimeSensitiveValues(designerProfile.connection, process.env),
+    ...collectRuntimeSensitiveValues(developerProfile.connection, process.env),
+    ...collectRuntimeSensitiveValues(reviewerProfile.connection, process.env),
+  ];
+  return { designerProfile, developerProfile, reviewerProfile };
 }
 
 async function main(): Promise<void> {
@@ -564,6 +776,9 @@ async function main(): Promise<void> {
   }
 
   if (command === "demo" || command === "run") {
+    if (command === "run" && flags.configPath === undefined && flags.designReportPath !== undefined) {
+      throw new Error("--design-report requires --config <profile.json> for run command.");
+    }
     const controller = new AbortController();
     const onSignal = (): void => {
       controller.abort();
@@ -579,6 +794,9 @@ async function main(): Promise<void> {
           profile,
           evidenceBaseDir: flags.evidenceBaseDir,
           ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+          ...(flags.designReportPath !== undefined
+            ? { designReportPath: flags.designReportPath }
+            : {}),
           ...(profile.tool.kind === "mock" ? { mockScenario: flags.scenario } : {}),
           simulateZeroTests: flags.simulateZeroTests,
           explicitRealExecutionAuthorized: flags.allowRealExecution,
@@ -670,10 +888,74 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "collab") {
+    if (flags.designerConfigPath === undefined) {
+      throw new Error("Missing required --designer-config <designer.json> for collab command.");
+    }
+    if (flags.developerConfigPath === undefined) {
+      throw new Error("Missing required --developer-config <developer.json> for collab command.");
+    }
+    if (flags.reviewerConfigPath === undefined) {
+      throw new Error("Missing required --reviewer-config <reviewer.json> for collab command.");
+    }
+    const controller = new AbortController();
+    const onSignal = (): void => {
+      controller.abort();
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    try {
+      const { designerProfile, developerProfile, reviewerProfile } =
+        await resolveEffectiveCollabProfiles(
+          flags.designerConfigPath,
+          flags.developerConfigPath,
+          flags.reviewerConfigPath,
+          flags,
+        );
+      if (flags.preflight || flags.disclosure) {
+        const plan = await runCollabPreflightAndDisclosure({
+          designerProfile,
+          developerProfile,
+          reviewerProfile,
+          independencePolicy: flags.independencePolicy,
+          evidenceBaseDir: flags.evidenceBaseDir,
+          signal: controller.signal,
+        });
+        if (flags.json) {
+          process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+        } else {
+          process.stdout.write(formatCollabPlan(plan, flags.disclosure));
+        }
+        process.exitCode = plan.readyForUserApproval ? 0 : 1;
+      } else {
+        const report = await runMultiRoleCollab({
+          designerProfile,
+          developerProfile,
+          reviewerProfile,
+          ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+          ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
+          independencePolicy: flags.independencePolicy,
+          evidenceBaseDir: flags.evidenceBaseDir,
+          ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+          explicitRealExecutionAuthorized: flags.allowRealExecution,
+          signal: controller.signal,
+        });
+        emitCollabReport(report, flags.json);
+        process.exitCode = report.status === "passed" && report.deliveryEligible ? 0 : 1;
+      }
+    } finally {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    }
+    return;
+  }
+
   if (command === "report") {
     const target = flags.positional[0];
     if (target === undefined) {
-      throw new Error("Missing <runId|designId|reviewId|path.json> argument for report command.");
+      throw new Error(
+        "Missing <runId|designId|reviewId|collabId|path.json> argument for report command.",
+      );
     }
     try {
       const report = await readRunReport(target, flags.evidenceBaseDir);
@@ -704,7 +986,13 @@ async function main(): Promise<void> {
           emitDesignReport(designReport, flags.json);
           return;
         } catch {
-          throw runErr;
+          try {
+            const collabReport = await readCollabReport(target, flags.evidenceBaseDir);
+            emitCollabReport(collabReport, flags.json);
+            return;
+          } catch {
+            throw runErr;
+          }
         }
       }
     }
@@ -714,11 +1002,12 @@ async function main(): Promise<void> {
     const runIds = await listRunIds(flags.evidenceBaseDir);
     const designIds = await listDesignIds(flags.evidenceBaseDir);
     const reviewIds = await listReviewIds(flags.evidenceBaseDir);
-    const allIds = [...runIds, ...designIds, ...reviewIds].sort();
+    const collabIds = await listCollabIds(flags.evidenceBaseDir);
+    const allIds = [...runIds, ...designIds, ...reviewIds, ...collabIds].sort();
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(allIds, null, 2)}\n`);
     } else if (allIds.length === 0) {
-      process.stdout.write("No runs, designs, or reviews recorded.\n");
+      process.stdout.write("No runs, designs, reviews, or collabs recorded.\n");
     } else {
       process.stdout.write(`${allIds.join("\n")}\n`);
     }

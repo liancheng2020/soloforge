@@ -1,0 +1,208 @@
+{
+  "schemaVersion": "v01-c.2",
+  "collabId": "collab-20261219-001000-e2a1b3c4",
+  "status": "passed",
+  "deliveryEligible": true,
+  "stoppedAtStage": "completed",
+  "failureCode": null,
+  "startedAt": "2026-12-19T00:10:00.000Z",
+  "finishedAt": "2026-12-19T00:10:01.250Z",
+  "durationMs": 1250,
+  "isolationNotice": "SoloForge V01-A/B/C runs ONLY on a disposable temporary fixture copy with fictional data. Diff scanning and path checks are not a substitute for OS-level process, filesystem, or network sandboxing.",
+  "workspaceMode": "disposable_temp_fixture",
+  "requestedIndependencePolicy": "independent_session",
+  "orchestratorDecision": "Passed (delivery-eligible): Designer (design-20261219-001000-a1b2c3d4) acceptance basis shared across Developer (run-20261219-001000-b2c3d4e5) and Reviewer (review-20261219-001001-c3d4e5f6); programmatic assertions, clean-copy replay, read-only boundaries, and independent_session independence policy satisfied.",
+  "roles": {
+    "designer": {
+      "role": "designer",
+      "executed": true,
+      "status": "passed",
+      "failureCode": null,
+      "participant": {
+        "role": "designer",
+        "runId": "design-20261219-001000-a1b2c3d4",
+        "adapterName": "codex_cli",
+        "cliVersion": "0.179.0",
+        "executionMode": "fake_cli",
+        "isAi": false,
+        "connectionName": "codex-designer-fake",
+        "connectionProvider": "openai_direct",
+        "model": {
+          "requestedModel": "gpt-5.3-codex",
+          "returnedModel": "gpt-5.3-codex",
+          "verifiedUpstreamModel": null,
+          "expectedModelFamily": "gpt",
+          "verificationStatus": "simulated_unverified",
+          "verificationReason": "Fake Codex CLI test double; not a real AI model call."
+        },
+        "canonicalModelFamily": "openai",
+        "usage": {
+          "cliLaunchCount": 1,
+          "conversationTurns": 1,
+          "apiRequestCount": null,
+          "inputTokens": 240,
+          "outputTokens": 95,
+          "cacheReadInputTokens": 40,
+          "cacheCreationInputTokens": null,
+          "totalTokens": 375,
+          "source": "simulated_fake_cli"
+        },
+        "cost": {
+          "totalUsd": 0.0025,
+          "currency": "USD",
+          "source": "simulated_fake_cli",
+          "costBasis": "simulated",
+          "cliReportedUsd": 0.0025,
+          "budgetCapUsd": 0.5,
+          "hardCapEnforced": false
+        },
+        "durationMs": 310
+      },
+      "reportPath": "design-20261219-001000-a1b2c3d4/report.json"
+    },
+    "developer": {
+      "role": "developer",
+      "executed": true,
+      "status": "passed",
+      "failureCode": null,
+      "participant": {
+        "role": "developer",
+        "runId": "run-20261219-001000-b2c3d4e5",
+        "adapterName": "claude_code_cli",
+        "cliVersion": "2.1.351",
+        "executionMode": "fake_cli",
+        "isAi": false,
+        "connectionName": "gemini-gateway-fake",
+        "connectionProvider": "gemini_via_anthropic_gateway",
+        "model": {
+          "requestedModel": "gemini-2.5-pro",
+          "returnedModel": "gemini-2.5-pro",
+          "verifiedUpstreamModel": null,
+          "expectedModelFamily": "gemini",
+          "verificationStatus": "simulated_unverified",
+          "verificationReason": "Fake Claude CLI test double; not a real AI model call."
+        },
+        "canonicalModelFamily": "gemini",
+        "usage": {
+          "cliLaunchCount": 1,
+          "conversationTurns": 3,
+          "apiRequestCount": null,
+          "inputTokens": 1200,
+          "outputTokens": 340,
+          "cacheReadInputTokens": 200,
+          "cacheCreationInputTokens": 0,
+          "totalTokens": 1740,
+          "source": "simulated_fake_cli"
+        },
+        "cost": {
+          "totalUsd": 0.0125,
+          "currency": "USD",
+          "source": "simulated_fake_cli",
+          "costBasis": "simulated",
+          "cliReportedUsd": 0.0125,
+          "budgetCapUsd": 0.5,
+          "hardCapEnforced": false
+        },
+        "durationMs": 540
+      },
+      "reportPath": "run-20261219-001000-b2c3d4e5/report.json"
+    },
+    "reviewer": {
+      "role": "reviewer",
+      "executed": true,
+      "status": "passed",
+      "failureCode": null,
+      "participant": {
+        "role": "reviewer",
+        "runId": "review-20261219-001001-c3d4e5f6",
+        "adapterName": "codex_cli",
+        "cliVersion": "0.179.0",
+        "executionMode": "fake_cli",
+        "isAi": false,
+        "connectionName": "codex-reviewer-fake",
+        "connectionProvider": "openai_direct",
+        "model": {
+          "requestedModel": "gpt-5.3-codex",
+          "returnedModel": "gpt-5.3-codex",
+          "verifiedUpstreamModel": null,
+          "expectedModelFamily": "gpt",
+          "verificationStatus": "simulated_unverified",
+          "verificationReason": "Fake Codex CLI test double; not a real AI model call."
+        },
+        "canonicalModelFamily": "openai",
+        "usage": {
+          "cliLaunchCount": 1,
+          "conversationTurns": 1,
+          "apiRequestCount": null,
+          "inputTokens": 240,
+          "outputTokens": 95,
+          "cacheReadInputTokens": 40,
+          "cacheCreationInputTokens": null,
+          "totalTokens": 375,
+          "source": "simulated_fake_cli"
+        },
+        "cost": {
+          "totalUsd": 0.0025,
+          "currency": "USD",
+          "source": "simulated_fake_cli",
+          "costBasis": "simulated",
+          "cliReportedUsd": 0.0025,
+          "budgetCapUsd": 0.5,
+          "hardCapEnforced": false
+        },
+        "durationMs": 380
+      },
+      "reportPath": "review-20261219-001001-c3d4e5f6/report.json"
+    }
+  },
+  "sharedAcceptanceBasis": {
+    "designId": "design-20261219-001000-a1b2c3d4",
+    "requirementSummary": "Filter empty and whitespace-only string tags in removeEmptyTags(tags) while preserving original non-empty values, duplicates, ordering, and TypeError validation.",
+    "criterionIds": [
+      "AC-1",
+      "AC-2",
+      "AC-3",
+      "AC-4"
+    ],
+    "developerMatchedDesign": true,
+    "reviewerMatchedDesign": true
+  },
+  "programmaticVerification": {
+    "baselineStatus": "failed",
+    "candidateStatus": "passed",
+    "cleanReplayStatus": "passed",
+    "passed": true
+  },
+  "independence": {
+    "policy": "independent_session",
+    "passed": true,
+    "effectiveLevel": "independent_session_only",
+    "failureCode": null,
+    "differentTools": true,
+    "differentSessions": true,
+    "differentModels": null,
+    "differentModelFamilies": null,
+    "developerModelVerified": false,
+    "reviewerModelVerified": false,
+    "developerCanonicalFamily": "gemini",
+    "reviewerCanonicalFamily": "openai",
+    "autoDowngraded": false,
+    "reason": "Passed under explicit independent_session policy: isolated reviewer session (review-20261219-001001-c3d4e5f6) != developer session (run-20261219-001000-b2c3d4e5); strict cross-model verification was NOT claimed."
+  },
+  "totals": {
+    "durationMs": 1250,
+    "totalCliLaunches": 3,
+    "totalTokens": 2490,
+    "tokensComplete": true,
+    "totalCostUsd": 0.0175,
+    "costComplete": true
+  },
+  "sanitizedError": null,
+  "evidence": {
+    "collabDir": "collab-20261219-001000-e2a1b3c4",
+    "reportPath": "collab-20261219-001000-e2a1b3c4/report.json",
+    "designReportPath": "design-20261219-001000-a1b2c3d4/report.json",
+    "developerReportPath": "run-20261219-001000-b2c3d4e5/report.json",
+    "reviewReportPath": "review-20261219-001001-c3d4e5f6/report.json"
+  }
+}

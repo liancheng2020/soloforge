@@ -68,9 +68,35 @@ if (argv.includes("--version")) {
       "      --ignore-rules",
       "      --skip-git-repo-check",
       "      --no-subagents",
+      "      --strict-config",
     ].filter((line) => ![...omit].some((flag) => line.includes(flag)));
     process.stdout.write(`${lines.join("\n")}\n`);
     process.exit(0);
+  }
+} else if (argv.includes("login") && argv.includes("status")) {
+  const hangFile = process.env["FAKE_CODEX_HANG_LOGIN_STATUS_PID_FILE"];
+  if (typeof hangFile === "string" && hangFile.length > 0) {
+    hangWithPidFile(hangFile);
+  } else {
+    const forced = process.env["FAKE_CODEX_LOGIN_STATUS"];
+    const codexHomeDir = process.env["CODEX_HOME"] ?? null;
+    let hasAuthMarker = false;
+    if (codexHomeDir !== null) {
+      try {
+        const entries = readdirSync(codexHomeDir);
+        hasAuthMarker = entries.includes("auth.json") || entries.includes(".fake-logged-in");
+      } catch {
+        hasAuthMarker = false;
+      }
+    }
+    const loggedIn = forced === "logged_in" || (forced !== "not_logged_in" && hasAuthMarker);
+    if (loggedIn) {
+      process.stdout.write("Logged in using ChatGPT\n");
+      process.exit(0);
+    } else {
+      process.stdout.write("Not logged in\n");
+      process.exit(1);
+    }
   }
 } else if (argv.includes("--help")) {
   const hangFile = process.env["FAKE_CODEX_HANG_HELP_PID_FILE"];
@@ -88,9 +114,12 @@ if (argv.includes("--version")) {
       "Usage: codex [OPTIONS] <COMMAND>",
       "Commands:",
       "  exec    Run Codex non-interactively",
+      "  login   Manage login",
       "Options:",
       "  -a, --ask-for-approval <APPROVAL_POLICY>",
       "  -s, --sandbox <SANDBOX_MODE>",
+      "      --strict-config",
+      "      --no-daemon",
       "  -V, --version",
     ].filter((line) => ![...omit].some((flag) => line.includes(flag)));
     process.stdout.write(`${lines.join("\n")}\n`);
@@ -139,6 +168,14 @@ if (argv.includes("--version")) {
     const hasCrossRoleCodexEnvLeak = envKeys.some(
       (k) => k === "SOLOFORGE_CODEX_DESIGNER_KEY" || k === "SOLOFORGE_CODEX_REVIEW_KEY",
     );
+    let configToml: string | null = null;
+    if (codexHomeDir !== null) {
+      try {
+        configToml = readFileSync(path.join(codexHomeDir, "config.toml"), "utf8");
+      } catch {
+        configToml = null;
+      }
+    }
     writeFileSync(
       captureFile,
       JSON.stringify(
@@ -150,12 +187,22 @@ if (argv.includes("--version")) {
           home: process.env["HOME"] ?? null,
           codexHome: codexHomeDir,
           codexHomeEntries,
+          configToml,
           xdgConfigHome: process.env["XDG_CONFIG_HOME"] ?? null,
           outputSchemaBasename: schemaPath !== null ? path.basename(schemaPath) : null,
+          hasStrictConfigFlag: argv.includes("--strict-config"),
+          hasIgnoreUserConfigFlag: argv.includes("--ignore-user-config"),
           hasOpenAiApiKey: typeof process.env["OPENAI_API_KEY"] === "string" && process.env["OPENAI_API_KEY"].length > 0,
           openAiApiKeyTag:
             typeof process.env["OPENAI_API_KEY"] === "string"
               ? process.env["OPENAI_API_KEY"].slice(0, 18)
+              : null,
+          hasDeepSeekApiKey:
+            typeof process.env["DEEPSEEK_API_KEY"] === "string" &&
+            process.env["DEEPSEEK_API_KEY"].length > 0,
+          deepSeekApiKeyTag:
+            typeof process.env["DEEPSEEK_API_KEY"] === "string"
+              ? process.env["DEEPSEEK_API_KEY"].slice(0, 18)
               : null,
           hasCodexAccessToken: typeof process.env["CODEX_ACCESS_TOKEN"] === "string" && process.env["CODEX_ACCESS_TOKEN"].length > 0,
           hasOpenAiBaseUrl: typeof process.env["OPENAI_BASE_URL"] === "string" && process.env["OPENAI_BASE_URL"].length > 0,
@@ -215,6 +262,7 @@ if (argv.includes("--version")) {
       agentText = JSON.stringify({ verdict: "approve", summary: "missing criteria", findings: [], unverifiedItems: [], checkedCriteria: [] });
     } else if (
       mode === "design_ready" ||
+      mode === "design_ready_null_verification_method" ||
       mode === "design_modify_workspace" ||
       mode === "design_symlink_workspace"
     ) {
@@ -222,6 +270,7 @@ if (argv.includes("--version")) {
       if (typeof extraNote === "string" && extraNote.length > 0) {
         process.stderr.write(`DESIGNER_INTERNAL_CHAT: ${extraNote}\n`);
       }
+      const nullMethod = mode === "design_ready_null_verification_method";
       agentText = JSON.stringify({
         status: "ready",
         requirementSummary:
@@ -240,23 +289,23 @@ if (argv.includes("--version")) {
             id: "AC-1",
             description:
               "removeEmptyTags(tags) returns only non-empty, non-whitespace-only string tags.",
-            verificationMethod: "Independent assertions",
+            verificationMethod: nullMethod ? null : "Independent assertions",
           },
           {
             id: "AC-2",
             description:
               "Non-empty tags preserve their original string values, duplicates, and order.",
-            verificationMethod: "Independent assertions",
+            verificationMethod: nullMethod ? null : "Independent assertions",
           },
           {
             id: "AC-3",
             description: "Passing a non-array value throws a TypeError.",
-            verificationMethod: "Independent assertions",
+            verificationMethod: nullMethod ? null : "Independent assertions",
           },
           {
             id: "AC-4",
             description: "Only src/tags.mjs is modified with zero unauthorized files or symlinks.",
-            verificationMethod: "Workspace diff scan",
+            verificationMethod: nullMethod ? null : "Workspace diff scan",
           },
         ],
       });
@@ -473,7 +522,11 @@ if (argv.includes("--version")) {
         ],
       });
     } else if (mode === "secret_in_logs") {
-      const cred = process.env["OPENAI_API_KEY"] ?? process.env["CODEX_ACCESS_TOKEN"] ?? "";
+      const cred =
+        process.env["OPENAI_API_KEY"] ??
+        process.env["DEEPSEEK_API_KEY"] ??
+        process.env["CODEX_ACCESS_TOKEN"] ??
+        "";
       const baseUrl = process.env["OPENAI_BASE_URL"] ?? "";
       process.stderr.write(`DEBUG leaked cred=${cred} baseUrl=${baseUrl}\n`);
       agentText = JSON.stringify({

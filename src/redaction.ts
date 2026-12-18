@@ -8,6 +8,8 @@ import {
   type ActorProtocolOutput,
   type AssertionCaseResult,
   type AssertionRunResult,
+  type CollabReport,
+  type CollabRoleLedgerEntry,
   type CrossReviewReport,
   type DesignReport,
   type EvidencePaths,
@@ -812,6 +814,21 @@ export function sanitizeRunReport(
               : sanitizeAssertionRunResult(report.cleanReplayAssertions, extraSecrets),
         }
       : {}),
+    ...(report.frozenDesignId !== undefined ? { frozenDesignId: report.frozenDesignId } : {}),
+    ...(report.frozenRequirementSummary !== undefined
+      ? { frozenRequirementSummary: redactText(report.frozenRequirementSummary, extraSecrets) }
+      : {}),
+    ...(report.frozenAcceptanceCriteria !== undefined
+      ? {
+          frozenAcceptanceCriteria: report.frozenAcceptanceCriteria.map((criterion) => ({
+            id: redactText(criterion.id, extraSecrets),
+            description: redactText(criterion.description, extraSecrets),
+            ...(criterion.verificationMethod !== undefined
+              ? { verificationMethod: redactText(criterion.verificationMethod, extraSecrets) }
+              : {}),
+          })),
+        }
+      : {}),
   };
 }
 
@@ -872,6 +889,15 @@ function sanitizeRoleParticipantSummary(
       participant.connectionProvider === null
         ? null
         : redactText(participant.connectionProvider, extraSecrets),
+    ...(participant.authType !== undefined
+      ? {
+          authType:
+            participant.authType === null
+              ? null
+              : redactText(participant.authType, extraSecrets),
+        }
+      : {}),
+    ...(participant.billingMode !== undefined ? { billingMode: participant.billingMode } : {}),
     model: sanitizeModelVerificationSummary(participant.model, extraSecrets),
     canonicalModelFamily:
       participant.canonicalModelFamily === null
@@ -1083,6 +1109,87 @@ export function sanitizeDesignReport(
       designerStdoutPath: report.evidence.designerStdoutPath,
       designerStderrPath: report.evidence.designerStderrPath,
       designerPromptPath: report.evidence.designerPromptPath,
+    },
+  };
+}
+
+function sanitizeCollabRoleLedgerEntry(
+  entry: CollabRoleLedgerEntry,
+  extraSecrets?: readonly string[],
+): CollabRoleLedgerEntry {
+  return {
+    role: entry.role,
+    executed: entry.executed,
+    status: entry.status,
+    failureCode: entry.failureCode,
+    participant:
+      entry.participant === null
+        ? null
+        : sanitizeRoleParticipantSummary(entry.participant, extraSecrets),
+    reportPath: entry.reportPath,
+  };
+}
+
+export function sanitizeCollabReport(
+  report: CollabReport,
+  extraSecrets?: readonly string[],
+): CollabReport {
+  return {
+    schemaVersion: report.schemaVersion,
+    collabId: report.collabId,
+    status: report.status,
+    deliveryEligible: report.deliveryEligible,
+    stoppedAtStage: report.stoppedAtStage,
+    failureCode: report.failureCode,
+    startedAt: report.startedAt,
+    finishedAt: report.finishedAt,
+    durationMs: report.durationMs,
+    isolationNotice: redactText(report.isolationNotice, extraSecrets),
+    workspaceMode: report.workspaceMode,
+    requestedIndependencePolicy: report.requestedIndependencePolicy,
+    orchestratorDecision: redactText(report.orchestratorDecision, extraSecrets),
+    roles: {
+      designer: sanitizeCollabRoleLedgerEntry(report.roles.designer, extraSecrets),
+      developer: sanitizeCollabRoleLedgerEntry(report.roles.developer, extraSecrets),
+      reviewer: sanitizeCollabRoleLedgerEntry(report.roles.reviewer, extraSecrets),
+    },
+    sharedAcceptanceBasis: {
+      designId: report.sharedAcceptanceBasis.designId,
+      requirementSummary:
+        report.sharedAcceptanceBasis.requirementSummary === null
+          ? null
+          : redactText(report.sharedAcceptanceBasis.requirementSummary, extraSecrets),
+      criterionIds: report.sharedAcceptanceBasis.criterionIds.map((id) =>
+        redactText(id, extraSecrets),
+      ),
+      developerMatchedDesign: report.sharedAcceptanceBasis.developerMatchedDesign,
+      reviewerMatchedDesign: report.sharedAcceptanceBasis.reviewerMatchedDesign,
+    },
+    programmaticVerification: { ...report.programmaticVerification },
+    independence:
+      report.independence === null
+        ? null
+        : {
+            ...report.independence,
+            developerCanonicalFamily:
+              report.independence.developerCanonicalFamily === null
+                ? null
+                : redactText(report.independence.developerCanonicalFamily, extraSecrets),
+            reviewerCanonicalFamily:
+              report.independence.reviewerCanonicalFamily === null
+                ? null
+                : redactText(report.independence.reviewerCanonicalFamily, extraSecrets),
+            reason: redactText(report.independence.reason, extraSecrets),
+          },
+    totals: { ...report.totals },
+    sanitizedError:
+      report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
+    evidence: {
+      collabDir: report.evidence.collabDir,
+      reportPath: report.evidence.reportPath,
+      designReportPath: report.evidence.designReportPath,
+      developerReportPath: report.evidence.developerReportPath,
+      reviewReportPath: report.evidence.reviewReportPath,
     },
   };
 }

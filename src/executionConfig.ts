@@ -1,13 +1,16 @@
-import { readFile } from "node:fs/promises";
+import { readFile, realpath, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { getRolePermissionSpec, isReadOnlyRole } from "./rolePermissions.js";
 import {
   isAgentRole,
+  isBillingMode,
   isIsolationEffectiveMode,
   isRecord,
   isRunSource,
   type AdapterName,
   type AgentRole,
+  type BillingMode,
   type IsolationEffectiveMode,
 } from "./types.js";
 
@@ -17,6 +20,7 @@ export const CONNECTION_PROVIDERS = [
   "anthropic_compatible",
   "openai_direct",
   "openai_via_compatible_gateway",
+  "deepseek_official",
 ] as const;
 export type ConnectionProvider = (typeof CONNECTION_PROVIDERS)[number];
 
@@ -27,7 +31,12 @@ export const CONNECTION_PROTOCOLS = [
 ] as const;
 export type ConnectionProtocol = (typeof CONNECTION_PROTOCOLS)[number];
 
-export const CONNECTION_AUTH_TYPES = ["none", "api_key_env", "auth_token_env"] as const;
+export const CONNECTION_AUTH_TYPES = [
+  "none",
+  "api_key_env",
+  "auth_token_env",
+  "account_session_home_env",
+] as const;
 export type ConnectionAuthType = (typeof CONNECTION_AUTH_TYPES)[number];
 
 export const SAFE_PERMISSION_MODES = ["acceptEdits", "dontAsk", "plan"] as const;
@@ -112,6 +121,14 @@ export interface CliToolConfig {
   readonly approvedExecutablePath?: string | null;
 }
 
+export interface CustomResponsesProviderConfig {
+  readonly id: string;
+  readonly displayName: string;
+  readonly wireApi: "responses";
+  readonly envKey: string;
+  readonly requiresOpenAiAuth: false;
+}
+
 export interface ConnectionConfig {
   readonly name: string;
   readonly provider: ConnectionProvider;
@@ -124,6 +141,22 @@ export interface ConnectionConfig {
   readonly baseUrlEnvVar?: string | null;
   readonly authType: ConnectionAuthType;
   readonly credentialEnvVar: string | null;
+  /**
+   * Environment variable name holding the path to a user-authorized, isolated
+   * CLI session/auth home directory (e.g. "SOLOFORGE_CODEX_DESIGNER_HOME").
+   * Required when authType === "account_session_home_env"; never points to ~/.codex.
+   */
+  readonly sessionHomeEnvVar?: string | null;
+  /**
+   * Optional custom Responses API provider configuration for non-OpenAI official APIs
+   * (e.g. DeepSeek official Responses API with envKey="DEEPSEEK_API_KEY").
+   */
+  readonly providerConfig?: CustomResponsesProviderConfig | null;
+  /**
+   * Explicit billing classification distinguishing membership subscription quota
+   * from pay-as-you-go API billing and third-party gateway billing.
+   */
+  readonly billingMode?: BillingMode;
   readonly viaGateway: boolean;
   readonly gatewayName: string | null;
   readonly declaredUpstream: string | null;
@@ -184,6 +217,15 @@ export interface EndpointPresenceCheck {
   readonly sanitizedDisplay: string | null;
 }
 
+export interface SessionHomePresenceCheck {
+  readonly required: boolean;
+  readonly envVarName: string | null;
+  readonly present: boolean;
+  readonly valid: boolean;
+  readonly resolvedRealPath: string | null;
+  readonly reason: string | null;
+}
+
 export interface ProfileValidationResult {
   readonly valid: boolean;
   readonly profile: ExecutionProfile | null;
@@ -191,6 +233,8 @@ export interface ProfileValidationResult {
 }
 
 const ENV_VAR_NAME_PATTERN = /^[A-Z][A-Z0-9_]{1,127}$/;
+const PROVIDER_ID_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
+const SAFE_DISPLAY_NAME_PATTERN = /^[A-Za-z0-9 ._\-()/]{1,64}$/;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+$/;
 const TOOL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
@@ -329,6 +373,9 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
   let baseUrlEnvVar: string | null = null;
   let authType: ConnectionAuthType = "none";
   let credentialEnvVar: string | null = null;
+  let sessionHomeEnvVar: string | null = null;
+  let providerConfig: CustomResponsesProviderConfig | null = null;
+  let billingMode: BillingMode | undefined;
   let viaGateway = false;
   let gatewayName: string | null = null;
   let declaredUpstream: string | null = null;
@@ -402,16 +449,127 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
         credentialEnvVar = rawCredVar;
       }
     }
-    if (authType !== "none" && credentialEnvVar === null) {
-      errors.push("connection.credentialEnvVar is required when connection.authType is not 'none'.");
+    const rawSessionHomeEnvVar = rawConnection["sessionHomeEnvVar"];
+    if (rawSessionHomeEnvVar !== undefined && rawSessionHomeEnvVar !== null) {
+      if (
+        typeof rawSessionHomeEnvVar !== "string" ||
+        !ENV_VAR_NAME_PATTERN.test(rawSessionHomeEnvVar)
+      ) {
+        errors.push(
+          "connection.sessionHomeEnvVar must be an uppercase environment variable name (e.g. SOLOFORGE_CODEX_DESIGNER_HOME), never a literal directory path.",
+        );
+      } else {
+        sessionHomeEnvVar = rawSessionHomeEnvVar;
+      }
     }
-    if (authType === "none" && credentialEnvVar !== null) {
-      errors.push("connection.credentialEnvVar must be null when connection.authType is 'none'.");
+    const rawProviderConfig = rawConnection["providerConfig"];
+    if (rawProviderConfig !== undefined && rawProviderConfig !== null) {
+      if (!isRecord(rawProviderConfig)) {
+        errors.push("connection.providerConfig must be an object or null.");
+      } else {
+        const rawId = rawProviderConfig["id"];
+        const rawDisplayName = rawProviderConfig["displayName"];
+        const rawWireApi = rawProviderConfig["wireApi"];
+        const rawEnvKey = rawProviderConfig["envKey"];
+        const rawRequiresOpenAiAuth = rawProviderConfig["requiresOpenAiAuth"];
+        let cfgValid = true;
+        if (
+          typeof rawId !== "string" ||
+          !PROVIDER_ID_PATTERN.test(rawId) ||
+          rawId === "openai"
+        ) {
+          errors.push(
+            "connection.providerConfig.id must match /^[a-z][a-z0-9_-]{0,31}$/ and must not be 'openai'.",
+          );
+          cfgValid = false;
+        }
+        if (
+          typeof rawDisplayName !== "string" ||
+          !SAFE_DISPLAY_NAME_PATTERN.test(rawDisplayName.trim())
+        ) {
+          errors.push(
+            "connection.providerConfig.displayName must be a clean 1-64 char display name without quotes or control characters.",
+          );
+          cfgValid = false;
+        }
+        if (rawWireApi !== "responses") {
+          errors.push(
+            "connection.providerConfig.wireApi must be 'responses' (deprecated 'chat' wire API is unsupported).",
+          );
+          cfgValid = false;
+        }
+        if (
+          typeof rawEnvKey !== "string" ||
+          !ENV_VAR_NAME_PATTERN.test(rawEnvKey) ||
+          rawEnvKey === "OPENAI_API_KEY"
+        ) {
+          errors.push(
+            "connection.providerConfig.envKey must be an uppercase env var name (e.g. DEEPSEEK_API_KEY) and must not reuse OPENAI_API_KEY.",
+          );
+          cfgValid = false;
+        }
+        if (rawRequiresOpenAiAuth !== false) {
+          errors.push("connection.providerConfig.requiresOpenAiAuth must be false for custom providers.");
+          cfgValid = false;
+        }
+        if (cfgValid) {
+          providerConfig = {
+            id: rawId as string,
+            displayName: (rawDisplayName as string).trim(),
+            wireApi: "responses",
+            envKey: rawEnvKey as string,
+            requiresOpenAiAuth: false,
+          };
+        }
+      }
+    }
+    const rawBillingMode = rawConnection["billingMode"];
+    if (rawBillingMode !== undefined) {
+      if (!isBillingMode(rawBillingMode)) {
+        errors.push(
+          "Invalid connection.billingMode. Allowed: subscription_quota, api_pay_as_you_go, gateway_billed, not_applicable, unknown.",
+        );
+      } else {
+        billingMode = rawBillingMode;
+      }
+    }
+
+    if (authType === "api_key_env" || authType === "auth_token_env") {
+      if (credentialEnvVar === null) {
+        errors.push("connection.credentialEnvVar is required when connection.authType is 'api_key_env' or 'auth_token_env'.");
+      }
+      if (sessionHomeEnvVar !== null) {
+        errors.push("connection.sessionHomeEnvVar is only allowed when connection.authType is 'account_session_home_env'.");
+      }
+    } else if (authType === "account_session_home_env") {
+      if (sessionHomeEnvVar === null) {
+        errors.push("connection.sessionHomeEnvVar is required when connection.authType is 'account_session_home_env'.");
+      }
+      if (credentialEnvVar !== null) {
+        errors.push("connection.credentialEnvVar must be null when connection.authType is 'account_session_home_env' (do not mix API keys with subscription auth).");
+      }
+      if (providerConfig !== null) {
+        errors.push("connection.providerConfig is not allowed with connection.authType='account_session_home_env'.");
+      }
+      if (toolKind === "codex_cli" && provider !== "openai_direct") {
+        errors.push("connection.authType='account_session_home_env' on codex_cli requires provider='openai_direct'.");
+      }
+    } else {
+      // authType === "none"
+      if (credentialEnvVar !== null) {
+        errors.push("connection.credentialEnvVar must be null when connection.authType is 'none'.");
+      }
+      if (sessionHomeEnvVar !== null) {
+        errors.push("connection.sessionHomeEnvVar must be null when connection.authType is 'none'.");
+      }
     }
     if (typeof rawConnection["viaGateway"] === "boolean") {
       viaGateway = rawConnection["viaGateway"];
     } else if (rawConnection["viaGateway"] !== undefined) {
       errors.push("connection.viaGateway must be a boolean.");
+    }
+    if (authType === "account_session_home_env" && viaGateway) {
+      errors.push("connection.viaGateway must be false when connection.authType is 'account_session_home_env'.");
     }
     if (rawConnection["gatewayName"] !== undefined && rawConnection["gatewayName"] !== null) {
       if (!isNonEmptyString(rawConnection["gatewayName"])) {
@@ -467,6 +625,72 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
       errors.push(
         "provider 'openai_via_compatible_gateway' requires viaGateway=true and a verified compatible gateway baseUrl or baseUrlEnvVar.",
       );
+    }
+    if (provider === "deepseek_official") {
+      if (toolKind !== "codex_cli" || protocol !== "openai_responses_compatible") {
+        errors.push(
+          "provider 'deepseek_official' requires codex_cli with protocol 'openai_responses_compatible'.",
+        );
+      }
+      if (viaGateway) {
+        errors.push("provider 'deepseek_official' is an official direct API and requires viaGateway=false.");
+      }
+      if (authType !== "api_key_env") {
+        errors.push("provider 'deepseek_official' requires authType='api_key_env'.");
+      }
+      if (baseUrl === null && baseUrlEnvVar === null) {
+        errors.push(
+          "provider 'deepseek_official' requires connection.baseUrl (e.g. https://api.deepseek.com) or connection.baseUrlEnvVar.",
+        );
+      }
+      if (providerConfig === null) {
+        errors.push(
+          "provider 'deepseek_official' requires connection.providerConfig (id, displayName, wireApi='responses', envKey, requiresOpenAiAuth=false).",
+        );
+      }
+    }
+    if (providerConfig !== null) {
+      if (toolKind !== "codex_cli" || protocol !== "openai_responses_compatible") {
+        errors.push(
+          "connection.providerConfig is only supported for codex_cli with protocol 'openai_responses_compatible'.",
+        );
+      }
+      if (authType !== "api_key_env") {
+        errors.push("connection.providerConfig requires connection.authType='api_key_env'.");
+      }
+      if (baseUrl === null && baseUrlEnvVar === null) {
+        errors.push(
+          "connection.providerConfig requires connection.baseUrl or connection.baseUrlEnvVar.",
+        );
+      }
+    }
+    if (billingMode !== undefined) {
+      if (billingMode === "subscription_quota" && authType !== "account_session_home_env") {
+        errors.push(
+          "connection.billingMode='subscription_quota' requires connection.authType='account_session_home_env'.",
+        );
+      }
+      if (
+        authType === "account_session_home_env" &&
+        billingMode !== "subscription_quota"
+      ) {
+        errors.push(
+          "connection.authType='account_session_home_env' requires connection.billingMode='subscription_quota'.",
+        );
+      }
+      if (
+        (billingMode === "api_pay_as_you_go" || billingMode === "gateway_billed") &&
+        authType === "none"
+      ) {
+        errors.push(
+          `connection.billingMode='${billingMode}' cannot be combined with connection.authType='none'.`,
+        );
+      }
+      if (billingMode === "api_pay_as_you_go" && viaGateway) {
+        errors.push(
+          "connection.billingMode='api_pay_as_you_go' cannot be combined with viaGateway=true (use 'gateway_billed').",
+        );
+      }
     }
   }
 
@@ -678,6 +902,9 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
         ...(baseUrlEnvVar !== null ? { baseUrlEnvVar } : {}),
         authType,
         credentialEnvVar,
+        ...(sessionHomeEnvVar !== null ? { sessionHomeEnvVar } : {}),
+        ...(providerConfig !== null ? { providerConfig } : {}),
+        ...(billingMode !== undefined ? { billingMode } : {}),
         viaGateway,
         gatewayName,
         declaredUpstream,
@@ -773,11 +1000,264 @@ export function createDefaultMockProfile(overrides?: {
   };
 }
 
+export function resolveEffectiveBillingMode(connection: ConnectionConfig): BillingMode {
+  if (connection.billingMode !== undefined) {
+    return connection.billingMode;
+  }
+  if (connection.provider === "mock" || connection.protocol === "mock") {
+    return "not_applicable";
+  }
+  if (connection.authType === "account_session_home_env") {
+    return "subscription_quota";
+  }
+  if (connection.viaGateway) {
+    return "gateway_billed";
+  }
+  if (connection.authType === "api_key_env" || connection.authType === "auth_token_env") {
+    return "api_pay_as_you_go";
+  }
+  return "unknown";
+}
+
+function isSameOrSubPath(parentDir: string, candidatePath: string): boolean {
+  const rel = path.relative(parentDir, candidatePath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+async function safeRealpath(targetPath: string): Promise<string> {
+  try {
+    return await realpath(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
+async function findNearestGitRoot(startDir: string): Promise<string | null> {
+  let current = path.resolve(startDir);
+  while (true) {
+    try {
+      await stat(path.join(current, ".git"));
+      return await safeRealpath(current);
+    } catch {
+      // walk upward
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
+  }
+}
+
+/**
+ * Inspects a user-provided isolated session/auth home directory referenced via
+ * connection.sessionHomeEnvVar. Strictly rejects ~/.codex, ~/.claude, $HOME,
+ * repository directories, and non-owner-only permissions without ever reading
+ * credential files inside the directory.
+ */
+export async function inspectSessionHomeReference(
+  connection: ConnectionConfig,
+  envSource: NodeJS.ProcessEnv = process.env,
+): Promise<SessionHomePresenceCheck> {
+  if (connection.authType !== "account_session_home_env") {
+    return {
+      required: false,
+      envVarName: null,
+      present: true,
+      valid: true,
+      resolvedRealPath: null,
+      reason: null,
+    };
+  }
+  const envVarName = connection.sessionHomeEnvVar?.trim() ?? null;
+  if (envVarName === null || envVarName.length === 0) {
+    return {
+      required: true,
+      envVarName: null,
+      present: false,
+      valid: false,
+      resolvedRealPath: null,
+      reason: "connection.sessionHomeEnvVar is not configured for account_session_home_env.",
+    };
+  }
+  const raw = envSource[envVarName];
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (trimmed.length === 0) {
+    return {
+      required: true,
+      envVarName,
+      present: false,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Required isolated session home env var "${envVarName}" is not set or is empty.`,
+    };
+  }
+  if (trimmed.includes("\0") || !path.isAbsolute(trimmed)) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Isolated session home env var "${envVarName}" must contain a clean absolute directory path.`,
+    };
+  }
+  const segments = trimmed.split(/[\\/]+/);
+  if (segments.includes("..")) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Isolated session home env var "${envVarName}" must not contain '..' traversal segments.`,
+    };
+  }
+  const userHome = await safeRealpath(os.homedir());
+  const defaultCodexDir = await safeRealpath(path.join(os.homedir(), ".codex"));
+  const defaultClaudeDir = await safeRealpath(path.join(os.homedir(), ".claude"));
+  const rawNormalized = path.resolve(trimmed);
+  if (
+    isSameOrSubPath(defaultCodexDir, rawNormalized) ||
+    isSameOrSubPath(path.join(os.homedir(), ".codex"), rawNormalized)
+  ) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Refusing personal ~/.codex directory for "${envVarName}": SoloForge must never read, copy, or reuse personal ~/.codex credentials.`,
+    };
+  }
+  if (
+    isSameOrSubPath(defaultClaudeDir, rawNormalized) ||
+    isSameOrSubPath(path.join(os.homedir(), ".claude"), rawNormalized)
+  ) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Refusing personal ~/.claude directory for "${envVarName}".`,
+    };
+  }
+  let info: Awaited<ReturnType<typeof stat>>;
+  try {
+    info = await stat(trimmed);
+  } catch {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Isolated session home directory referenced by "${envVarName}" does not exist. Create a dedicated chmod 700 directory and authorize it explicitly (never point to ~/.codex).`,
+    };
+  }
+  if (!info.isDirectory()) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Path referenced by "${envVarName}" must be a directory.`,
+    };
+  }
+  const resolved = await safeRealpath(trimmed);
+  const parsedRoot = path.parse(resolved).root;
+  if (resolved === parsedRoot) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Path referenced by "${envVarName}" must not be the filesystem root.`,
+    };
+  }
+
+  const systemTmpDir = await safeRealpath(os.tmpdir());
+  const cwdReal = await safeRealpath(process.cwd());
+  const repoRoot = await findNearestGitRoot(cwdReal);
+
+  if (resolved === userHome) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Refusing to use $HOME itself as isolated session home ("${envVarName}"). Use a dedicated subdirectory such as ~/.soloforge-auth/codex-designer.`,
+    };
+  }
+  if (isSameOrSubPath(defaultCodexDir, resolved)) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Refusing personal ~/.codex directory for "${envVarName}": SoloForge must never read, copy, or reuse personal ~/.codex credentials.`,
+    };
+  }
+  if (isSameOrSubPath(defaultClaudeDir, resolved)) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Refusing personal ~/.claude directory for "${envVarName}".`,
+    };
+  }
+  if (resolved === systemTmpDir) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Refusing shared temp root for "${envVarName}". Use a dedicated owner-only (0700) directory.`,
+    };
+  }
+  if (isSameOrSubPath(cwdReal, resolved) || (repoRoot !== null && isSameOrSubPath(repoRoot, resolved))) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Refusing repository directory for "${envVarName}": isolated auth directories must live outside the source repository.`,
+    };
+  }
+  if (process.platform !== "win32" && (info.mode & 0o077) !== 0) {
+    return {
+      required: true,
+      envVarName,
+      present: true,
+      valid: false,
+      resolvedRealPath: null,
+      reason: `Isolated session home directory referenced by "${envVarName}" has overly permissive permissions (mode 0${(info.mode & 0o777).toString(8)}); run 'chmod 700' so only the owner can access it.`,
+    };
+  }
+  return {
+    required: true,
+    envVarName,
+    present: true,
+    valid: true,
+    resolvedRealPath: resolved,
+    reason: null,
+  };
+}
+
 export function inspectCredentialReference(
   connection: ConnectionConfig,
   envSource: NodeJS.ProcessEnv = process.env,
 ): CredentialPresenceCheck {
-  if (connection.authType === "none") {
+  if (connection.authType === "none" || connection.authType === "account_session_home_env") {
     return { required: false, envVarName: null, present: true, valid: true, reason: null };
   }
   const envVarName = connection.credentialEnvVar;
@@ -824,7 +1304,11 @@ export function resolveCredentialValueForIsolatedChild(
   connection: ConnectionConfig,
   envSource: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  if (connection.authType === "none" || connection.credentialEnvVar === null) {
+  if (
+    connection.authType === "none" ||
+    connection.authType === "account_session_home_env" ||
+    connection.credentialEnvVar === null
+  ) {
     return null;
   }
   const raw = envSource[connection.credentialEnvVar];
@@ -873,7 +1357,11 @@ export function inspectEndpointReference(
   const hasExplicitBaseUrl = connection.baseUrl !== null;
   const hasExplicitBaseUrlEnvVar =
     connection.baseUrlEnvVar !== undefined && connection.baseUrlEnvVar !== null;
-  const required = connection.viaGateway || hasExplicitBaseUrl || hasExplicitBaseUrlEnvVar;
+  const hasCustomProvider =
+    connection.provider === "deepseek_official" ||
+    (connection.providerConfig !== undefined && connection.providerConfig !== null);
+  const required =
+    connection.viaGateway || hasCustomProvider || hasExplicitBaseUrl || hasExplicitBaseUrlEnvVar;
   if (connection.baseUrl !== null) {
     const trimmed = connection.baseUrl.trim();
     const validUrl = isSafeHttpUrl(trimmed);
@@ -1054,9 +1542,31 @@ export function collectRuntimeSensitiveValues(
     }
   }
 
-  // 2. Runtime custom/private gateway URLs (both literal baseUrl and baseUrlEnvVar value)
+  // 2. Runtime custom/private gateway URLs (both literal baseUrl and baseUrlEnvVar value;
+  // skip redacting bare official public API origins when viaGateway=false and no credentials/query exist)
   if (connection.baseUrl !== null) {
-    addUrlVariants(connection.baseUrl);
+    let isBareOfficialPublicEndpoint = false;
+    if (!connection.viaGateway) {
+      try {
+        const parsed = new URL(connection.baseUrl.trim());
+        const host = parsed.hostname.toLowerCase();
+        if (
+          (host === "api.deepseek.com" ||
+            host === "api.openai.com" ||
+            host === "api.anthropic.com") &&
+          parsed.username.length === 0 &&
+          parsed.password.length === 0 &&
+          parsed.search.length === 0
+        ) {
+          isBareOfficialPublicEndpoint = true;
+        }
+      } catch {
+        isBareOfficialPublicEndpoint = false;
+      }
+    }
+    if (!isBareOfficialPublicEndpoint) {
+      addUrlVariants(connection.baseUrl);
+    }
   }
   const baseUrlEnvName = connection.baseUrlEnvVar?.trim() ?? null;
   if (baseUrlEnvName !== null && baseUrlEnvName.length > 0) {

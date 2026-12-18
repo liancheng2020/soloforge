@@ -1,12 +1,12 @@
-# SoloForge（V01-A / V01-B / V01-C1 执行适配器、离线预检与独立审查）
+# SoloForge（V01-A / V01-B / V01-C1 / V01-C2 多角色协作、离线预检与独立审查）
 
-当前仓库已完成 **V01-A**、**V01-B1**、**V01-B2** 并实现了 **V01-C1**：在保留离线固定样例（`removeEmptyTags`）、`MockAdapter` 与 `ClaudeCodeAdapter`（开发者执行者）的基础上，新增第二个独立执行适配器 **`CodexCliAdapter`**（只读代码审查者）、**跨模型独立性核验**（`crossModelIndependence`）与 **独立只读审查编排器**（`reviewRunner`，报告 Schema `v01-c.1`，同时兼容重读 `v01-a.1`、`v01-b.1` 与 `v01-b.2` 运行报告）。
+当前仓库已完成 **V01-A**、**V01-B1**、**V01-B2**、**V01-C1**，并完成 **V01-C2 第一阶段（真实多角色联调准备、离线预检与自动化验证）**：在保留离线固定样例（`removeEmptyTags`）、`MockAdapter`、`ClaudeCodeAdapter`（Developer）与角色解耦的 `CodexCliAdapter`（Designer / Reviewer）的基础上，新增 **Designer → Developer → 程序化验证 → Reviewer 共同验收依据绑定**、**多角色协作编排器与统一台账报告**（`collabRunner`，报告 Schema `v01-c.2`）以及 **多角色离线预检与调用前披露计划**（`collab --preflight --disclosure`，Schema `v01-c.2-plan`），同时兼容重读 `v01-a.1`、`v01-b.1`、`v01-b.2` 与 `v01-c.1` 历史报告。
 
 > **明确边界：**
-> - V01-C1 开发与测试阶段仅执行**离线预检**与**本地 Fake Claude/Codex CLI 自动化验证**，**默认关闭真实 AI CLI 执行**（需配置 `policy.allowRealExecution=true`、`policy.allowSendRepoContent=true` 及 CLI 显式 `--allow-real-execution` 授权）；零真实付费模型调用。
-> - 不接受真实仓库路径（`run` 与 `review` 传入 `--repo` 均直接阻塞拒绝）；仅在一次性临时目录创建只含虚构数据的样例副本。
-> - 不包含 V01-C2、四角色完整流转、Web 工作台、SQLite、飞书通知或 Git 推送；不修改用户全局 `~/.claude` 或 `~/.codex` 配置。
-> - 差异扫描、审查前后只读快照校验、越界路径校验、符号链接逃逸检查与独立 CLI 配置目录（`HOME` / `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `XDG_*`）用于守住样例边界，**不能替代操作系统级进程/文件系统/网络沙箱隔离**。
+> - V01-C2 第一阶段仅执行**离线预检（real CLI `--version`/`--help`）**与**本地 Fake Claude/Codex CLI 自动化验证**，**默认关闭真实 AI CLI 执行**（需所有非 mock 角色配置 `policy.allowRealExecution=true`、`policy.allowSendRepoContent=true` 及 CLI 显式 `--allow-real-execution` 授权）；在人工批准调用计划前零真实付费模型调用。
+> - 不接受真实仓库路径（`run`、`design`、`review`、`collab` 传入 `--repo` 均直接阻塞拒绝）；仅在一次性临时目录创建只含虚构数据的样例副本。
+> - 不进入 V02，不包含完整任务调度状态机、Web 工作台、SQLite 数据库、飞书通知或 Git 自动推送；不读取个人凭据，不修改用户全局 `~/.claude` 或 `~/.codex` 配置。
+> - 差异扫描、只读前后快照校验、越界路径校验、符号链接逃逸检查与按角色独立隔离的 CLI 配置目录（`HOME` / `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `XDG_*`）及 Codex `--no-daemon` 用于守住样例与会话边界，**不能替代操作系统级进程/文件系统/网络沙箱隔离**。
 
 ## 运行环境与工具链
 
@@ -28,32 +28,41 @@ npm ci
 # 2. TypeScript 严格类型检查（完全离线）
 npm run typecheck
 
-# 3. 编译并运行全部自动化测试（V01-A 25 项 + V01-B1 17 项 + V01-B2 12 项 + V01-C1 23 项，共 77 项，完全离线）
+# 3. 编译并运行全部自动化测试（V01-A 25 项 + V01-B1 17 项 + V01-B2 12 项 + V01-C1 23 项 + V01-C2 10 项，共 87 项，完全离线）
 npm test
 
 # 4. 运行固定样例离线演示（完全离线，在临时目录执行）
 npm run demo
 
-# 5. 运行 Claude Code CLI / Codex CLI 离线预检（支持 Designer / Developer / Reviewer；零模型调用、零费用、不打印密钥）
+# 5. 运行单角色与多角色离线预检与调用前披露（零模型调用、零费用、不打印密钥）
 npm run preflight -- --config docs/examples/v01b1-execution-config.example.json
-npm run preflight -- --config docs/examples/v01c1-codex-designer-config.example.json
-npm run preflight -- --config docs/examples/v01c1-codex-reviewer-config.example.json
-npm run preflight -- --config docs/examples/v01c1-codex-reviewer-config.example.json --json
-
-# 5b. 运行 V01-B2 离线预检并输出真实执行前披露清单（展示即将发送的虚构样例、模型、权限、超时与费用边界；零模型调用）
+npm run preflight -- --config docs/examples/v01c2-codex-designer-chatgpt-config.example.json
+npm run preflight -- --config docs/examples/v01c2-codex-reviewer-deepseek-config.example.json
 npm run preflight -- --config docs/examples/v01b2-real-execution-config.example.json --disclosure
+npm run soloforge -- collab \
+  --designer-config docs/examples/v01c2-codex-designer-chatgpt-config.example.json \
+  --developer-config docs/examples/v01b2-real-execution-config.example.json \
+  --reviewer-config docs/examples/v01c2-codex-reviewer-deepseek-config.example.json \
+  --preflight --disclosure
 
-# 6. 查看历史运行/设计/审查列表与重新读取报告（支持 runId、designId、reviewId 或报告 JSON 路径；审查报告可加 --check-freshness 校验当前可复用性）
+# 6. 查看历史运行/设计/审查/协作列表与重新读取报告（支持 runId、designId、reviewId、collabId 或报告 JSON 路径）
 npm run soloforge -- list
 npm run soloforge -- report <runId>
 npm run soloforge -- report <runId>/report.json --json
 npm run soloforge -- report <reviewId> --check-freshness
 npm run soloforge -- report docs/examples/v01c1-sanitized-design-report.example.json
 npm run soloforge -- report docs/examples/v01c1-sanitized-review-report.example.json
+npm run soloforge -- report docs/examples/v01c2-sanitized-collab-report.example.json
 
-# 7. 运行只读产品设计与独立只读代码审查（默认关闭真实执行；未双授权时 fail-closed 直接阻塞，零子进程启动）
+# 7. 运行只读产品设计、绑定冻结设计的开发、独立只读审查或多角色协作（默认关闭真实执行；未双授权时 fail-closed 直接阻塞，零子进程启动）
 npm run soloforge -- design --config docs/examples/v01c1-codex-designer-config.example.json
+npm run soloforge -- run --config docs/examples/v01b2-real-execution-config.example.json --design-report <designId>
 npm run soloforge -- review --developer-report <runId> --config docs/examples/v01c1-codex-reviewer-config.example.json [--design-report <designId>] --independence-policy strict_cross_model
+npm run soloforge -- collab \
+  --designer-config docs/examples/v01c1-codex-designer-config.example.json \
+  --developer-config docs/examples/v01b2-real-execution-config.example.json \
+  --reviewer-config docs/examples/v01c1-codex-reviewer-config.example.json \
+  --independence-policy strict_cross_model
 ```
 
 每次运行都会在 `--evidence-dir`（默认 `.soloforge/runs`，已被 `.gitignore` 忽略，不入 Git）下的 `<runId>/` 目录独立落盘 `report.json`、`workspace.diff`、`actor.stdout.log`、`actor.stderr.log`、`baseline-verifier.json`、`candidate-verifier.json`（V01-B1 额外落盘 `clean-replay-verifier.json`），多次运行互不覆盖。报告内仅记录相对 `--evidence-dir` 的安全路径（如 `<runId>/workspace.diff`），避免暴露宿主机目录名中的敏感信息并拒绝路径穿越；`report` 命令可直接重读 CLI 输出的 `<runId>/report.json`，同时兼容重读 `v01-a.1` 与历史 `v01-b.1` 报告（历史 `v01-b.1` 缺失来源与隔离元数据时自动标记为 `legacy_unverified`，绝不推断为真实模型调用或真实费用）。
@@ -114,9 +123,12 @@ npm run soloforge -- review --developer-report <runId> --config docs/examples/v0
 
 ## 配置与脱敏报告示例
 
-- V01-C1 Codex 产品设计者配置模板（默认关闭真实执行、强制只读 `plan` / `[Read]`）：[docs/examples/v01c1-codex-designer-config.example.json](docs/examples/v01c1-codex-designer-config.example.json)
+- V01-C2 Codex 产品设计者配置模板（`gpt-6.3-astra` + 独立 `CODEX_HOME` ChatGPT 会员授权、`subscription_quota`、只读 `plan` / `[Read]`、默认关闭真实执行）：[docs/examples/v01c2-codex-designer-chatgpt-config.example.json](docs/examples/v01c2-codex-designer-chatgpt-config.example.json)
+- V01-C2 Codex 独立审查者配置模板（DeepSeek 官方 Responses API `https://api.deepseek.com` + `deepseek-flash` + `DEEPSEEK_API_KEY`、`api_pay_as_you_go`、只读 `plan` / `[Read]`、默认关闭真实执行）：[docs/examples/v01c2-codex-reviewer-deepseek-config.example.json](docs/examples/v01c2-codex-reviewer-deepseek-config.example.json)
+- V01-C2 脱敏多角色协作报告示例（`v01-c.2`）：[docs/examples/v01c2-sanitized-collab-report.example.json](docs/examples/v01c2-sanitized-collab-report.example.json)
+- V01-C1 Codex 产品设计者配置模板（API Key 版，默认关闭真实执行、强制只读 `plan` / `[Read]`）：[docs/examples/v01c1-codex-designer-config.example.json](docs/examples/v01c1-codex-designer-config.example.json)
 - V01-C1 脱敏产品设计报告示例（`v01-c.1`）：[docs/examples/v01c1-sanitized-design-report.example.json](docs/examples/v01c1-sanitized-design-report.example.json)
-- V01-C1 Codex 独立审查者配置模板（默认关闭真实执行、强制只读 `plan` / `[Read]`）：[docs/examples/v01c1-codex-reviewer-config.example.json](docs/examples/v01c1-codex-reviewer-config.example.json)
+- V01-C1 Codex 独立审查者配置模板（API Key 版，默认关闭真实执行、强制只读 `plan` / `[Read]`）：[docs/examples/v01c1-codex-reviewer-config.example.json](docs/examples/v01c1-codex-reviewer-config.example.json)
 - V01-C1 脱敏独立审查报告示例（`v01-c.1`）：[docs/examples/v01c1-sanitized-review-report.example.json](docs/examples/v01c1-sanitized-review-report.example.json)
 - V01-B2 真实接入配置模板（默认关闭真实执行，通过 `baseUrlEnvVar` / `credentialEnvVar` 注入）：[docs/examples/v01b2-real-execution-config.example.json](docs/examples/v01b2-real-execution-config.example.json)
 - V01-B1 执行配置示例：[docs/examples/v01b1-execution-config.example.json](docs/examples/v01b1-execution-config.example.json)
@@ -125,25 +137,27 @@ npm run soloforge -- review --developer-report <runId> --config docs/examples/v0
 
 ## 目录结构
 
-- `src/cli.ts`：CLI 入口（`demo` / `preflight` / `design` / `run` / `review` / `report` / `list`）
+- `src/cli.ts`：CLI 入口（`demo` / `preflight` / `design` / `run` / `review` / `collab` / `report` / `list`）
 - `src/rolePermissions.ts`：工具无关的角色权限矩阵（Designer 只读、Developer 候选工作区、Tester 独立验证区未实现拒绝、Reviewer 只读）
-- `src/executionConfig.ts`：独立的 Role / CLI / Connection / Model / Execution Policy 配置模型与严格校验
+- `src/executionConfig.ts`：工具 / 认证方式 / 服务商 / 模型 / 执行策略解耦配置模型与严格校验（含独立 `account_session_home_env` 边界检查、第三方 Responses API `providerConfig` 与 `billingMode` 计费口径区分）
 - `src/adapter.ts`：最小执行适配器抽象接口（`ExecutionAdapter`、离线预检与统一输入输出模型）
 - `src/adapterCommon.ts`：跨 CLI 共享受信任路径校验、二进制指纹绑定、版本解析、规范模型家族与上游模型核验逻辑
 - `src/mockAdapter.ts`：离线确定性测试替身适配器（封装 `src/mockActor.ts`；只读角色默认执行 `no_change` 且拒绝可写场景，保留显式越权反例测试钩子）
 - `src/claudeCodeAdapter.ts`：Claude Code CLI 离线预检与隔离执行适配器（不硬编码路径/密钥/模型，不使用跳过权限参数）
-- `src/codexCliAdapter.ts`：角色解耦的 Codex CLI 离线预检与隔离执行适配器（支持 Designer / Reviewer 独立配置、会话与 `--output-schema`）
-- `src/designRunner.ts`：只读产品设计编排器（需求/指引/代码基线分析、`needs_clarification` / 未决问题阻断、编号验收标准强校验、统一模型身份校验与前后只读快照校验）
+- `src/codexCliAdapter.ts`：角色解耦的 Codex CLI 离线预检与隔离执行适配器（同时支持独立 `CODEX_HOME` 账号会员授权与第三方官方 Responses API 受控 `config.toml` + `--strict-config`、`--no-daemon` 与 `--output-schema`）
+- `src/designRunner.ts`：只读产品设计编排器（需求/指引/代码基线分析、OpenAI 严格 JSON Schema 兼容、`needs_clarification` / 未决问题阻断、编号验收标准强校验、统一模型身份校验与前后只读快照校验）
 - `src/crossModelIndependence.ts`：跨模型独立性核验引擎（区分工具/会话/模型/规范家族，严禁未知时自动降级）
-- `src/reviewRunner.ts`：独立只读审查编排器（冻结需求与强制 1 对 1 编号验收项、候选补丁与逐条测试证据绑定、上游阻断状态继承与交付资格分离、信息与会话隔离、前后只读快照校验、`v2-canonical-json` 候选指纹与可复用性校验）
-- `src/runner.ts`：适配器无关开发编排器（授权门禁、离线预检、单写入锁、隔离配置目录、基线/候选/干净副本复现验证、报告落盘与重读）
+- `src/reviewRunner.ts`：独立只读审查编排器（自动继承或严格核验 Developer 绑定的冻结需求与 1 对 1 编号验收项、候选补丁与逐条测试证据绑定、上游阻断状态继承与交付资格分离、信息与会话隔离、前后只读快照校验、`v2-canonical-json` 候选指纹与可复用性校验）
+- `src/collabRunner.ts`：V01-C2 多角色协作编排器与多角色离线预检披露（串联 Designer → Developer + 程序化验证 → Reviewer，禁止跨角色共用独立 `CODEX_HOME`，按会员额度与 API 计费分开统计）
+- `src/runner.ts`：适配器无关开发编排器（支持消费冻结 Designer 报告并落盘 `frozenDesignId` / `frozenAcceptanceCriteria`、授权门禁、离线预检、单写入锁、隔离配置目录、基线/候选/干净副本复现验证、报告落盘与重读）
 - `src/fixture.ts`：一次性临时目录样例生成器与真实仓库路径拒绝校验
 - `src/processExecutor.ts`：受控子进程执行器（`shell: false`、最小环境变量、输出字节上限、进程组超时/取消回收与退出确认）
 - `src/writerLock.ts`：单写入者锁与未确认退出重跑阻塞机制
 - `src/workspaceDiff.ts`：运行前后快照、差异生成、越界/符号链接检查与干净副本受控补丁复现
 - `src/independentAssertions.ts` / `src/verifier.ts`：位于工作区外的独立断言与外部验证器（基线 / 候选 / 干净副本）
-- `src/redaction.ts`：日志、文本响应、开发/审查报告敏感信息脱敏与安全相对证据路径解析/历史报告归一化
-- `src/types.ts`：严格类型定义、独立可信任务约束核验及 `v01-a.1`/`v01-b.1`/`v01-b.2`/`v01-c.1` 报告校验
+- `src/redaction.ts`：日志、文本响应、开发/设计/审查/协作报告敏感信息脱敏与安全相对证据路径解析/历史报告归一化
+- `src/types.ts`：严格类型定义、独立可信任务约束核验及 `v01-a.1`/`v01-b.1`/`v01-b.2`/`v01-c.1`/`v01-c.2` 报告校验
 - `test/v01a.test.ts`：V01-A 全部 25 项离线自动化测试
 - `test/fakeClaudeCli.ts` / `test/v01b1.test.ts` / `test/v01b2.test.ts`：本地 Fake Claude CLI 替身与 V01-B1/B2 全部离线自动化测试
 - `test/fakeCodexCli.ts` / `test/v01c1.test.ts`：本地 Fake Codex CLI 替身与 V01-C1 全部 23 项离线自动化测试（含角色权限矩阵、产品设计、独立只读审查、9 类反例及独立评审回归测试）
+- `test/v01c2.test.ts`：V01-C2 多角色协作、共同验收依据、双认证（ChatGPT 会员隔离 `CODEX_HOME` + DeepSeek 官方 Responses API）、跨模型独立性区分、会员/API 计费分离、失败阻断、超时取消与 CLI 全部 10 项离线自动化测试

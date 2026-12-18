@@ -13,6 +13,7 @@ import {
 import { readDesignReport } from "./designRunner.js";
 import {
   collectRuntimeSensitiveValues,
+  resolveEffectiveBillingMode,
   type ExecutionProfile,
 } from "./executionConfig.js";
 import {
@@ -596,6 +597,7 @@ function buildDeveloperParticipantSummary(developerReport: RunReport): RoleParti
     budgetCapUsd: null,
     hardCapEnforced: false,
   };
+  const effectiveCost = developerReport.cost ?? defaultCost;
   return {
     role: "developer",
     runId: developerReport.runId,
@@ -605,10 +607,11 @@ function buildDeveloperParticipantSummary(developerReport: RunReport): RoleParti
     isAi: developerReport.isAi,
     connectionName: developerReport.connectionName ?? null,
     connectionProvider: developerReport.connectionProvider ?? null,
+    ...(effectiveCost.billingMode !== undefined ? { billingMode: effectiveCost.billingMode } : {}),
     model,
     canonicalModelFamily: resolveParticipantCanonicalFamily(model),
     usage: developerReport.usage ?? defaultUsage,
-    cost: developerReport.cost ?? defaultCost,
+    cost: effectiveCost,
     durationMs: developerReport.durationMs,
   };
 }
@@ -1383,6 +1386,8 @@ async function runIndependentReviewInternal(
     };
   };
 
+  let frozenDesignMismatchError: string | null = null;
+
   if (options.designReport !== undefined) {
     inspectDesignForReview(options.designReport);
   } else if (options.designReportPath !== undefined && options.designReportPath.trim().length > 0) {
@@ -1401,6 +1406,52 @@ async function runIndependentReviewInternal(
       frozenRequirementError = criteriaCheck.reason;
     } else {
       resolvedFrozenRequirement = options.frozenRequirement;
+    }
+  } else if (
+    developerReport.frozenRequirementSummary !== undefined &&
+    developerReport.frozenAcceptanceCriteria !== undefined
+  ) {
+    frozenDesignId = developerReport.frozenDesignId ?? null;
+    const criteriaCheck = validateFrozenCriteriaList(developerReport.frozenAcceptanceCriteria);
+    if (!criteriaCheck.ok) {
+      frozenRequirementError = criteriaCheck.reason;
+    } else {
+      resolvedFrozenRequirement = {
+        ...(developerReport.frozenDesignId !== undefined
+          ? { designId: developerReport.frozenDesignId }
+          : {}),
+        requirementSummary: developerReport.frozenRequirementSummary,
+        acceptanceCriteria: developerReport.frozenAcceptanceCriteria,
+      };
+    }
+  }
+
+  // Enforce shared Designer acceptance basis consistency between Developer and Reviewer.
+  if (
+    frozenRequirementError === null &&
+    resolvedFrozenRequirement !== null &&
+    developerReport.frozenRequirementSummary !== undefined &&
+    developerReport.frozenAcceptanceCriteria !== undefined
+  ) {
+    const devDesignId = developerReport.frozenDesignId ?? null;
+    const revDesignId = resolvedFrozenRequirement.designId ?? null;
+    if (devDesignId !== null && revDesignId !== null && devDesignId !== revDesignId) {
+      frozenDesignMismatchError = `Developer run "${developerReport.runId}" was bound to frozen design "${devDesignId}", which does not match reviewer frozen design "${revDesignId}".`;
+    } else {
+      const normalizeCriteria = (list: readonly NumberedAcceptanceCriterion[]) =>
+        list.map((c) => ({
+          id: c.id.trim(),
+          description: c.description.trim(),
+          verificationMethod: c.verificationMethod !== undefined ? c.verificationMethod.trim() : null,
+        }));
+      if (
+        developerReport.frozenRequirementSummary.trim() !==
+          resolvedFrozenRequirement.requirementSummary.trim() ||
+        canonicalJsonStringify(normalizeCriteria(developerReport.frozenAcceptanceCriteria)) !==
+          canonicalJsonStringify(normalizeCriteria(resolvedFrozenRequirement.acceptanceCriteria))
+      ) {
+        frozenDesignMismatchError = `Developer run "${developerReport.runId}" frozen requirement or numbered acceptance criteria do not match the frozen specification supplied to Reviewer.`;
+      }
     }
   }
 
@@ -1444,11 +1495,13 @@ async function runIndependentReviewInternal(
     totalTokens: null,
     source: reviewerExecutionMode === "mock" ? "not_applicable" : "unknown",
   };
+  const reviewerBillingMode = resolveEffectiveBillingMode(reviewerProfile.connection);
   let reviewerCost: CostSummary = {
     totalUsd: null,
     currency: "USD",
     source: reviewerExecutionMode === "mock" ? "not_applicable" : "unknown",
     costBasis: reviewerExecutionMode === "mock" ? "not_applicable" : "unknown",
+    billingMode: reviewerBillingMode,
     cliReportedUsd: null,
     budgetCapUsd: reviewerProfile.policy.maxBudgetUsd,
     hardCapEnforced: false,
@@ -1479,21 +1532,29 @@ async function runIndependentReviewInternal(
   await mkdir(reviewDir, { recursive: true });
   const reportPath = path.join(reviewDir, "report.json");
 
-  const buildReviewerParticipant = (durationMs: number): RoleParticipantSummary => ({
-    role: "reviewer",
-    runId: reviewId,
-    adapterName: adapter.name,
-    cliVersion: reviewerCliVersion,
-    executionMode: reviewerExecutionMode,
-    isAi: reviewerIsAi,
-    connectionName: reviewerProfile.connection.name,
-    connectionProvider: reviewerProfile.connection.provider,
-    model: reviewerModel,
-    canonicalModelFamily: resolveParticipantCanonicalFamily(reviewerModel),
-    usage: reviewerUsage,
-    cost: reviewerCost,
-    durationMs,
-  });
+  const buildReviewerParticipant = (durationMs: number): RoleParticipantSummary => {
+    const effectiveReviewerCost: CostSummary =
+      reviewerCost.billingMode !== undefined
+        ? reviewerCost
+        : { ...reviewerCost, billingMode: reviewerBillingMode };
+    return {
+      role: "reviewer",
+      runId: reviewId,
+      adapterName: adapter.name,
+      cliVersion: reviewerCliVersion,
+      executionMode: reviewerExecutionMode,
+      isAi: reviewerIsAi,
+      connectionName: reviewerProfile.connection.name,
+      connectionProvider: reviewerProfile.connection.provider,
+      authType: reviewerProfile.connection.authType,
+      billingMode: effectiveReviewerCost.billingMode ?? reviewerBillingMode,
+      model: reviewerModel,
+      canonicalModelFamily: resolveParticipantCanonicalFamily(reviewerModel),
+      usage: reviewerUsage,
+      cost: effectiveReviewerCost,
+      durationMs,
+    };
+  };
 
   const finalizeReport = async (): Promise<CrossReviewReport> => {
     const finishedAt = new Date().toISOString();
@@ -1590,6 +1651,15 @@ async function runIndependentReviewInternal(
     failureCode = "design_not_ready";
     sanitizedError = frozenRequirementError;
     orchestratorDecision = `Blocked: ${frozenRequirementError}`;
+    return finalizeReport();
+  }
+
+  // 2c. Reject mismatch between Developer's bound frozen design and Reviewer's frozen design.
+  if (frozenDesignMismatchError !== null) {
+    status = "failed";
+    failureCode = "candidate_evidence_mismatch";
+    sanitizedError = frozenDesignMismatchError;
+    orchestratorDecision = `Failed: ${frozenDesignMismatchError}`;
     return finalizeReport();
   }
 

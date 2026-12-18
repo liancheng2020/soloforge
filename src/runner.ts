@@ -16,6 +16,7 @@ import {
   createDefaultMockProfile,
   inspectCredentialReference,
   inspectEndpointReference,
+  resolveEffectiveBillingMode,
   type ExecutionProfile,
 } from "./executionConfig.js";
 import {
@@ -34,12 +35,15 @@ import {
   redactText,
   redactUnknown,
   resolveEvidencePath,
+  sanitizeDesignReport,
   sanitizePreflightResult,
   sanitizeRunReport,
   sanitizeThrownError,
   toRelativeEvidencePath,
 } from "./redaction.js";
 import {
+  isDesignReport,
+  isNumberedAcceptanceCriterion,
   isRunReport,
   isSafeRelativePosixPath,
   SAFE_RUN_ID_PATTERN,
@@ -49,12 +53,14 @@ import {
   type AssertionRunResult,
   type CandidateArtifactSummary,
   type CostSummary,
+  type DesignReport,
   type EvidencePaths,
   type ExecutionMode,
   type FailureCode,
   type IsolationReportSummary,
   type MockScenario,
   type ModelVerificationSummary,
+  type NumberedAcceptanceCriterion,
   type ProcessExecutionSummary,
   type RunReport,
   type RunReportValidationConstraints,
@@ -112,11 +118,22 @@ export interface InternalTestHooks {
   readonly afterCandidateVerify?: () => void | Promise<void>;
 }
 
+export interface DeveloperFrozenRequirementInput {
+  readonly designId?: string | null;
+  readonly requirementSummary: string;
+  readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
+  readonly nonGoals?: readonly string[];
+  readonly modificationScope?: readonly string[];
+}
+
 export interface AgentRunOptions {
   readonly profile: ExecutionProfile;
   readonly evidenceBaseDir?: string;
   readonly repoPath?: string;
   readonly mockScenario?: MockScenario;
+  readonly designReportPath?: string;
+  readonly designReport?: DesignReport;
+  readonly frozenRequirement?: DeveloperFrozenRequirementInput;
   readonly signal?: AbortSignal;
   readonly simulateZeroTests?: boolean;
   /**
@@ -317,6 +334,12 @@ export interface RealExecutionDisclosure {
     readonly authType: ExecutionProfile["connection"]["authType"];
     readonly credentialEnvVar: string | null;
     readonly credentialPresent: boolean;
+    readonly sessionHomeEnvVar: string | null;
+    readonly sessionHomePresent: boolean;
+    readonly sessionHomeValid: boolean;
+    readonly customProviderId: string | null;
+    readonly customProviderEnvKey: string | null;
+    readonly billingMode: ReturnType<typeof resolveEffectiveBillingMode>;
   };
   readonly model: {
     readonly requestedModel: string;
@@ -364,8 +387,17 @@ export function buildRealExecutionDisclosure(
   const runtimeSecrets = collectRuntimeSensitiveValues(profile.connection, envSource);
   const endpointCheck = inspectEndpointReference(profile.connection, envSource);
   const credentialCheck = inspectCredentialReference(profile.connection, envSource);
+  const sessionHomeCheck = preflight.sessionHomeCheck;
+  const billingMode = resolveEffectiveBillingMode(profile.connection);
+  const customProvider = profile.connection.providerConfig ?? null;
   const endpointReady =
     !endpointCheck.required || (endpointCheck.present && endpointCheck.validUrl);
+  const billingRiskNotice =
+    billingMode === "subscription_quota"
+      ? "Consumes ChatGPT/account subscription quota via an isolated user-authorized CODEX_HOME (not billed as API USD; cost.totalUsd is recorded as null with costBasis=subscription_included)."
+      : billingMode === "api_pay_as_you_go"
+        ? "Billed directly as pay-as-you-go official API usage. A single CLI launch may trigger multiple upstream API requests and does not guarantee a hard spending cap; unknown costs are recorded as null rather than zero."
+        : "A single CLI launch may trigger multiple upstream API requests. Third-party compatible gateways may not strictly enforce --max-budget-usd as a hard spending cap; unknown gateway costs are recorded as unknown rather than zero.";
   return {
     role: profile.role,
     tool: {
@@ -398,6 +430,12 @@ export function buildRealExecutionDisclosure(
       authType: profile.connection.authType,
       credentialEnvVar: credentialCheck.envVarName,
       credentialPresent: credentialCheck.present,
+      sessionHomeEnvVar: profile.connection.sessionHomeEnvVar ?? null,
+      sessionHomePresent: sessionHomeCheck?.present ?? false,
+      sessionHomeValid: sessionHomeCheck?.valid ?? false,
+      customProviderId: customProvider?.id ?? null,
+      customProviderEnvKey: customProvider?.envKey ?? null,
+      billingMode,
     },
     model: {
       requestedModel: redactText(profile.model.requestedModel, runtimeSecrets),
@@ -427,8 +465,7 @@ export function buildRealExecutionDisclosure(
       autoRetryEnabled: false,
       maxBudgetUsd: profile.policy.maxBudgetUsd,
       hardBudgetCapEnforced: false,
-      billingRiskNotice:
-        "A single CLI launch may trigger multiple upstream API requests. Third-party compatible gateways may not strictly enforce --max-budget-usd as a hard spending cap; unknown gateway costs are recorded as unknown rather than zero.",
+      billingRiskNotice,
     },
     authorization: {
       preflightStatus: preflight.status,
@@ -498,10 +535,221 @@ interface InternalExecutionParams {
   readonly evidenceBaseDir: string;
   readonly repoPath?: string;
   readonly mockScenario?: MockScenario;
+  readonly designReportPath?: string;
+  readonly designReport?: DesignReport;
+  readonly frozenRequirement?: DeveloperFrozenRequirementInput;
   readonly signal?: AbortSignal;
   readonly simulateZeroTests?: boolean;
   readonly explicitRealExecutionAuthorized: boolean;
   readonly hooks?: AgentInternalTestHooks;
+}
+
+interface ResolvedDeveloperFrozenDesign {
+  readonly designId: string | null;
+  readonly requirementSummary: string;
+  readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
+  readonly nonGoals: readonly string[];
+  readonly modificationScope: readonly string[];
+}
+
+function resolveDesignReportPathForDeveloper(designIdOrPath: string, evidenceBaseDir: string): string {
+  const trimmed = designIdOrPath.trim();
+  if (SAFE_RUN_ID_PATTERN.test(trimmed)) {
+    return path.join(path.resolve(evidenceBaseDir), trimmed, "report.json");
+  }
+  if (trimmed.endsWith(".json")) {
+    if (isSafeRelativePosixPath(trimmed)) {
+      const segments = trimmed.split("/");
+      const idSegment = segments[0];
+      if (
+        segments.length === 2 &&
+        idSegment !== undefined &&
+        SAFE_RUN_ID_PATTERN.test(idSegment) &&
+        segments[1] === "report.json"
+      ) {
+        return resolveEvidencePath(evidenceBaseDir, trimmed);
+      }
+    }
+    if (trimmed.startsWith("design-") && (trimmed.includes("..") || trimmed.includes("\\"))) {
+      throw new Error(`Unsafe design report path rejected: ${redactText(trimmed)}`);
+    }
+    return path.resolve(trimmed);
+  }
+  throw new Error(`Invalid design report reference format: ${redactText(trimmed)}`);
+}
+
+function validateNumberedCriteriaForDeveloper(
+  criteria: readonly NumberedAcceptanceCriterion[],
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (criteria.length === 0) {
+    return {
+      ok: false,
+      reason: "Frozen design must include at least one numbered acceptance criterion (AC-1..AC-N).",
+    };
+  }
+  const seen = new Set<string>();
+  for (const item of criteria) {
+    const rawId = item.id;
+    if (!isNumberedAcceptanceCriterion(item)) {
+      return {
+        ok: false,
+        reason: `Invalid numbered acceptance criterion "${String(rawId)}"; expected AC-N format with non-empty description.`,
+      };
+    }
+    const norm = item.id.trim().toUpperCase();
+    if (seen.has(norm)) {
+      return {
+        ok: false,
+        reason: `Duplicate numbered acceptance criterion ID "${item.id.trim()}" in frozen design.`,
+      };
+    }
+    seen.add(norm);
+  }
+  return { ok: true };
+}
+
+async function resolveDeveloperFrozenDesign(
+  params: Pick<InternalExecutionParams, "designReport" | "designReportPath" | "frozenRequirement">,
+  evidenceBaseDir: string,
+): Promise<
+  | { readonly ok: true; readonly frozen: ResolvedDeveloperFrozenDesign | null }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const inspectReadyDesign = (
+    report: DesignReport,
+  ): { readonly ok: true; readonly frozen: ResolvedDeveloperFrozenDesign } | { readonly ok: false; readonly reason: string } => {
+    if (
+      !isDesignReport(report) ||
+      report.status !== "passed" ||
+      report.designReadiness !== "ready" ||
+      report.design === null ||
+      report.design.status !== "ready"
+    ) {
+      return {
+        ok: false,
+        reason: `Design report "${report.designId}" is not ready for developer implementation (status=${report.status}, readiness=${report.designReadiness}); requires status=passed, designReadiness=ready, zero openQuestions, and valid numbered acceptanceCriteria.`,
+      };
+    }
+    if (report.design.openQuestions.length > 0) {
+      return {
+        ok: false,
+        reason: `Design report "${report.designId}" still has ${String(report.design.openQuestions.length)} unresolved open question(s) requiring user decision; refusing to start developer.`,
+      };
+    }
+    const criteriaCheck = validateNumberedCriteriaForDeveloper(report.design.acceptanceCriteria);
+    if (!criteriaCheck.ok) {
+      return {
+        ok: false,
+        reason: `Design report "${report.designId}" has invalid acceptance criteria: ${criteriaCheck.reason}`,
+      };
+    }
+    return {
+      ok: true,
+      frozen: {
+        designId: report.designId,
+        requirementSummary: report.design.requirementSummary,
+        acceptanceCriteria: report.design.acceptanceCriteria,
+        nonGoals: report.design.nonGoals,
+        modificationScope: report.design.modificationScope,
+      },
+    };
+  };
+
+  if (params.designReport !== undefined) {
+    return inspectReadyDesign(params.designReport);
+  }
+  if (params.designReportPath !== undefined && params.designReportPath.trim().length > 0) {
+    let raw: string;
+    try {
+      const absPath = resolveDesignReportPathForDeveloper(params.designReportPath, evidenceBaseDir);
+      raw = await readFile(absPath, "utf8");
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        reason: `Failed to read frozen design report "${redactText(params.designReportPath)}": ${redactText(msg)}`,
+      };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {
+        ok: false,
+        reason: `Frozen design report "${redactText(params.designReportPath)}" is not valid JSON.`,
+      };
+    }
+    if (!isDesignReport(parsed)) {
+      return {
+        ok: false,
+        reason: `File "${redactText(params.designReportPath)}" is not a valid SoloForge v01-c.1 DesignReport.`,
+      };
+    }
+    return inspectReadyDesign(sanitizeDesignReport(parsed));
+  }
+  if (params.frozenRequirement !== undefined) {
+    if (params.frozenRequirement.requirementSummary.trim().length === 0) {
+      return {
+        ok: false,
+        reason: "Frozen requirement input must include a non-empty requirementSummary.",
+      };
+    }
+    const criteriaCheck = validateNumberedCriteriaForDeveloper(
+      params.frozenRequirement.acceptanceCriteria,
+    );
+    if (!criteriaCheck.ok) {
+      return { ok: false, reason: criteriaCheck.reason };
+    }
+    return {
+      ok: true,
+      frozen: {
+        designId: params.frozenRequirement.designId ?? null,
+        requirementSummary: params.frozenRequirement.requirementSummary.trim(),
+        acceptanceCriteria: params.frozenRequirement.acceptanceCriteria,
+        nonGoals: params.frozenRequirement.nonGoals ?? [],
+        modificationScope: params.frozenRequirement.modificationScope ?? [],
+      },
+    };
+  }
+  return { ok: true, frozen: null };
+}
+
+function buildDeveloperTaskPrompt(
+  baseTaskDescription: string,
+  allowedPaths: readonly string[],
+  frozenDesign: ResolvedDeveloperFrozenDesign | null,
+): string {
+  if (frozenDesign === null) {
+    return baseTaskDescription;
+  }
+  const criteriaLines = frozenDesign.acceptanceCriteria.map((criterion) => {
+    const methodSuffix =
+      criterion.verificationMethod !== undefined && criterion.verificationMethod.trim().length > 0
+        ? ` (verification: ${criterion.verificationMethod.trim()})`
+        : "";
+    return `- [${criterion.id.trim()}] ${criterion.description.trim()}${methodSuffix}`;
+  });
+  const nonGoalLines =
+    frozenDesign.nonGoals.length > 0
+      ? ["", "## Non-Goals (Do NOT Do)", ...frozenDesign.nonGoals.map((item) => `- ${item}`)]
+      : [];
+  return [
+    "You are SoloForge's Developer working inside an isolated disposable fixture workspace.",
+    "Implement the frozen product specification below. Do NOT modify any file outside the approved paths.",
+    "",
+    ...(frozenDesign.designId !== null ? [`Frozen Design ID: ${frozenDesign.designId}`] : []),
+    "## Frozen Requirement Summary",
+    frozenDesign.requirementSummary,
+    "",
+    "## Numbered Acceptance Criteria (Shared with Independent Reviewer)",
+    ...criteriaLines,
+    ...nonGoalLines,
+    "",
+    "## Approved Editable Paths (Strictly Enforced)",
+    ...allowedPaths.map((p) => `- ${p}`),
+    "",
+    "After editing, briefly summarize your change in plain text.",
+  ].join("\n");
 }
 
 async function executeManagedRun(params: InternalExecutionParams): Promise<RunReport> {
@@ -569,6 +817,7 @@ async function executeManagedRunInner(
   let cleanReplayAssertions: AssertionRunResult | null = null;
   let changes: WorkspaceDiffSummary | null = null;
   const candidateArtifactState: { value: CandidateArtifactSummary | null } = { value: null };
+  let resolvedFrozenDesign: ResolvedDeveloperFrozenDesign | null = null;
 
   // V01-B1 telemetry & verification state
   let adapterSummary: AdapterSummary = {
@@ -687,6 +936,15 @@ async function executeManagedRunInner(
             textResponse,
             permissionDenials: [...permissionDenials],
             cleanReplayAssertions,
+            ...(resolvedFrozenDesign !== null
+              ? {
+                  ...(resolvedFrozenDesign.designId !== null
+                    ? { frozenDesignId: resolvedFrozenDesign.designId }
+                    : {}),
+                  frozenRequirementSummary: resolvedFrozenDesign.requirementSummary,
+                  frozenAcceptanceCriteria: resolvedFrozenDesign.acceptanceCriteria,
+                }
+              : {}),
           }
         : {}),
     };
@@ -708,6 +966,13 @@ async function executeManagedRunInner(
   if (!rolePolicyCheck.ok) {
     return finalize("blocked", rolePolicyCheck.failureCode, rolePolicyCheck.message);
   }
+
+  // Boundary check 1c (V01-C2): validate optional frozen Designer output before launching developer.
+  const frozenDesignCheck = await resolveDeveloperFrozenDesign(params, evidenceBaseDir);
+  if (!frozenDesignCheck.ok) {
+    return finalize("blocked", "design_not_ready", frozenDesignCheck.reason);
+  }
+  resolvedFrozenDesign = frozenDesignCheck.frozen;
 
   // Boundary check 2: explicit dual authorization gate for external CLI execution.
   // Both profile.policy.allowRealExecution=true AND explicitRealExecutionAuthorized=true are required.
@@ -942,11 +1207,17 @@ async function executeManagedRunInner(
           }
         : undefined;
 
+    const developerTaskPrompt = buildDeveloperTaskPrompt(
+      fixture.taskDescription,
+      fixture.allowedPaths,
+      resolvedFrozenDesign,
+    );
+
     const adapterOutput = await adapter.execute({
       runId,
       workspaceDir: fixture.rootDir,
       isolatedConfigDir,
-      taskPrompt: fixture.taskDescription,
+      taskPrompt: developerTaskPrompt,
       allowedPaths: fixture.allowedPaths,
       profile,
       explicitRealExecutionAuthorized: params.explicitRealExecutionAuthorized,
@@ -1454,6 +1725,13 @@ export async function runAgentTask(options: AgentRunOptions): Promise<RunReport>
     evidenceBaseDir: options.evidenceBaseDir ?? getDefaultEvidenceBaseDir(),
     ...(options.repoPath !== undefined ? { repoPath: options.repoPath } : {}),
     ...(options.mockScenario !== undefined ? { mockScenario: options.mockScenario } : {}),
+    ...(options.designReportPath !== undefined
+      ? { designReportPath: options.designReportPath }
+      : {}),
+    ...(options.designReport !== undefined ? { designReport: options.designReport } : {}),
+    ...(options.frozenRequirement !== undefined
+      ? { frozenRequirement: options.frozenRequirement }
+      : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.simulateZeroTests !== undefined
       ? { simulateZeroTests: options.simulateZeroTests }
@@ -1475,6 +1753,13 @@ export async function runAgentTaskForTest(
     evidenceBaseDir: options.evidenceBaseDir ?? getDefaultEvidenceBaseDir(),
     ...(options.repoPath !== undefined ? { repoPath: options.repoPath } : {}),
     ...(options.mockScenario !== undefined ? { mockScenario: options.mockScenario } : {}),
+    ...(options.designReportPath !== undefined
+      ? { designReportPath: options.designReportPath }
+      : {}),
+    ...(options.designReport !== undefined ? { designReport: options.designReport } : {}),
+    ...(options.frozenRequirement !== undefined
+      ? { frozenRequirement: options.frozenRequirement }
+      : {}),
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.simulateZeroTests !== undefined
       ? { simulateZeroTests: options.simulateZeroTests }

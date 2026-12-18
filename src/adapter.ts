@@ -1,4 +1,8 @@
-import type { CredentialPresenceCheck, ExecutionProfile } from "./executionConfig.js";
+import type {
+  CredentialPresenceCheck,
+  ExecutionProfile,
+  SessionHomePresenceCheck,
+} from "./executionConfig.js";
 import type { ProcessExecutionResult } from "./processExecutor.js";
 import type {
   ActorProtocolOutput,
@@ -89,6 +93,7 @@ export interface AdapterPreflightResult {
   readonly cliVersion: string | null;
   readonly capabilities: AdapterPreflightCapabilities;
   readonly credentialCheck: CredentialPresenceCheck;
+  readonly sessionHomeCheck?: SessionHomePresenceCheck;
   readonly isolationAssessment: IsolationAssessment;
   readonly unconfirmedExit: UnconfirmedExitDetails | null;
   readonly issues: readonly PreflightIssue[];
@@ -116,7 +121,7 @@ export interface AdapterInternalHooks {
   readonly confirmExitProbe?: (pid: number) => Promise<boolean>;
   readonly preflightConfirmExitProbe?: (
     pid: number,
-    stage: "version" | "help" | "exec_help",
+    stage: "version" | "help" | "exec_help" | "login_status" | "doctor",
   ) => Promise<boolean>;
   readonly fakeCliInvocation?: {
     readonly executable: string;

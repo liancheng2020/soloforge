@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type {
@@ -34,10 +34,13 @@ import {
   DEFAULT_CODEX_CLI_MIN_VERSION,
   inspectCredentialReference,
   inspectEndpointReference,
+  inspectSessionHomeReference,
   resolveBaseUrlForIsolatedChild,
   resolveCredentialValueForIsolatedChild,
+  resolveEffectiveBillingMode,
   TRUSTED_CODEX_BASENAME_PATTERN,
   TRUSTED_CODEX_CLI_NAME,
+  type CustomResponsesProviderConfig,
   type ExecutionProfile,
 } from "./executionConfig.js";
 import { executeProcess, type ProcessExecutionOptions } from "./processExecutor.js";
@@ -45,6 +48,7 @@ import { redactText } from "./redaction.js";
 import { validateRoleExecutionPolicy } from "./rolePermissions.js";
 import {
   isRecord,
+  type BillingMode,
   type CostBasis,
   type CostSummary,
   type ExecutionMode,
@@ -145,6 +149,24 @@ function readModelString(record: Record<string, unknown>): string | null {
   return null;
 }
 
+export function buildControlledProviderConfigToml(
+  providerConfig: CustomResponsesProviderConfig,
+  baseUrl: string,
+): string {
+  return [
+    'cli_auth_credentials_store = "file"',
+    `model_provider = ${JSON.stringify(providerConfig.id)}`,
+    "",
+    `[model_providers.${providerConfig.id}]`,
+    `name = ${JSON.stringify(providerConfig.displayName)}`,
+    `base_url = ${JSON.stringify(baseUrl)}`,
+    `env_key = ${JSON.stringify(providerConfig.envKey)}`,
+    `wire_api = ${JSON.stringify(providerConfig.wireApi)}`,
+    "requires_openai_auth = false",
+    "",
+  ].join("\n");
+}
+
 export function parseCodexJsonlOutput(
   rawStdout: string,
   cliLaunchCount: number,
@@ -152,6 +174,7 @@ export function parseCodexJsonlOutput(
   executionMode: "fake_cli" | "real_cli" = "real_cli",
   options?: {
     readonly viaGateway?: boolean;
+    readonly billingMode?: BillingMode;
     readonly lastMessageFallback?: string | null;
   },
 ): ParsedCodexJsonlResult | null {
@@ -354,10 +377,16 @@ export function parseCodexJsonlOutput(
       (inputTokens !== null && inputTokens > 0) ||
       (outputTokens !== null && outputTokens > 0));
 
+  const billingMode = options?.billingMode;
   let costTotalUsd: number | null = reportedCostUsd;
   let costSource: UsageDataSource = "unknown";
   let costBasis: CostBasis = "unknown";
-  if (reportedCostUsd !== null) {
+  if (billingMode === "subscription_quota") {
+    // Membership subscription quota consumption is never reported as USD API spend.
+    costTotalUsd = null;
+    costSource = executionMode === "fake_cli" ? "simulated_fake_cli" : "subscription_quota";
+    costBasis = "subscription_included";
+  } else if (reportedCostUsd !== null) {
     if (executionMode === "fake_cli") {
       costSource = "simulated_fake_cli";
       costBasis = "simulated";
@@ -412,6 +441,7 @@ export function parseCodexJsonlOutput(
       currency: "USD",
       source: costSource,
       costBasis,
+      ...(billingMode !== undefined ? { billingMode } : {}),
       cliReportedUsd: reportedCostUsd,
       budgetCapUsd,
       hardCapEnforced: false,
@@ -464,7 +494,8 @@ function buildCodexIsolationAssessment(
 
 function buildCodexIsolatedEnv(
   profile: ExecutionProfile,
-  isolatedConfigDir: string,
+  runTempDir: string,
+  codexHomeDir: string,
   envSource: NodeJS.ProcessEnv,
   resolvedBaseUrl: string | null,
   resolvedCredential: string | null,
@@ -477,20 +508,30 @@ function buildCodexIsolatedEnv(
       env[key] = val;
     }
   }
-  env["HOME"] = isolatedConfigDir;
-  env["CODEX_HOME"] = isolatedConfigDir;
-  env["XDG_CONFIG_HOME"] = path.join(isolatedConfigDir, "xdg-config");
-  env["XDG_CACHE_HOME"] = path.join(isolatedConfigDir, "xdg-cache");
+  env["HOME"] = runTempDir;
+  env["CODEX_HOME"] = codexHomeDir;
+  env["XDG_CONFIG_HOME"] = path.join(runTempDir, "xdg-config");
+  env["XDG_CACHE_HOME"] = path.join(runTempDir, "xdg-cache");
   env["NO_COLOR"] = "1";
 
-  if (resolvedBaseUrl !== null) {
-    env["OPENAI_BASE_URL"] = resolvedBaseUrl;
-  }
-  if (resolvedCredential !== null) {
-    if (profile.connection.authType === "api_key_env") {
-      env["OPENAI_API_KEY"] = resolvedCredential;
-    } else if (profile.connection.authType === "auth_token_env") {
-      env["CODEX_ACCESS_TOKEN"] = resolvedCredential;
+  const customProvider = profile.connection.providerConfig ?? null;
+  if (profile.connection.authType === "account_session_home_env") {
+    // Subscription auth uses only the user-authorized isolated CODEX_HOME; never inject API keys.
+  } else if (customProvider !== null) {
+    // Custom Responses API provider (e.g. DeepSeek): inject ONLY the provider's dedicated envKey.
+    if (resolvedCredential !== null) {
+      env[customProvider.envKey] = resolvedCredential;
+    }
+  } else {
+    if (resolvedBaseUrl !== null) {
+      env["OPENAI_BASE_URL"] = resolvedBaseUrl;
+    }
+    if (resolvedCredential !== null) {
+      if (profile.connection.authType === "api_key_env") {
+        env["OPENAI_API_KEY"] = resolvedCredential;
+      } else if (profile.connection.authType === "auth_token_env") {
+        env["CODEX_ACCESS_TOKEN"] = resolvedCredential;
+      }
     }
   }
   if (extraEnv !== undefined) {
@@ -517,6 +558,9 @@ export class CodexCliAdapter implements ExecutionAdapter {
       options?.confirmExitTimeoutMs ?? profile.policy.confirmExitTimeoutMs;
     const signal = options?.signal;
     const credentialCheck = inspectCredentialReference(profile.connection, envSource);
+    const sessionHomeCheck = await inspectSessionHomeReference(profile.connection, envSource);
+    const customProvider = profile.connection.providerConfig ?? null;
+    const runtimeSecrets = collectRuntimeSensitiveValues(profile.connection, envSource);
     const issues: PreflightIssue[] = [];
 
     const capabilities: {
@@ -872,14 +916,32 @@ export class CodexCliAdapter implements ExecutionAdapter {
       const missingIsoFlags = REQUIRED_CODEX_EXEC_ISOLATION_FLAGS.filter(
         (flag) => !hasFlag(execHelpText, flag),
       );
-      if (missingIsoFlags.length === 0) {
+      const hasStrictConfigFlag =
+        hasFlag(execHelpText, "--strict-config") || hasFlag(topHelpText, "--strict-config");
+      if (missingIsoFlags.length === 0 && (customProvider === null || hasStrictConfigFlag)) {
         capabilities.isolationFlags = "verified";
-        enforcedFlags.push(
-          ...REQUIRED_CODEX_EXEC_ISOLATION_FLAGS.filter((flag) => flag !== "--sandbox"),
-        );
+        if (customProvider !== null) {
+          enforcedFlags.push(
+            ...REQUIRED_CODEX_EXEC_ISOLATION_FLAGS.filter(
+              (flag) => flag !== "--sandbox" && flag !== "--ignore-user-config",
+            ),
+            "--strict-config",
+          );
+        } else {
+          enforcedFlags.push(
+            ...REQUIRED_CODEX_EXEC_ISOLATION_FLAGS.filter((flag) => flag !== "--sandbox"),
+          );
+        }
+        if (hasFlag(topHelpText, "--no-daemon")) {
+          enforcedFlags.push("--no-daemon");
+        }
       } else {
         capabilities.isolationFlags = "unsupported";
-        const msg = `Codex CLI exec is missing required isolation flags: ${missingIsoFlags.join(", ")}.`;
+        const missingAll = [
+          ...missingIsoFlags,
+          ...(customProvider !== null && !hasStrictConfigFlag ? ["--strict-config"] : []),
+        ];
+        const msg = `Codex CLI exec is missing required isolation flags: ${missingAll.join(", ")}.`;
         issues.push({
           code: "missing_isolation_flags",
           severity: "error",
@@ -889,7 +951,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
       }
     }
 
-    // 5. Connection protocol, endpoint, and credential checks (presence & syntax only).
+    // 5. Connection protocol, endpoint, credential, and isolated session home checks.
     if (profile.connection.protocol !== "openai_responses_compatible") {
       issues.push({
         code: "unsupported_connection_protocol",
@@ -905,8 +967,10 @@ export class CodexCliAdapter implements ExecutionAdapter {
         severity: "error",
         message:
           endpointCheck.envVarName !== null
-            ? `Gateway connection requires endpoint env var "${endpointCheck.envVarName}", which is currently unset or empty.`
-            : "Gateway connection requires connection.baseUrl or connection.baseUrlEnvVar.",
+            ? `Connection requires endpoint env var "${endpointCheck.envVarName}", which is currently unset or empty.`
+            : customProvider !== null
+              ? `Custom provider "${customProvider.displayName}" requires connection.baseUrl or connection.baseUrlEnvVar.`
+              : "Gateway connection requires connection.baseUrl or connection.baseUrlEnvVar.",
       });
     } else if (endpointCheck.present && !endpointCheck.validUrl) {
       issues.push({
@@ -935,6 +999,81 @@ export class CodexCliAdapter implements ExecutionAdapter {
       });
     }
 
+    if (sessionHomeCheck.required) {
+      if (!sessionHomeCheck.present) {
+        issues.push({
+          code: "missing_session_home_env",
+          severity: "error",
+          message:
+            sessionHomeCheck.reason ??
+            `Required isolated session home env var "${sessionHomeCheck.envVarName ?? "(unset)"}" is not set or empty.`,
+        });
+      } else if (!sessionHomeCheck.valid || sessionHomeCheck.resolvedRealPath === null) {
+        issues.push({
+          code: "invalid_session_home",
+          severity: "error",
+          message:
+            sessionHomeCheck.reason ??
+            `Configured isolated session home env var "${sessionHomeCheck.envVarName ?? "(unset)"}" failed isolation boundary checks.`,
+        });
+      } else if (versionSupported) {
+        // Offline login-state probe via `codex login status` without ever reading auth.json.
+        const probeTempHome = await mkdtemp(path.join(os.tmpdir(), "soloforge-codex-auth-probe-"));
+        try {
+          const loginProbeEnv: Record<string, string> = {
+            ...baseProbeEnv,
+            HOME: probeTempHome,
+            CODEX_HOME: sessionHomeCheck.resolvedRealPath,
+            XDG_CONFIG_HOME: path.join(probeTempHome, "xdg-config"),
+            XDG_CACHE_HOME: path.join(probeTempHome, "xdg-cache"),
+          };
+          for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "TMPDIR"] as const) {
+            const val = envSource[key] ?? process.env[key];
+            if (typeof val === "string" && val.length > 0) {
+              loginProbeEnv[key] = val;
+            }
+          }
+          const loginStatusExec = await executeProcess({
+            executable: resolution.executable,
+            args: [...resolution.prefixArgs, "login", "status"],
+            cwd: os.tmpdir(),
+            env: loginProbeEnv,
+            timeoutMs,
+            killGraceMs,
+            confirmExitTimeoutMs,
+            maxOutputBytes: 32 * 1024,
+            ...(signal !== undefined ? { signal } : {}),
+            ...(preflightProbe !== undefined
+              ? { confirmExitProbe: (pid: number) => preflightProbe(pid, "login_status") }
+              : {}),
+          });
+          if (!loginStatusExec.summary.exitConfirmed) {
+            return makeUnconfirmedPreflight(
+              loginStatusExec.summary.pid,
+              "Offline preflight (login status)",
+              cliVersion,
+            );
+          }
+          if (loginStatusExec.summary.cancelled || signal?.aborted) {
+            return makeCancelledPreflight(resolution.verifiedPath, resolution.identity, cliVersion);
+          }
+          const statusOutput = redactText(
+            `${loginStatusExec.stdout}\n${loginStatusExec.stderr}`.trim(),
+            runtimeSecrets,
+          );
+          if (loginStatusExec.summary.exitCode !== 0 || /not logged in/i.test(statusOutput)) {
+            issues.push({
+              code: "account_session_not_logged_in",
+              severity: "error",
+              message: `Isolated Codex session home (${sessionHomeCheck.envVarName}) is not logged in. Authorize explicitly with: CODEX_HOME="<isolated-dir>" codex login -c cli_auth_credentials_store="file"`,
+            });
+          }
+        } finally {
+          await rm(probeTempHome, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
+
     const isolationAssessment = buildCodexIsolationAssessment(profile, enforcedFlags, cliGaps);
     if (profile.policy.isolationMode === "strict_isolated") {
       issues.push({
@@ -948,7 +1087,9 @@ export class CodexCliAdapter implements ExecutionAdapter {
     let status: PreflightStatus = "ready";
     if (!versionSupported) {
       status = "incompatible_version";
-    } else if (issues.some((i) => i.code === "isolation_unsupported")) {
+    } else if (
+      issues.some((i) => i.code === "isolation_unsupported" || i.code === "invalid_session_home")
+    ) {
       status = "blocked";
     } else if (
       capabilities.nonInteractivePrint !== "verified" ||
@@ -962,6 +1103,8 @@ export class CodexCliAdapter implements ExecutionAdapter {
         (i) =>
           i.code === "missing_credential_env" ||
           i.code === "invalid_credential_env" ||
+          i.code === "missing_session_home_env" ||
+          i.code === "account_session_not_logged_in" ||
           i.code === "missing_gateway_base_url" ||
           i.code === "invalid_gateway_base_url" ||
           i.code === "unsupported_connection_protocol",
@@ -979,6 +1122,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
       cliVersion,
       capabilities,
       credentialCheck,
+      ...(sessionHomeCheck.required ? { sessionHomeCheck } : {}),
       isolationAssessment,
       unconfirmedExit: null,
       issues,
@@ -1137,6 +1281,39 @@ export class CodexCliAdapter implements ExecutionAdapter {
       );
     }
     const resolvedCredential = resolveCredentialValueForIsolatedChild(profile.connection, envSource);
+    const sessionHomeCheck = await inspectSessionHomeReference(profile.connection, envSource);
+    if (sessionHomeCheck.required) {
+      if (!sessionHomeCheck.present || !sessionHomeCheck.valid || sessionHomeCheck.resolvedRealPath === null) {
+        return buildUnlaunchedResult(
+          "failed",
+          resolution.verifiedPath,
+          sessionHomeCheck.reason ??
+            `Isolated session home env var "${sessionHomeCheck.envVarName ?? "(unset)"}" failed validation.`,
+        );
+      }
+    }
+    const customProvider = profile.connection.providerConfig ?? null;
+    const billingMode = resolveEffectiveBillingMode(profile.connection);
+    if (customProvider !== null && resolvedBaseUrl === null) {
+      return buildUnlaunchedResult(
+        "failed",
+        resolution.verifiedPath,
+        `Custom provider "${customProvider.displayName}" requires a valid http/https baseUrl.`,
+      );
+    }
+
+    const codexHomeDir =
+      profile.connection.authType === "account_session_home_env"
+        ? sessionHomeCheck.resolvedRealPath!
+        : input.isolatedConfigDir;
+    if (customProvider !== null) {
+      const controlledConfigPath = path.join(codexHomeDir, "config.toml");
+      await writeFile(
+        controlledConfigPath,
+        buildControlledProviderConfigToml(customProvider, resolvedBaseUrl!),
+        "utf8",
+      );
+    }
 
     let schemaFilePath: string | null = null;
     if (input.outputSchema !== undefined) {
@@ -1145,12 +1322,19 @@ export class CodexCliAdapter implements ExecutionAdapter {
     }
     const lastMessagePath = path.join(input.isolatedConfigDir, "codex-last-message.txt");
 
-    // Verified local Codex CLI grammar: global `-a never` MUST precede `exec`.
+    const supportsNoDaemon =
+      input.preflightResult?.isolationAssessment.cliPermissionRestrictions.enforcedFlags.includes(
+        "--no-daemon",
+      ) === true;
+
+    // Verified local Codex CLI grammar: global `-a never` (and optional `--no-daemon`) MUST precede `exec`.
     const args: string[] = [
       ...resolution.prefixArgs,
       "-a",
       "never",
+      ...(supportsNoDaemon ? ["--no-daemon"] : []),
       "exec",
+      ...(customProvider !== null ? ["--strict-config"] : ["--ignore-user-config"]),
       "--model",
       profile.model.requestedModel,
       "--sandbox",
@@ -1161,7 +1345,6 @@ export class CodexCliAdapter implements ExecutionAdapter {
       "--color",
       "never",
       "--ephemeral",
-      "--ignore-user-config",
       "--ignore-rules",
       "--skip-git-repo-check",
       "--no-subagents",
@@ -1177,6 +1360,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
     const env = buildCodexIsolatedEnv(
       profile,
       input.isolatedConfigDir,
+      codexHomeDir,
       envSource,
       resolvedBaseUrl,
       resolvedCredential,
@@ -1232,6 +1416,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
       currency: "USD",
       source: "unknown",
       costBasis: "unknown",
+      billingMode,
       cliReportedUsd: null,
       budgetCapUsd: profile.policy.maxBudgetUsd,
       hardCapEnforced: false,
@@ -1329,6 +1514,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
       resolution.executionMode,
       {
         viaGateway: profile.connection.viaGateway,
+        billingMode,
         lastMessageFallback,
       },
     );
