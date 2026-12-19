@@ -13,6 +13,12 @@ export interface ProcessExecutionOptions {
   readonly maxOutputBytes?: number;
   readonly signal?: AbortSignal;
   /**
+   * Optional streaming chunk callbacks invoked for every raw chunk BEFORE log buffer
+   * truncation applies. Separates incremental stream parsing from bounded log storage.
+   */
+  readonly onStdoutChunk?: (chunk: Buffer, elapsedMs: number) => void;
+  readonly onStderrChunk?: (chunk: Buffer, elapsedMs: number) => void;
+  /**
    * Optional override used in tests to deterministically simulate an unconfirmed exit
    * without requiring an unkillable OS process.
    */
@@ -131,6 +137,7 @@ export async function executeProcess(
   const confirmExitTimeoutMs = options.confirmExitTimeoutMs ?? DEFAULT_CONFIRM_EXIT_TIMEOUT_MS;
 
   if (options.signal?.aborted) {
+    const durationMs = Math.max(0, Date.now() - startedAt);
     return {
       summary: {
         executable: options.executable,
@@ -141,8 +148,13 @@ export async function executeProcess(
         cancelled: true,
         exitConfirmed: true,
         outputTruncated: false,
-        durationMs: Date.now() - startedAt,
+        durationMs,
         spawnErrorCode: null,
+        stdoutBytes: 0,
+        stderrBytes: 0,
+        firstOutputMs: null,
+        lastOutputMs: null,
+        silentDurationMs: durationMs,
       },
       stdout: "",
       stderr: "Execution cancelled before process start.",
@@ -163,8 +175,12 @@ export async function executeProcess(
   const pid = child.pid ?? null;
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
-  let stdoutBytes = 0;
-  let stderrBytes = 0;
+  let bufferedStdoutBytes = 0;
+  let bufferedStderrBytes = 0;
+  let totalStdoutBytes = 0;
+  let totalStderrBytes = 0;
+  let firstOutputMs: number | null = null;
+  let lastOutputMs: number | null = null;
   let outputTruncated = false;
 
   let timedOut = false;
@@ -176,7 +192,7 @@ export async function executeProcess(
   let exitSignal: NodeJS.Signals | null = null;
 
   const appendChunk = (target: Buffer[], chunk: Buffer, isStdout: boolean): void => {
-    const currentBytes = isStdout ? stdoutBytes : stderrBytes;
+    const currentBytes = isStdout ? bufferedStdoutBytes : bufferedStderrBytes;
     const remaining = maxOutputBytes - currentBytes;
     if (remaining <= 0) {
       outputTruncated = true;
@@ -186,25 +202,57 @@ export async function executeProcess(
       target.push(chunk.subarray(0, remaining));
       outputTruncated = true;
       if (isStdout) {
-        stdoutBytes = maxOutputBytes;
+        bufferedStdoutBytes = maxOutputBytes;
       } else {
-        stderrBytes = maxOutputBytes;
+        bufferedStderrBytes = maxOutputBytes;
       }
       return;
     }
     target.push(chunk);
     if (isStdout) {
-      stdoutBytes += chunk.length;
+      bufferedStdoutBytes += chunk.length;
     } else {
-      stderrBytes += chunk.length;
+      bufferedStderrBytes += chunk.length;
     }
   };
 
-  child.stdout.on("data", (chunk: Buffer) => {
+  child.stdout.on("data", (rawChunk: Buffer | string) => {
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    if (chunk.length > 0) {
+      totalStdoutBytes += chunk.length;
+      if (firstOutputMs === null) {
+        firstOutputMs = elapsedMs;
+      }
+      lastOutputMs = elapsedMs;
+    }
     appendChunk(stdoutChunks, chunk, true);
+    if (options.onStdoutChunk !== undefined) {
+      try {
+        options.onStdoutChunk(chunk, elapsedMs);
+      } catch {
+        // Never let streaming observer faults interfere with subprocess lifecycle or reaping.
+      }
+    }
   });
-  child.stderr.on("data", (chunk: Buffer) => {
+  child.stderr.on("data", (rawChunk: Buffer | string) => {
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk, "utf8");
+    const elapsedMs = Math.max(0, Date.now() - startedAt);
+    if (chunk.length > 0) {
+      totalStderrBytes += chunk.length;
+      if (firstOutputMs === null) {
+        firstOutputMs = elapsedMs;
+      }
+      lastOutputMs = elapsedMs;
+    }
     appendChunk(stderrChunks, chunk, false);
+    if (options.onStderrChunk !== undefined) {
+      try {
+        options.onStderrChunk(chunk, elapsedMs);
+      } catch {
+        // Never let streaming observer faults interfere with subprocess lifecycle or reaping.
+      }
+    }
   });
 
   child.stdin.on("error", () => {
@@ -325,6 +373,11 @@ export async function executeProcess(
 
   const stdout = Buffer.concat(stdoutChunks).toString("utf8");
   const stderr = Buffer.concat(stderrChunks).toString("utf8");
+  const rawDurationMs = Math.max(0, Date.now() - startedAt);
+  const durationMs =
+    lastOutputMs !== null ? Math.max(rawDurationMs, lastOutputMs) : rawDurationMs;
+  const silentDurationMs =
+    lastOutputMs !== null ? Math.max(0, durationMs - lastOutputMs) : durationMs;
 
   return {
     summary: {
@@ -336,8 +389,13 @@ export async function executeProcess(
       cancelled,
       exitConfirmed,
       outputTruncated,
-      durationMs: Date.now() - startedAt,
+      durationMs,
       spawnErrorCode,
+      stdoutBytes: totalStdoutBytes,
+      stderrBytes: totalStderrBytes,
+      firstOutputMs,
+      lastOutputMs,
+      silentDurationMs,
     },
     stdout,
     stderr,

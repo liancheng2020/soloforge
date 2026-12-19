@@ -58,6 +58,7 @@ import {
   type CostSummary,
   type DesignReport,
   type EvidencePaths,
+  type ExecutionDiagnosticsSummary,
   type ExecutionMode,
   type FailureCode,
   type IsolationReportSummary,
@@ -796,6 +797,7 @@ async function executeManagedRunInner(
   const evidence: {
     runDir: string;
     reportPath: string;
+    actorPromptPath?: string | null;
     actorStdoutPath: string | null;
     actorStderrPath: string | null;
     diffPath: string | null;
@@ -805,6 +807,7 @@ async function executeManagedRunInner(
   } = {
     runDir: runId,
     reportPath: toRelativeEvidencePath(runId, "report.json"),
+    ...(params.mode === "v01b_adapter" ? { actorPromptPath: null } : {}),
     actorStdoutPath: null,
     actorStderrPath: null,
     diffPath: null,
@@ -819,6 +822,7 @@ async function executeManagedRunInner(
   let candidateAssertions: AssertionRunResult | null = null;
   let cleanReplayAssertions: AssertionRunResult | null = null;
   let changes: WorkspaceDiffSummary | null = null;
+  let executionDiagnostics: ExecutionDiagnosticsSummary | null = null;
   const candidateArtifactState: { value: CandidateArtifactSummary | null } = { value: null };
   let resolvedFrozenDesign: ResolvedDeveloperFrozenDesign | null = null;
 
@@ -940,6 +944,7 @@ async function executeManagedRunInner(
             textResponse,
             permissionDenials: [...permissionDenials],
             ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
+            ...(executionDiagnostics !== null ? { executionDiagnostics } : {}),
             cleanReplayAssertions,
             ...(resolvedFrozenDesign !== null
               ? {
@@ -1217,6 +1222,14 @@ async function executeManagedRunInner(
       fixture.allowedPaths,
       resolvedFrozenDesign,
     );
+    if (params.mode === "v01b_adapter") {
+      await writeEvidenceText(
+        path.join(runDir, "actor.prompt.txt"),
+        developerTaskPrompt,
+        runtimeSecrets,
+      );
+      evidence.actorPromptPath = toRelativeEvidencePath(runId, "actor.prompt.txt");
+    }
 
     const adapterOutput = await adapter.execute({
       runId,
@@ -1248,6 +1261,7 @@ async function executeManagedRunInner(
     textResponse = adapterOutput.textResponse;
     permissionDenials = adapterOutput.permissionDenials;
     warnings = adapterOutput.warnings ?? [];
+    executionDiagnostics = adapterOutput.diagnostics ?? null;
     stages.textResponseSucceeded = adapterOutput.textResponseSucceeded;
 
     const persistActorLogs = async (): Promise<void> => {

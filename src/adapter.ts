@@ -8,6 +8,7 @@ import type {
   ActorProtocolOutput,
   AdapterName,
   CostSummary,
+  ExecutionDiagnosticsSummary,
   ExecutionMode,
   IsolationEffectiveMode,
   MockScenario,
@@ -173,6 +174,7 @@ export interface AdapterExecutionOutput {
   readonly modelVerification: ModelVerificationSummary;
   readonly usage: UsageSummary;
   readonly cost: CostSummary;
+  readonly diagnostics?: ExecutionDiagnosticsSummary;
   readonly errorMessage: string | null;
 }
 

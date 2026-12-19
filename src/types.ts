@@ -277,6 +277,12 @@ export interface ProcessExecutionSummary {
   readonly outputTruncated: boolean;
   readonly durationMs: number;
   readonly spawnErrorCode: string | null;
+  // Optional V01-C2 execution I/O telemetry (omitted on historical reports)
+  readonly stdoutBytes?: number;
+  readonly stderrBytes?: number;
+  readonly firstOutputMs?: number | null;
+  readonly lastOutputMs?: number | null;
+  readonly silentDurationMs?: number;
 }
 
 export interface AssertionCaseResult {
@@ -314,12 +320,87 @@ export interface WorkspaceDiffSummary {
 export interface EvidencePaths {
   readonly runDir: string;
   readonly reportPath: string;
+  readonly actorPromptPath?: string | null;
   readonly actorStdoutPath: string | null;
   readonly actorStderrPath: string | null;
   readonly diffPath: string | null;
   readonly baselineVerifierPath: string | null;
   readonly candidateVerifierPath: string | null;
   readonly cleanReplayVerifierPath?: string | null;
+}
+
+export const STRUCTURED_OUTPUT_FORMATS = ["stream-json", "json", "text", "unknown"] as const;
+export type StructuredOutputFormat = (typeof STRUCTURED_OUTPUT_FORMATS)[number];
+
+export function isStructuredOutputFormat(value: unknown): value is StructuredOutputFormat {
+  return (
+    typeof value === "string" &&
+    (STRUCTURED_OUTPUT_FORMATS as readonly string[]).includes(value)
+  );
+}
+
+export const STRUCTURED_API_ERROR_SOURCES = [
+  "result",
+  "assistant",
+  "stream_event",
+  "api_retry",
+] as const;
+export type StructuredApiErrorSource = (typeof STRUCTURED_API_ERROR_SOURCES)[number];
+
+export function isStructuredApiErrorSource(value: unknown): value is StructuredApiErrorSource {
+  return (
+    typeof value === "string" &&
+    (STRUCTURED_API_ERROR_SOURCES as readonly string[]).includes(value)
+  );
+}
+
+export interface StructuredApiErrorSummary {
+  readonly httpStatus: number | null;
+  readonly errorType: string | null;
+  readonly errorCode: string | null;
+  readonly terminalReason: string | null;
+  readonly message: string;
+  readonly source: StructuredApiErrorSource;
+}
+
+export interface CliRetryDiagnosticsSummary {
+  readonly cliInternalRetryCount: number;
+  readonly cliInternalMaxRetries: number | null;
+  readonly cliInternalPlannedDelayMs: number;
+  readonly orchestratorRetryCount: number;
+  readonly lastRetryErrorStatus: number | null;
+  readonly lastRetryError: string | null;
+}
+
+export interface LaunchSummary {
+  readonly outputFormat: StructuredOutputFormat;
+  readonly cliFlags: readonly string[];
+  readonly envVarNames: readonly string[];
+}
+
+export interface ExecutionDiagnosticsSummary {
+  readonly outputFormat: StructuredOutputFormat;
+  readonly stdoutBytes: number;
+  readonly stderrBytes: number;
+  readonly firstOutputMs: number | null;
+  readonly lastOutputMs: number | null;
+  readonly silentDurationMs: number;
+  readonly logTruncated: boolean;
+  readonly eventCount: number;
+  readonly malformedEventCount: number;
+  readonly lastEventType: string | null;
+  readonly hasCliInitEvent: boolean;
+  readonly hasModelResponseEvent: boolean;
+  readonly firstCliInitMs: number | null;
+  readonly firstModelResponseMs: number | null;
+  readonly toolCallCount: number;
+  readonly toolNames: readonly string[];
+  readonly hasFinalResultEvent: boolean;
+  readonly streamIncomplete: boolean;
+  readonly launchSummary: LaunchSummary;
+  // Optional V01-C2 structured API error & retry observability (omitted on earlier reports)
+  readonly apiError?: StructuredApiErrorSummary | null;
+  readonly retrySummary?: CliRetryDiagnosticsSummary | null;
 }
 
 export interface AdapterSummary {
@@ -432,6 +513,8 @@ export interface RunReport {
   readonly frozenAcceptanceCriteria?: readonly NumberedAcceptanceCriterion[];
   // Optional non-fatal execution diagnostics (e.g., recovered transport reconnect warnings)
   readonly warnings?: readonly string[];
+  // Optional V01-C2 execution stream & timing observability summary (omitted on historical reports)
+  readonly executionDiagnostics?: ExecutionDiagnosticsSummary | null;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -592,6 +675,34 @@ function isProcessExecutionSummary(value: unknown): value is ProcessExecutionSum
     (pid !== null || exitCode !== null || signal !== null || timedOut || cancelled)
   ) {
     return false;
+  }
+  const stdoutBytes = value["stdoutBytes"];
+  const stderrBytes = value["stderrBytes"];
+  const firstOutputMs = value["firstOutputMs"];
+  const lastOutputMs = value["lastOutputMs"];
+  const silentDurationMs = value["silentDurationMs"];
+  if (stdoutBytes !== undefined && !isNonNegativeInteger(stdoutBytes)) {
+    return false;
+  }
+  if (stderrBytes !== undefined && !isNonNegativeInteger(stderrBytes)) {
+    return false;
+  }
+  if (firstOutputMs !== undefined && !isNullableNonNegativeFiniteNumber(firstOutputMs)) {
+    return false;
+  }
+  if (lastOutputMs !== undefined && !isNullableNonNegativeFiniteNumber(lastOutputMs)) {
+    return false;
+  }
+  if (silentDurationMs !== undefined && !isNonNegativeFiniteNumber(silentDurationMs)) {
+    return false;
+  }
+  if (firstOutputMs !== undefined && lastOutputMs !== undefined) {
+    if ((firstOutputMs === null) !== (lastOutputMs === null)) {
+      return false;
+    }
+    if (firstOutputMs !== null && lastOutputMs !== null && lastOutputMs < firstOutputMs) {
+      return false;
+    }
   }
   return true;
 }
@@ -794,6 +905,7 @@ function isEvidencePaths(value: unknown, runId: string): value is EvidencePaths 
     return false;
   }
   const reportPath = value["reportPath"];
+  const actorPromptPath = value["actorPromptPath"];
   const actorStdoutPath = value["actorStdoutPath"];
   const actorStderrPath = value["actorStderrPath"];
   const diffPath = value["diffPath"];
@@ -805,6 +917,7 @@ function isEvidencePaths(value: unknown, runId: string): value is EvidencePaths 
     value["runDir"] !== runId ||
     typeof reportPath !== "string" ||
     !isSafeEvidenceFilePath(runId, reportPath) ||
+    (actorPromptPath !== undefined && !isNullableSafeEvidenceFilePath(runId, actorPromptPath)) ||
     !isNullableSafeEvidenceFilePath(runId, actorStdoutPath) ||
     !isNullableSafeEvidenceFilePath(runId, actorStderrPath) ||
     !isNullableSafeEvidenceFilePath(runId, diffPath) ||
@@ -819,6 +932,7 @@ function isEvidencePaths(value: unknown, runId: string): value is EvidencePaths 
   // Prevent evidence path reuse/mixing (e.g., baseline and candidate verifier paths must be distinct).
   const nonNullPaths = [
     reportPath,
+    actorPromptPath ?? null,
     actorStdoutPath,
     actorStderrPath,
     diffPath,
@@ -827,6 +941,146 @@ function isEvidencePaths(value: unknown, runId: string): value is EvidencePaths 
     cleanReplayVerifierPath ?? null,
   ].filter((item): item is string => item !== null);
   return new Set(nonNullPaths).size === nonNullPaths.length;
+}
+
+export function isLaunchSummary(value: unknown): value is LaunchSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    isStructuredOutputFormat(value["outputFormat"]) &&
+    isStringArray(value["cliFlags"]) &&
+    isStringArray(value["envVarNames"])
+  );
+}
+
+function isNullableHttpStatusCode(value: unknown): value is number | null {
+  return value === null || (isNonNegativeInteger(value) && value >= 100 && value <= 599);
+}
+
+export function isStructuredApiErrorSummary(value: unknown): value is StructuredApiErrorSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  return (
+    isNullableHttpStatusCode(value["httpStatus"]) &&
+    isNullableNonEmptyString(value["errorType"]) &&
+    isNullableNonEmptyString(value["errorCode"]) &&
+    isNullableNonEmptyString(value["terminalReason"]) &&
+    isNonEmptyString(value["message"]) &&
+    isStructuredApiErrorSource(value["source"])
+  );
+}
+
+export function isCliRetryDiagnosticsSummary(value: unknown): value is CliRetryDiagnosticsSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const cliInternalRetryCount = value["cliInternalRetryCount"];
+  const cliInternalMaxRetries = value["cliInternalMaxRetries"];
+  const cliInternalPlannedDelayMs = value["cliInternalPlannedDelayMs"];
+  const orchestratorRetryCount = value["orchestratorRetryCount"];
+  const lastRetryErrorStatus = value["lastRetryErrorStatus"];
+  const lastRetryError = value["lastRetryError"];
+  if (
+    !isNonNegativeInteger(cliInternalRetryCount) ||
+    !isNullableNonNegativeInteger(cliInternalMaxRetries) ||
+    !isNonNegativeFiniteNumber(cliInternalPlannedDelayMs) ||
+    !isNonNegativeInteger(orchestratorRetryCount) ||
+    !isNullableHttpStatusCode(lastRetryErrorStatus) ||
+    !isNullableNonEmptyString(lastRetryError)
+  ) {
+    return false;
+  }
+  if (
+    cliInternalRetryCount === 0 &&
+    (cliInternalPlannedDelayMs !== 0 ||
+      cliInternalMaxRetries !== null ||
+      lastRetryErrorStatus !== null ||
+      lastRetryError !== null)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function isExecutionDiagnosticsSummary(
+  value: unknown,
+): value is ExecutionDiagnosticsSummary {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const outputFormat = value["outputFormat"];
+  const stdoutBytes = value["stdoutBytes"];
+  const stderrBytes = value["stderrBytes"];
+  const firstOutputMs = value["firstOutputMs"];
+  const lastOutputMs = value["lastOutputMs"];
+  const silentDurationMs = value["silentDurationMs"];
+  const logTruncated = value["logTruncated"];
+  const eventCount = value["eventCount"];
+  const malformedEventCount = value["malformedEventCount"];
+  const lastEventType = value["lastEventType"];
+  const hasCliInitEvent = value["hasCliInitEvent"];
+  const hasModelResponseEvent = value["hasModelResponseEvent"];
+  const firstCliInitMs = value["firstCliInitMs"];
+  const firstModelResponseMs = value["firstModelResponseMs"];
+  const toolCallCount = value["toolCallCount"];
+  const toolNames = value["toolNames"];
+  const hasFinalResultEvent = value["hasFinalResultEvent"];
+  const streamIncomplete = value["streamIncomplete"];
+  const launchSummary = value["launchSummary"];
+  const apiError = value["apiError"];
+  const retrySummary = value["retrySummary"];
+
+  if (
+    !isStructuredOutputFormat(outputFormat) ||
+    !isNonNegativeInteger(stdoutBytes) ||
+    !isNonNegativeInteger(stderrBytes) ||
+    !isNullableNonNegativeFiniteNumber(firstOutputMs) ||
+    !isNullableNonNegativeFiniteNumber(lastOutputMs) ||
+    !isNonNegativeFiniteNumber(silentDurationMs) ||
+    typeof logTruncated !== "boolean" ||
+    !isNonNegativeInteger(eventCount) ||
+    !isNonNegativeInteger(malformedEventCount) ||
+    !isNullableNonEmptyString(lastEventType) ||
+    typeof hasCliInitEvent !== "boolean" ||
+    typeof hasModelResponseEvent !== "boolean" ||
+    !isNullableNonNegativeFiniteNumber(firstCliInitMs) ||
+    !isNullableNonNegativeFiniteNumber(firstModelResponseMs) ||
+    !isNonNegativeInteger(toolCallCount) ||
+    !isStringArray(toolNames) ||
+    typeof hasFinalResultEvent !== "boolean" ||
+    typeof streamIncomplete !== "boolean" ||
+    !isLaunchSummary(launchSummary) ||
+    (apiError !== undefined && apiError !== null && !isStructuredApiErrorSummary(apiError)) ||
+    (retrySummary !== undefined &&
+      retrySummary !== null &&
+      !isCliRetryDiagnosticsSummary(retrySummary))
+  ) {
+    return false;
+  }
+  if ((firstOutputMs === null) !== (lastOutputMs === null)) {
+    return false;
+  }
+  if (firstOutputMs !== null && lastOutputMs !== null && lastOutputMs < firstOutputMs) {
+    return false;
+  }
+  if (hasCliInitEvent && firstCliInitMs === null) {
+    return false;
+  }
+  if (!hasCliInitEvent && firstCliInitMs !== null) {
+    return false;
+  }
+  if (hasModelResponseEvent && firstModelResponseMs === null) {
+    return false;
+  }
+  if (!hasModelResponseEvent && firstModelResponseMs !== null) {
+    return false;
+  }
+  if (toolCallCount === 0 && toolNames.length > 0) {
+    return false;
+  }
+  return true;
 }
 
 function isNullableNonNegativeInteger(value: unknown): value is number | null {
@@ -1170,6 +1424,14 @@ export function isRunReport(
   if (warnings !== undefined && !isStringArray(warnings)) {
     return false;
   }
+  const executionDiagnostics = value["executionDiagnostics"];
+  if (
+    executionDiagnostics !== undefined &&
+    executionDiagnostics !== null &&
+    !isExecutionDiagnosticsSummary(executionDiagnostics)
+  ) {
+    return false;
+  }
 
   if (isV01B) {
     if (
@@ -1447,7 +1709,13 @@ export function isRunReport(
           cleanReplayAssertions.exitCode !== 0 ||
           cleanReplayAssertions.signal !== null ||
           evidence.cleanReplayVerifierPath === undefined ||
-          evidence.cleanReplayVerifierPath === null
+          evidence.cleanReplayVerifierPath === null ||
+          (executionDiagnostics !== undefined &&
+            executionDiagnostics !== null &&
+            (executionDiagnostics.streamIncomplete ||
+              !executionDiagnostics.hasFinalResultEvent ||
+              (executionDiagnostics.apiError !== undefined &&
+                executionDiagnostics.apiError !== null)))
         ) {
           return false;
         }

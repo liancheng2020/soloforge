@@ -440,10 +440,43 @@ function formatHumanSummary(report: RunReport): string {
     }
   }
 
+  if (report.executionDiagnostics !== undefined && report.executionDiagnostics !== null) {
+    const diag = report.executionDiagnostics;
+    const toolsSummary =
+      diag.toolCallCount > 0 && diag.toolNames.length > 0
+        ? `${String(diag.toolCallCount)}(${diag.toolNames.join(",")})`
+        : String(diag.toolCallCount);
+    lines.push(
+      `Diagnostics:   format=${diag.outputFormat} stdout=${String(diag.stdoutBytes)}B stderr=${String(diag.stderrBytes)}B firstOut=${diag.firstOutputMs === null ? "none" : `${String(diag.firstOutputMs)}ms`} lastOut=${diag.lastOutputMs === null ? "none" : `${String(diag.lastOutputMs)}ms`} silent=${String(diag.silentDurationMs)}ms events=${String(diag.eventCount)} malformed=${String(diag.malformedEventCount)} lastEvent=${diag.lastEventType ?? "none"} cliInit=${String(diag.hasCliInitEvent)} modelResp=${String(diag.hasModelResponseEvent)} tools=${toolsSummary} finalResult=${String(diag.hasFinalResultEvent)} logTruncated=${String(diag.logTruncated)}`,
+    );
+    lines.push(
+      `Launch:        format=${diag.launchSummary.outputFormat} flags=[${diag.launchSummary.cliFlags.join(" ")}] envKeys=[${diag.launchSummary.envVarNames.join(", ")}]`,
+    );
+    if (diag.retrySummary !== undefined && diag.retrySummary !== null) {
+      const retries = diag.retrySummary;
+      const cliRetryCount =
+        retries.cliInternalMaxRetries !== null
+          ? `${String(retries.cliInternalRetryCount)}/${String(retries.cliInternalMaxRetries)}`
+          : String(retries.cliInternalRetryCount);
+      lines.push(
+        `Retries:       cliInternal=${cliRetryCount} plannedDelay=${String(retries.cliInternalPlannedDelayMs)}ms orchestrator=${String(retries.orchestratorRetryCount)} lastStatus=${retries.lastRetryErrorStatus === null ? "none" : String(retries.lastRetryErrorStatus)} lastError=${retries.lastRetryError ?? "none"}`,
+      );
+    }
+    if (diag.apiError !== undefined && diag.apiError !== null) {
+      const apiErr = diag.apiError;
+      lines.push(
+        `API Error:     status=${apiErr.httpStatus === null ? "none" : String(apiErr.httpStatus)} type=${apiErr.errorType ?? "none"} code=${apiErr.errorCode ?? "none"} terminalReason=${apiErr.terminalReason ?? "none"} source=${apiErr.source} message=${apiErr.message}`,
+      );
+    }
+  }
+
   if (report.sanitizedError !== null) {
     lines.push(`Error:         ${report.sanitizedError}`);
   }
 
+  if (report.evidence.actorPromptPath !== undefined && report.evidence.actorPromptPath !== null) {
+    lines.push(`Prompt Path:   ${report.evidence.actorPromptPath}`);
+  }
   lines.push(`Report Path:   ${report.evidence.reportPath}`);
   lines.push(`Notice:        ${report.isolationNotice}`);
   return `${lines.join("\n")}\n`;

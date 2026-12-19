@@ -439,6 +439,9 @@ export function normalizeLegacyReportEvidence(raw: unknown): unknown {
     ...evidence,
     runDir: runId,
     reportPath: normalizeField(evidence["reportPath"]),
+    ...(evidence["actorPromptPath"] !== undefined
+      ? { actorPromptPath: normalizeField(evidence["actorPromptPath"]) }
+      : {}),
     actorStdoutPath: normalizeField(evidence["actorStdoutPath"]),
     actorStderrPath: normalizeField(evidence["actorStderrPath"]),
     diffPath: normalizeField(evidence["diffPath"]),
@@ -616,6 +619,9 @@ function sanitizeEvidencePaths(
   return {
     runDir: safeRunDir,
     reportPath: sanitizeFile(evidence.reportPath),
+    ...(evidence.actorPromptPath !== undefined
+      ? { actorPromptPath: sanitizeNullableFile(evidence.actorPromptPath) }
+      : {}),
     actorStdoutPath: sanitizeNullableFile(evidence.actorStdoutPath),
     actorStderrPath: sanitizeNullableFile(evidence.actorStderrPath),
     diffPath: sanitizeNullableFile(evidence.diffPath),
@@ -836,6 +842,110 @@ export function sanitizeRunReport(
       : {}),
     ...(report.warnings !== undefined
       ? { warnings: report.warnings.map((item) => redactText(item, extraSecrets)) }
+      : {}),
+    ...(report.executionDiagnostics !== undefined
+      ? {
+          executionDiagnostics:
+            report.executionDiagnostics === null
+              ? null
+              : {
+                  outputFormat: report.executionDiagnostics.outputFormat,
+                  stdoutBytes: report.executionDiagnostics.stdoutBytes,
+                  stderrBytes: report.executionDiagnostics.stderrBytes,
+                  firstOutputMs: report.executionDiagnostics.firstOutputMs,
+                  lastOutputMs: report.executionDiagnostics.lastOutputMs,
+                  silentDurationMs: report.executionDiagnostics.silentDurationMs,
+                  logTruncated: report.executionDiagnostics.logTruncated,
+                  eventCount: report.executionDiagnostics.eventCount,
+                  malformedEventCount: report.executionDiagnostics.malformedEventCount,
+                  lastEventType:
+                    report.executionDiagnostics.lastEventType === null
+                      ? null
+                      : redactText(report.executionDiagnostics.lastEventType, extraSecrets),
+                  hasCliInitEvent: report.executionDiagnostics.hasCliInitEvent,
+                  hasModelResponseEvent: report.executionDiagnostics.hasModelResponseEvent,
+                  firstCliInitMs: report.executionDiagnostics.firstCliInitMs,
+                  firstModelResponseMs: report.executionDiagnostics.firstModelResponseMs,
+                  toolCallCount: report.executionDiagnostics.toolCallCount,
+                  toolNames: report.executionDiagnostics.toolNames.map((item) =>
+                    redactText(item, extraSecrets),
+                  ),
+                  hasFinalResultEvent: report.executionDiagnostics.hasFinalResultEvent,
+                  streamIncomplete: report.executionDiagnostics.streamIncomplete,
+                  launchSummary: {
+                    outputFormat: report.executionDiagnostics.launchSummary.outputFormat,
+                    cliFlags: report.executionDiagnostics.launchSummary.cliFlags.map((flag) =>
+                      redactText(flag, extraSecrets),
+                    ),
+                    envVarNames: report.executionDiagnostics.launchSummary.envVarNames.map((key) =>
+                      redactText(key, extraSecrets),
+                    ),
+                  },
+                  ...(report.executionDiagnostics.apiError !== undefined
+                    ? {
+                        apiError:
+                          report.executionDiagnostics.apiError === null
+                            ? null
+                            : {
+                                httpStatus: report.executionDiagnostics.apiError.httpStatus,
+                                errorType:
+                                  report.executionDiagnostics.apiError.errorType === null
+                                    ? null
+                                    : redactText(
+                                        report.executionDiagnostics.apiError.errorType,
+                                        extraSecrets,
+                                      ),
+                                errorCode:
+                                  report.executionDiagnostics.apiError.errorCode === null
+                                    ? null
+                                    : redactText(
+                                        report.executionDiagnostics.apiError.errorCode,
+                                        extraSecrets,
+                                      ),
+                                terminalReason:
+                                  report.executionDiagnostics.apiError.terminalReason === null
+                                    ? null
+                                    : redactText(
+                                        report.executionDiagnostics.apiError.terminalReason,
+                                        extraSecrets,
+                                      ),
+                                message: redactText(
+                                  report.executionDiagnostics.apiError.message,
+                                  extraSecrets,
+                                ),
+                                source: report.executionDiagnostics.apiError.source,
+                              },
+                      }
+                    : {}),
+                  ...(report.executionDiagnostics.retrySummary !== undefined
+                    ? {
+                        retrySummary:
+                          report.executionDiagnostics.retrySummary === null
+                            ? null
+                            : {
+                                cliInternalRetryCount:
+                                  report.executionDiagnostics.retrySummary.cliInternalRetryCount,
+                                cliInternalMaxRetries:
+                                  report.executionDiagnostics.retrySummary.cliInternalMaxRetries,
+                                cliInternalPlannedDelayMs:
+                                  report.executionDiagnostics.retrySummary
+                                    .cliInternalPlannedDelayMs,
+                                orchestratorRetryCount:
+                                  report.executionDiagnostics.retrySummary.orchestratorRetryCount,
+                                lastRetryErrorStatus:
+                                  report.executionDiagnostics.retrySummary.lastRetryErrorStatus,
+                                lastRetryError:
+                                  report.executionDiagnostics.retrySummary.lastRetryError === null
+                                    ? null
+                                    : redactText(
+                                        report.executionDiagnostics.retrySummary.lastRetryError,
+                                        extraSecrets,
+                                      ),
+                              },
+                      }
+                    : {}),
+                },
+        }
       : {}),
   };
 }
