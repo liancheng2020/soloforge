@@ -542,6 +542,326 @@ function buildCodexIsolatedEnv(
   return env;
 }
 
+const CODEX_ACCOUNT_SESSION_STORE_OVERRIDE = 'cli_auth_credentials_store="file"';
+const CODEX_ACCOUNT_SESSION_PROVIDER_OVERRIDE = 'model_provider="openai"';
+const CODEX_ACCOUNT_SESSION_FORCED_LOGIN_OVERRIDE = 'forced_login_method="chatgpt"';
+
+// Strict whole-line allowlist for active, unambiguous ChatGPT account login status.
+// Partial matches (e.g. "Previously logged in using ChatGPT", "No longer logged in using ChatGPT",
+// "Logged in using ChatGPT (session inactive)") are strictly rejected.
+const SUPPORTED_ACTIVE_CHATGPT_STATUS_LINE =
+  /^Logged in using ChatGPT(?:\s+\((?:Free|Plus|Pro|Team|Business|Enterprise|Edu)\))?\.?$/i;
+
+const NOT_LOGGED_IN_PATTERN =
+  /\b(?:not\s+logged\s+in|no\s+longer\s+logged\s+in|previously\s+logged\s+in|logged\s+out|signed\s+out|no\s+(?:codex\s+)?credentials?|unauthenticated)\b/i;
+const INACTIVE_SESSION_PATTERN =
+  /\b(?:inactive|expired|revoked|disabled|invalid\s+(?:auth|token|session|credentials?)|re-?authenticate|session\s+ended)\b/i;
+const API_KEY_AUTH_PATTERN =
+  /\bapi[\s_-]?key\b|\b(?:openai_api_key|codex_api_key|codex_access_token)\b|\b(?:access|bearer|api)[\s_-]?token\b|\blogged\s+in\s+(?:using|with)\s+(?:an?\s+)?(?:api[\s_-]?key|(?:access|bearer|api)?[\s_-]?token)\b/i;
+
+export type CodexAccountSessionAuthFailureKind =
+  | "not_logged_in"
+  | "api_key_auth"
+  | "empty_output"
+  | "unknown_auth_method"
+  | "contradictory_output"
+  | "timed_out"
+  | "output_truncated"
+  | "probe_failed";
+
+export type CodexAccountSessionLoginCheckResult =
+  | {
+      readonly ok: true;
+      readonly authMethod: "chatgpt";
+      readonly sourceStream: "stdout" | "stderr" | "both";
+    }
+  | {
+      readonly ok: false;
+      readonly failureKind: CodexAccountSessionAuthFailureKind;
+      readonly issueCode:
+        | "account_session_not_logged_in"
+        | "account_session_non_chatgpt_auth"
+        | "account_session_status_invalid";
+      readonly reason: string;
+    };
+
+export function evaluateCodexAccountSessionLoginStatus(params: {
+  readonly exitCode: number | null;
+  readonly signal?: NodeJS.Signals | null;
+  readonly timedOut?: boolean;
+  readonly outputTruncated?: boolean;
+  readonly spawnErrorCode?: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly envVarName?: string | null;
+  readonly extraSecrets?: readonly string[];
+}): CodexAccountSessionLoginCheckResult {
+  const label = params.envVarName ?? "CODEX_HOME";
+  const authHint =
+    'Authorize explicitly with a ChatGPT account: CODEX_HOME="<isolated-dir>" codex login -c cli_auth_credentials_store="file" (never use ~/.codex or API key login).';
+
+  // Reject incomplete or timed-out probes BEFORE inspecting any partial output, even if exitCode === 0.
+  if (params.timedOut === true) {
+    return {
+      ok: false,
+      failureKind: "timed_out",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status probe timed out [code=account_session_status_invalid/timed_out]; refusing to trust partial authentication status. ${authHint}`,
+    };
+  }
+  if (params.outputTruncated === true) {
+    return {
+      ok: false,
+      failureKind: "output_truncated",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status output was truncated [code=account_session_status_invalid/output_truncated]; refusing to trust partial authentication status. ${authHint}`,
+    };
+  }
+  if (params.spawnErrorCode !== undefined && params.spawnErrorCode !== null) {
+    return {
+      ok: false,
+      failureKind: "probe_failed",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status probe failed to spawn [code=account_session_status_invalid/probe_failed, spawnError=${params.spawnErrorCode}]. ${authHint}`,
+    };
+  }
+  if (params.signal !== undefined && params.signal !== null) {
+    return {
+      ok: false,
+      failureKind: "probe_failed",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status probe terminated by signal [code=account_session_status_invalid/probe_failed, signal=${params.signal}]. ${authHint}`,
+    };
+  }
+
+  const stdoutLines = params.stdout
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const stderrLines = params.stderr
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const allLines = [...stdoutLines, ...stderrLines];
+
+  if (allLines.length === 0) {
+    return {
+      ok: false,
+      failureKind: "empty_output",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status returned empty output [code=account_session_status_invalid/empty_output, exitCode=${String(params.exitCode)}]; refusing to assume ChatGPT account authentication. ${authHint}`,
+    };
+  }
+
+  const supportedStdoutLines = stdoutLines.filter((line) =>
+    SUPPORTED_ACTIVE_CHATGPT_STATUS_LINE.test(line),
+  );
+  const supportedStderrLines = stderrLines.filter((line) =>
+    SUPPORTED_ACTIVE_CHATGPT_STATUS_LINE.test(line),
+  );
+  const hasSupportedChatGptStdout = supportedStdoutLines.length > 0;
+  const hasSupportedChatGptStderr = supportedStderrLines.length > 0;
+  const hasSupportedChatGpt = hasSupportedChatGptStdout || hasSupportedChatGptStderr;
+  const hasUnsupportedLine = allLines.some(
+    (line) => !SUPPORTED_ACTIVE_CHATGPT_STATUS_LINE.test(line),
+  );
+  const normalizedSupportedLines = new Set(
+    [...supportedStdoutLines, ...supportedStderrLines].map((line) =>
+      line.replace(/\.$/, "").toLowerCase(),
+    ),
+  );
+
+  const hasNotLoggedIn = allLines.some((line) => NOT_LOGGED_IN_PATTERN.test(line));
+  const hasInactiveSession = allLines.some((line) => INACTIVE_SESSION_PATTERN.test(line));
+  const hasApiKey = allLines.some((line) => API_KEY_AUTH_PATTERN.test(line));
+
+  // Standardized error reasons never embed raw CLI auth output to prevent leaking masked keys, tokens, or emails.
+  if (params.exitCode !== 0) {
+    if (hasSupportedChatGpt) {
+      return {
+        ok: false,
+        failureKind: "contradictory_output",
+        issueCode: "account_session_status_invalid",
+        reason: `Isolated Codex session home (${label}) login status returned contradictory state [code=account_session_status_invalid/contradictory_output, exitCode=${String(params.exitCode)}]: non-zero exit conflicted with ChatGPT login status. ${authHint}`,
+      };
+    }
+    if (hasApiKey && (hasNotLoggedIn || hasInactiveSession)) {
+      return {
+        ok: false,
+        failureKind: "contradictory_output",
+        issueCode: "account_session_status_invalid",
+        reason: `Isolated Codex session home (${label}) login status returned contradictory authentication signals [code=account_session_status_invalid/contradictory_output, exitCode=${String(params.exitCode)}]. ${authHint}`,
+      };
+    }
+    if (hasApiKey) {
+      return {
+        ok: false,
+        failureKind: "api_key_auth",
+        issueCode: "account_session_non_chatgpt_auth",
+        reason: `Isolated Codex session home (${label}) is configured with API key / token authentication [code=account_session_non_chatgpt_auth/api_key_auth], not an active ChatGPT account session. account_session_home_env forbids switching to API billing. ${authHint}`,
+      };
+    }
+    if (hasNotLoggedIn || hasInactiveSession) {
+      return {
+        ok: false,
+        failureKind: "not_logged_in",
+        issueCode: "account_session_not_logged_in",
+        reason: `Isolated Codex session home (${label}) is not logged in [code=account_session_not_logged_in/not_logged_in]. ${authHint}`,
+      };
+    }
+    return {
+      ok: false,
+      failureKind: "probe_failed",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status probe failed [code=account_session_status_invalid/probe_failed, exitCode=${String(params.exitCode)}]. ${authHint}`,
+    };
+  }
+
+  // exitCode === 0: allow ONLY exact, complete, unambiguous supported active ChatGPT login status lines.
+  if (hasSupportedChatGpt && !hasUnsupportedLine && normalizedSupportedLines.size === 1) {
+    return {
+      ok: true,
+      authMethod: "chatgpt",
+      sourceStream:
+        hasSupportedChatGptStdout && hasSupportedChatGptStderr
+          ? "both"
+          : hasSupportedChatGptStdout
+            ? "stdout"
+            : "stderr",
+    };
+  }
+
+  if (hasSupportedChatGpt) {
+    return {
+      ok: false,
+      failureKind: "contradictory_output",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status contained unrecognized or contradictory lines alongside ChatGPT login status [code=account_session_status_invalid/contradictory_output]. ${authHint}`,
+    };
+  }
+
+  if (hasNotLoggedIn || hasInactiveSession) {
+    return {
+      ok: false,
+      failureKind: "contradictory_output",
+      issueCode: "account_session_status_invalid",
+      reason: `Isolated Codex session home (${label}) login status exited 0 while reporting a logged-out, historical, or inactive session state [code=account_session_status_invalid/contradictory_output]. ${authHint}`,
+    };
+  }
+
+  if (hasApiKey) {
+    return {
+      ok: false,
+      failureKind: "api_key_auth",
+      issueCode: "account_session_non_chatgpt_auth",
+      reason: `Isolated Codex session home (${label}) is authenticated with an API key / token [code=account_session_non_chatgpt_auth/api_key_auth], not an active ChatGPT account. account_session_home_env requires ChatGPT subscription login and forbids switching to API billing. ${authHint}`,
+    };
+  }
+
+  return {
+    ok: false,
+    failureKind: "unknown_auth_method",
+    issueCode: "account_session_non_chatgpt_auth",
+    reason: `Isolated Codex session home (${label}) login status did not report an exact supported active ChatGPT account status [code=account_session_non_chatgpt_auth/unknown_auth_method]. ${authHint}`,
+  };
+}
+
+type IsolatedAccountSessionProbeResult =
+  | {
+      readonly kind: "unconfirmed_exit";
+      readonly processResult: Awaited<ReturnType<typeof executeProcess>>;
+    }
+  | {
+      readonly kind: "cancelled";
+    }
+  | {
+      readonly kind: "evaluated";
+      readonly check: CodexAccountSessionLoginCheckResult;
+    };
+
+async function probeIsolatedChatGptAccountSession(params: {
+  readonly profile: ExecutionProfile;
+  readonly resolution: Extract<TrustedCliResolution, { readonly ok: true }>;
+  readonly codexHomeRealPath: string;
+  readonly envVarName: string | null;
+  readonly envSource: NodeJS.ProcessEnv;
+  readonly runtimeSecrets: readonly string[];
+  readonly timeoutMs: number;
+  readonly killGraceMs: number;
+  readonly confirmExitTimeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly confirmExitProbe?: (pid: number) => Promise<boolean>;
+}): Promise<IsolatedAccountSessionProbeResult> {
+  const probeTempHome = await mkdtemp(path.join(os.tmpdir(), "soloforge-codex-auth-probe-"));
+  try {
+    const loginProbeEnv = buildCodexIsolatedEnv(
+      params.profile,
+      probeTempHome,
+      params.codexHomeRealPath,
+      params.envSource,
+      null,
+      null,
+      params.resolution.extraEnv,
+    );
+    const rawExec = await executeProcess({
+      executable: params.resolution.executable,
+      args: [
+        ...params.resolution.prefixArgs,
+        "login",
+        "status",
+        "-c",
+        CODEX_ACCOUNT_SESSION_STORE_OVERRIDE,
+        "-c",
+        CODEX_ACCOUNT_SESSION_PROVIDER_OVERRIDE,
+      ],
+      cwd: os.tmpdir(),
+      env: loginProbeEnv,
+      timeoutMs: params.timeoutMs,
+      killGraceMs: params.killGraceMs,
+      confirmExitTimeoutMs: params.confirmExitTimeoutMs,
+      maxOutputBytes: 32 * 1024,
+      ...(params.signal !== undefined ? { signal: params.signal } : {}),
+      ...(params.confirmExitProbe !== undefined
+        ? { confirmExitProbe: params.confirmExitProbe }
+        : {}),
+    });
+    if (!rawExec.summary.exitConfirmed) {
+      // Never return or persist raw stdout/stderr from `codex login status`, even on
+      // unconfirmed_exit (raw auth status may include emails, account labels, or masked keys).
+      // Preserve rawExec.summary so caller writer-lock / unconfirmed-exit protection stays intact.
+      const label = params.envVarName ?? "CODEX_HOME";
+      const standardizedDiagnostic = `Isolated Codex session home (${label}) login status probe exit could not be confirmed [code=account_session_status_invalid/unconfirmed_exit, pid=${String(rawExec.summary.pid)}, timedOut=${String(rawExec.summary.timedOut)}, cancelled=${String(rawExec.summary.cancelled)}, exitConfirmed=false]; raw auth probe output suppressed.\n`;
+      return {
+        kind: "unconfirmed_exit",
+        processResult: {
+          summary: rawExec.summary,
+          stdout: "",
+          stderr: standardizedDiagnostic,
+        },
+      };
+    }
+    if (rawExec.summary.cancelled || params.signal?.aborted) {
+      return { kind: "cancelled" };
+    }
+    const check = evaluateCodexAccountSessionLoginStatus({
+      exitCode: rawExec.summary.exitCode,
+      signal: rawExec.summary.signal,
+      timedOut: rawExec.summary.timedOut,
+      outputTruncated: rawExec.summary.outputTruncated,
+      spawnErrorCode: rawExec.summary.spawnErrorCode,
+      stdout: rawExec.stdout,
+      stderr: rawExec.stderr,
+      envVarName: params.envVarName,
+      extraSecrets: params.runtimeSecrets,
+    });
+    return { kind: "evaluated", check };
+  } finally {
+    await rm(probeTempHome, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export class CodexCliAdapter implements ExecutionAdapter {
   readonly name = "codex_cli" as const;
   readonly source = "codex_cli" as const;
@@ -931,6 +1251,12 @@ export class CodexCliAdapter implements ExecutionAdapter {
           enforcedFlags.push(
             ...REQUIRED_CODEX_EXEC_ISOLATION_FLAGS.filter((flag) => flag !== "--sandbox"),
           );
+          if (profile.connection.authType === "account_session_home_env") {
+            enforcedFlags.push(
+              `-c ${CODEX_ACCOUNT_SESSION_STORE_OVERRIDE}`,
+              `-c ${CODEX_ACCOUNT_SESSION_FORCED_LOGIN_OVERRIDE}`,
+            );
+          }
         }
         if (hasFlag(topHelpText, "--no-daemon")) {
           enforcedFlags.push("--no-daemon");
@@ -1017,59 +1343,38 @@ export class CodexCliAdapter implements ExecutionAdapter {
             `Configured isolated session home env var "${sessionHomeCheck.envVarName ?? "(unset)"}" failed isolation boundary checks.`,
         });
       } else if (versionSupported) {
-        // Offline login-state probe via `codex login status` without ever reading auth.json.
-        const probeTempHome = await mkdtemp(path.join(os.tmpdir(), "soloforge-codex-auth-probe-"));
-        try {
-          const loginProbeEnv: Record<string, string> = {
-            ...baseProbeEnv,
-            HOME: probeTempHome,
-            CODEX_HOME: sessionHomeCheck.resolvedRealPath,
-            XDG_CONFIG_HOME: path.join(probeTempHome, "xdg-config"),
-            XDG_CACHE_HOME: path.join(probeTempHome, "xdg-cache"),
-          };
-          for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "TMPDIR"] as const) {
-            const val = envSource[key] ?? process.env[key];
-            if (typeof val === "string" && val.length > 0) {
-              loginProbeEnv[key] = val;
-            }
-          }
-          const loginStatusExec = await executeProcess({
-            executable: resolution.executable,
-            args: [...resolution.prefixArgs, "login", "status"],
-            cwd: os.tmpdir(),
-            env: loginProbeEnv,
-            timeoutMs,
-            killGraceMs,
-            confirmExitTimeoutMs,
-            maxOutputBytes: 32 * 1024,
-            ...(signal !== undefined ? { signal } : {}),
-            ...(preflightProbe !== undefined
-              ? { confirmExitProbe: (pid: number) => preflightProbe(pid, "login_status") }
-              : {}),
-          });
-          if (!loginStatusExec.summary.exitConfirmed) {
-            return makeUnconfirmedPreflight(
-              loginStatusExec.summary.pid,
-              "Offline preflight (login status)",
-              cliVersion,
-            );
-          }
-          if (loginStatusExec.summary.cancelled || signal?.aborted) {
-            return makeCancelledPreflight(resolution.verifiedPath, resolution.identity, cliVersion);
-          }
-          const statusOutput = redactText(
-            `${loginStatusExec.stdout}\n${loginStatusExec.stderr}`.trim(),
-            runtimeSecrets,
+        // Offline login-state probe via `codex login status` pinned to the isolated file store.
+        const probe = await probeIsolatedChatGptAccountSession({
+          profile,
+          resolution,
+          codexHomeRealPath: sessionHomeCheck.resolvedRealPath,
+          envVarName: sessionHomeCheck.envVarName,
+          envSource,
+          runtimeSecrets,
+          timeoutMs,
+          killGraceMs,
+          confirmExitTimeoutMs,
+          ...(signal !== undefined ? { signal } : {}),
+          ...(preflightProbe !== undefined
+            ? { confirmExitProbe: (pid: number) => preflightProbe(pid, "login_status") }
+            : {}),
+        });
+        if (probe.kind === "unconfirmed_exit") {
+          return makeUnconfirmedPreflight(
+            probe.processResult.summary.pid,
+            "Offline preflight (login status)",
+            cliVersion,
           );
-          if (loginStatusExec.summary.exitCode !== 0 || /not logged in/i.test(statusOutput)) {
-            issues.push({
-              code: "account_session_not_logged_in",
-              severity: "error",
-              message: `Isolated Codex session home (${sessionHomeCheck.envVarName}) is not logged in. Authorize explicitly with: CODEX_HOME="<isolated-dir>" codex login -c cli_auth_credentials_store="file"`,
-            });
-          }
-        } finally {
-          await rm(probeTempHome, { recursive: true, force: true }).catch(() => {});
+        }
+        if (probe.kind === "cancelled") {
+          return makeCancelledPreflight(resolution.verifiedPath, resolution.identity, cliVersion);
+        }
+        if (!probe.check.ok) {
+          issues.push({
+            code: probe.check.issueCode,
+            severity: "error",
+            message: probe.check.reason,
+          });
         }
       }
     }
@@ -1088,7 +1393,13 @@ export class CodexCliAdapter implements ExecutionAdapter {
     if (!versionSupported) {
       status = "incompatible_version";
     } else if (
-      issues.some((i) => i.code === "isolation_unsupported" || i.code === "invalid_session_home")
+      issues.some(
+        (i) =>
+          i.code === "isolation_unsupported" ||
+          i.code === "invalid_session_home" ||
+          i.code === "account_session_non_chatgpt_auth" ||
+          i.code === "account_session_status_invalid",
+      )
     ) {
       status = "blocked";
     } else if (
@@ -1282,6 +1593,8 @@ export class CodexCliAdapter implements ExecutionAdapter {
     }
     const resolvedCredential = resolveCredentialValueForIsolatedChild(profile.connection, envSource);
     const sessionHomeCheck = await inspectSessionHomeReference(profile.connection, envSource);
+    const customProvider = profile.connection.providerConfig ?? null;
+    const billingMode = resolveEffectiveBillingMode(profile.connection);
     if (sessionHomeCheck.required) {
       if (!sessionHomeCheck.present || !sessionHomeCheck.valid || sessionHomeCheck.resolvedRealPath === null) {
         return buildUnlaunchedResult(
@@ -1291,9 +1604,99 @@ export class CodexCliAdapter implements ExecutionAdapter {
             `Isolated session home env var "${sessionHomeCheck.envVarName ?? "(unset)"}" failed validation.`,
         );
       }
+      const expectedSessionHome = input.preflightResult?.sessionHomeCheck?.resolvedRealPath ?? null;
+      if (expectedSessionHome !== null && expectedSessionHome !== sessionHomeCheck.resolvedRealPath) {
+        return buildUnlaunchedResult(
+          "failed",
+          resolution.verifiedPath,
+          `Isolated session home (${sessionHomeCheck.envVarName ?? "CODEX_HOME"}) target changed between preflight and execution; refusing to launch.`,
+        );
+      }
+      // Defense-in-depth: re-verify ChatGPT account session on the exact same isolated file store
+      // immediately before launching `codex exec` (prevents direct-execute bypass or mid-run API key swap).
+      const preLaunchProbe = await probeIsolatedChatGptAccountSession({
+        profile,
+        resolution,
+        codexHomeRealPath: sessionHomeCheck.resolvedRealPath,
+        envVarName: sessionHomeCheck.envVarName,
+        envSource,
+        runtimeSecrets,
+        timeoutMs: Math.min(profile.policy.timeoutMs, 10_000),
+        killGraceMs: profile.policy.killGraceMs,
+        confirmExitTimeoutMs: profile.policy.confirmExitTimeoutMs,
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
+        ...(input.internalHooks?.preflightConfirmExitProbe !== undefined
+          ? {
+              confirmExitProbe: (pid: number) =>
+                input.internalHooks!.preflightConfirmExitProbe!(pid, "login_status"),
+            }
+          : input.internalHooks?.confirmExitProbe !== undefined
+            ? { confirmExitProbe: input.internalHooks.confirmExitProbe }
+            : {}),
+      });
+      if (preLaunchProbe.kind === "unconfirmed_exit") {
+        return {
+          adapterName: "codex_cli",
+          executionMode: resolution.executionMode,
+          source: "codex_cli",
+          isAi,
+          cliVersion,
+          processResult: preLaunchProbe.processResult,
+          outcome: "unconfirmed_exit",
+          textResponse: null,
+          textResponseSucceeded: false,
+          actorClaim: null,
+          permissionDenials: [],
+          modelVerification: {
+            requestedModel: profile.model.requestedModel,
+            returnedModel: null,
+            verifiedUpstreamModel: null,
+            expectedModelFamily: profile.model.expectedModelFamily,
+            verificationStatus: "unverified_missing_model",
+            verificationReason:
+              "Codex CLI isolated ChatGPT login status probe exit could not be confirmed [code=account_session_status_invalid/unconfirmed_exit].",
+          },
+          usage: {
+            cliLaunchCount: 0,
+            conversationTurns: null,
+            apiRequestCount: null,
+            inputTokens: null,
+            outputTokens: null,
+            cacheReadInputTokens: null,
+            cacheCreationInputTokens: null,
+            totalTokens: null,
+            source: "unknown",
+          },
+          cost: {
+            totalUsd: null,
+            currency: "USD",
+            source: "unknown",
+            costBasis: "unknown",
+            billingMode,
+            cliReportedUsd: null,
+            budgetCapUsd: profile.policy.maxBudgetUsd,
+            hardCapEnforced: false,
+          },
+          errorMessage:
+            "Codex CLI isolated ChatGPT login status probe exit could not be confirmed before launch [code=account_session_status_invalid/unconfirmed_exit]; raw auth probe output suppressed.",
+        };
+      }
+      if (preLaunchProbe.kind === "cancelled") {
+        return buildUnlaunchedResult(
+          "cancelled",
+          resolution.verifiedPath,
+          "Execution was cancelled while verifying isolated ChatGPT account session.",
+          true,
+        );
+      }
+      if (!preLaunchProbe.check.ok) {
+        return buildUnlaunchedResult(
+          preLaunchProbe.check.failureKind === "timed_out" ? "timed_out" : "failed",
+          resolution.verifiedPath,
+          preLaunchProbe.check.reason,
+        );
+      }
     }
-    const customProvider = profile.connection.providerConfig ?? null;
-    const billingMode = resolveEffectiveBillingMode(profile.connection);
     if (customProvider !== null && resolvedBaseUrl === null) {
       return buildUnlaunchedResult(
         "failed",
@@ -1327,6 +1730,16 @@ export class CodexCliAdapter implements ExecutionAdapter {
         "--no-daemon",
       ) === true;
 
+    const accountSessionExecFlags =
+      profile.connection.authType === "account_session_home_env"
+        ? [
+            "-c",
+            CODEX_ACCOUNT_SESSION_STORE_OVERRIDE,
+            "-c",
+            CODEX_ACCOUNT_SESSION_FORCED_LOGIN_OVERRIDE,
+          ]
+        : [];
+
     // Verified local Codex CLI grammar: global `-a never` (and optional `--no-daemon`) MUST precede `exec`.
     const args: string[] = [
       ...resolution.prefixArgs,
@@ -1335,6 +1748,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
       ...(supportsNoDaemon ? ["--no-daemon"] : []),
       "exec",
       ...(customProvider !== null ? ["--strict-config"] : ["--ignore-user-config"]),
+      ...accountSessionExecFlags,
       "--model",
       profile.model.requestedModel,
       "--sandbox",

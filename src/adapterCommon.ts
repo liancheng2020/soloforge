@@ -919,7 +919,7 @@ export function buildUnlaunchedAdapterOutput(params: {
         pid: null,
         exitCode: null,
         signal: null,
-        timedOut: false,
+        timedOut: params.outcome === "timed_out",
         cancelled: params.cancelled === true,
         exitConfirmed: true,
         outputTruncated: false,

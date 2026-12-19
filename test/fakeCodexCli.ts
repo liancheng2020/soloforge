@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 function findFlagValue(args: readonly string[], flag: string): string | null {
@@ -74,28 +74,111 @@ if (argv.includes("--version")) {
     process.exit(0);
   }
 } else if (argv.includes("login") && argv.includes("status")) {
+  const stageFile = process.env["FAKE_CODEX_LOGIN_STATUS_STAGE_FILE"];
+  if (typeof stageFile === "string" && stageFile.length > 0 && !existsSync(stageFile)) {
+    writeFileSync(stageFile, "preflight_ok\n", "utf8");
+    process.stdout.write("Logged in using ChatGPT\n");
+    process.exit(0);
+  }
   const hangFile = process.env["FAKE_CODEX_HANG_LOGIN_STATUS_PID_FILE"];
   if (typeof hangFile === "string" && hangFile.length > 0) {
+    const preHangStdout = process.env["FAKE_CODEX_LOGIN_STATUS_STDOUT"];
+    const preHangStderr = process.env["FAKE_CODEX_LOGIN_STATUS_STDERR"];
+    if (typeof preHangStdout === "string" && preHangStdout.length > 0) {
+      process.stdout.write(preHangStdout);
+    }
+    if (typeof preHangStderr === "string" && preHangStderr.length > 0) {
+      process.stderr.write(preHangStderr);
+    }
     hangWithPidFile(hangFile);
   } else {
-    const forced = process.env["FAKE_CODEX_LOGIN_STATUS"];
     const codexHomeDir = process.env["CODEX_HOME"] ?? null;
-    let hasAuthMarker = false;
-    if (codexHomeDir !== null) {
-      try {
-        const entries = readdirSync(codexHomeDir);
-        hasAuthMarker = entries.includes("auth.json") || entries.includes(".fake-logged-in");
-      } catch {
-        hasAuthMarker = false;
-      }
+    const loginCaptureFile = process.env["FAKE_CODEX_LOGIN_STATUS_CAPTURE_FILE"];
+    if (typeof loginCaptureFile === "string" && loginCaptureFile.length > 0) {
+      const envKeys = Object.keys(process.env).sort();
+      writeFileSync(
+        loginCaptureFile,
+        JSON.stringify(
+          {
+            argv,
+            home: process.env["HOME"] ?? null,
+            codexHome: codexHomeDir,
+            xdgConfigHome: process.env["XDG_CONFIG_HOME"] ?? null,
+            envKeys,
+            hasOpenAiApiKey:
+              typeof process.env["OPENAI_API_KEY"] === "string" &&
+              process.env["OPENAI_API_KEY"].length > 0,
+            hasCodexApiKey:
+              typeof process.env["CODEX_API_KEY"] === "string" &&
+              process.env["CODEX_API_KEY"].length > 0,
+            hasCodexAccessToken:
+              typeof process.env["CODEX_ACCESS_TOKEN"] === "string" &&
+              process.env["CODEX_ACCESS_TOKEN"].length > 0,
+            hasDeepSeekApiKey:
+              typeof process.env["DEEPSEEK_API_KEY"] === "string" &&
+              process.env["DEEPSEEK_API_KEY"].length > 0,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
     }
-    const loggedIn = forced === "logged_in" || (forced !== "not_logged_in" && hasAuthMarker);
-    if (loggedIn) {
-      process.stdout.write("Logged in using ChatGPT\n");
-      process.exit(0);
+    const customStdout = process.env["FAKE_CODEX_LOGIN_STATUS_STDOUT"];
+    const customStderr = process.env["FAKE_CODEX_LOGIN_STATUS_STDERR"];
+    const customExitRaw = process.env["FAKE_CODEX_LOGIN_STATUS_EXIT"];
+    const padBytesRaw = process.env["FAKE_CODEX_LOGIN_STATUS_PAD_BYTES"];
+    const tailText = process.env["FAKE_CODEX_LOGIN_STATUS_TAIL"];
+    const exitZeroOnSigterm =
+      process.env["FAKE_CODEX_LOGIN_STATUS_EXIT_ZERO_ON_SIGTERM"] === "1";
+    if (
+      customStdout !== undefined ||
+      customStderr !== undefined ||
+      customExitRaw !== undefined ||
+      padBytesRaw !== undefined ||
+      exitZeroOnSigterm
+    ) {
+      if (typeof customStdout === "string" && customStdout.length > 0) {
+        process.stdout.write(customStdout);
+      }
+      const padBytes = padBytesRaw !== undefined ? Number.parseInt(padBytesRaw, 10) : 0;
+      if (Number.isFinite(padBytes) && padBytes > 0) {
+        process.stdout.write(`${" ".repeat(padBytes)}\n`);
+      }
+      if (typeof tailText === "string" && tailText.length > 0) {
+        process.stdout.write(tailText);
+      }
+      if (typeof customStderr === "string" && customStderr.length > 0) {
+        process.stderr.write(customStderr);
+      }
+      if (exitZeroOnSigterm) {
+        process.on("SIGTERM", () => {
+          process.exit(0);
+        });
+        setInterval(() => {}, 1000);
+      } else {
+        const parsedExit = customExitRaw !== undefined ? Number.parseInt(customExitRaw, 10) : 0;
+        process.exitCode = Number.isFinite(parsedExit) ? parsedExit : 0;
+      }
     } else {
-      process.stdout.write("Not logged in\n");
-      process.exit(1);
+      const forced = process.env["FAKE_CODEX_LOGIN_STATUS"];
+      let hasAuthMarker = false;
+      if (codexHomeDir !== null) {
+        try {
+          const entries = readdirSync(codexHomeDir);
+          hasAuthMarker = entries.includes("auth.json") || entries.includes(".fake-logged-in");
+        } catch {
+          hasAuthMarker = false;
+        }
+      }
+      const loggedIn = forced === "logged_in" || (forced !== "not_logged_in" && hasAuthMarker);
+      if (loggedIn) {
+        process.stdout.write("Logged in using ChatGPT\n");
+        process.exit(0);
+      } else {
+        process.stdout.write("Not logged in\n");
+        process.exit(1);
+      }
     }
   }
 } else if (argv.includes("--help")) {
@@ -193,6 +276,7 @@ if (argv.includes("--version")) {
           hasStrictConfigFlag: argv.includes("--strict-config"),
           hasIgnoreUserConfigFlag: argv.includes("--ignore-user-config"),
           hasOpenAiApiKey: typeof process.env["OPENAI_API_KEY"] === "string" && process.env["OPENAI_API_KEY"].length > 0,
+          hasCodexApiKey: typeof process.env["CODEX_API_KEY"] === "string" && process.env["CODEX_API_KEY"].length > 0,
           openAiApiKeyTag:
             typeof process.env["OPENAI_API_KEY"] === "string"
               ? process.env["OPENAI_API_KEY"].slice(0, 18)

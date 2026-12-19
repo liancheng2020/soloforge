@@ -27,23 +27,28 @@ const REDACTED = "[REDACTED]";
 const SECRET_PATTERNS: readonly RegExp[] = [
   // Private key blocks
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-  // Provider-style prefixes (Anthropic, OpenAI, Google/Gemini, GitHub, Slack, Feishu-like)
-  /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}\b/g,
+  // Masked provider keys MUST run BEFORE unmasked key patterns so trailing masked/tail characters are never left behind.
+  // Covers asterisks (*), ASCII ellipses (../...), Unicode ellipsis (…), bullets (•/·) across varying key lengths.
+  /\b(?:[sS][kK][-_]|AIza|gh[pousr]_|github_pat_|cli_)[A-Za-z0-9_-]*(?:\*+|\.{2,}|\u2026+|\u2022+|\u00b7+)(?:[A-Za-z0-9_.*\u2026\u2022\u00b7-]*(?:[A-Za-z0-9_*\u2026\u2022\u00b7-]|\.{2,}))?/g,
+  // Provider-style prefixes (Anthropic, OpenAI, DeepSeek, Google/Gemini, GitHub, Feishu-like)
+  /\b[sS][kK]-(?:ant-|proj-|svcacct-|org-|live-|test-)?[A-Za-z0-9_-]{4,}\b/g,
   /\bAIza[0-9A-Za-z_-]{10,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{8,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{10,}\b/g,
   /\bcli_[A-Za-z0-9]{10,}\b/g,
-  // Bearer / Basic Authorization headers
+  // JWT tokens
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b/g,
+  // Bearer / Basic Authorization headers (including masked tokens)
   /(\bAuthorization\s*:\s*(?:Bearer|Basic|Token)\s+)[^\s"'`,;]+/gi,
-  /(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
+  /(\bBearer\s+)(?:[A-Za-z0-9._~+/=*\u2026\u2022-]{7,}[A-Za-z0-9_~+/=*\u2026\u2022-]|[A-Za-z0-9._~+/=-]*(?:\*+|\.{2,}|\u2026+|\u2022+)(?:[A-Za-z0-9._~+/=*\u2026\u2022-]*[A-Za-z0-9_~+/=*\u2026\u2022-])?)/gi,
   // Key/value pairs in logs, env dumps, or JSON (including quoted JSON keys)
-  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|gemini[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|openai[_-]?api[_-]?key|password|passwd|token|secret)["']?\s*[:=]\s*["']?)[^\s"'`,;}\]]+/gi,
+  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|gemini[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|openai[_-]?api[_-]?key|deepseek[_-]?api[_-]?key|password|passwd|token|secret)["']?\s*[:=]\s*["']?)[^\s"'`,;}\]]+/gi,
   // Explicit synthetic test secret markers
   /\b(?:FAKE|TEST)_SECRET_[A-Za-z0-9_-]+\b/g,
 ];
 
 const SENSITIVE_JSON_KEY_PATTERN =
-  /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|gemini[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|openai[_-]?api[_-]?key|password|passwd|token|secret)$/i;
+  /^(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|client[_-]?secret|gemini[_-]?api[_-]?key|anthropic[_-]?api[_-]?key|openai[_-]?api[_-]?key|deepseek[_-]?api[_-]?key|password|passwd|token|secret)$/i;
 
 function normalizeExtraSecrets(extraSecrets?: readonly string[]): readonly string[] {
   if (extraSecrets === undefined || extraSecrets.length === 0) {
