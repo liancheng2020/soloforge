@@ -799,6 +799,7 @@ async function runMultiRoleCollabInternal(
     passed: false,
   };
   let independence: CrossModelIndependenceReport | null = null;
+  const collabWarnings: string[] = [];
 
   await mkdir(collabDir, { recursive: true });
 
@@ -835,6 +836,7 @@ async function runMultiRoleCollabInternal(
       programmaticVerification,
       independence,
       totals: computeCollabTotals(durationMs, [designerEntry, developerEntry, reviewerEntry]),
+      ...(collabWarnings.length > 0 ? { warnings: [...collabWarnings] } : {}),
       sanitizedError,
       evidence: {
         collabDir: collabId,
@@ -982,6 +984,11 @@ async function runMultiRoleCollabInternal(
       participant: designReport.designer,
       reportPath: designReport.evidence.reportPath,
     };
+    if (designReport.warnings !== undefined) {
+      for (const warning of designReport.warnings) {
+        collabWarnings.push(`[designer] ${warning}`);
+      }
+    }
 
     if (
       designReport.status !== "passed" ||
@@ -1048,6 +1055,11 @@ async function runMultiRoleCollabInternal(
       participant: devParticipant,
       reportPath: developerReport.evidence.reportPath,
     };
+    if (developerReport.warnings !== undefined) {
+      for (const warning of developerReport.warnings) {
+        collabWarnings.push(`[developer] ${warning}`);
+      }
+    }
 
     const developerMatchedDesign =
       developerReport.frozenDesignId === designReport.designId &&
@@ -1133,6 +1145,11 @@ async function runMultiRoleCollabInternal(
       participant: reviewReport.reviewer,
       reportPath: reviewReport.evidence.reportPath,
     };
+    if (reviewReport.warnings !== undefined) {
+      for (const warning of reviewReport.warnings) {
+        collabWarnings.push(`[reviewer] ${warning}`);
+      }
+    }
     independence = reviewReport.independence;
 
     const reviewerMatchedDesign =

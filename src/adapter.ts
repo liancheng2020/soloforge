@@ -169,6 +169,7 @@ export interface AdapterExecutionOutput {
   readonly textResponseSucceeded: boolean;
   readonly actorClaim: ActorProtocolOutput | null;
   readonly permissionDenials: readonly string[];
+  readonly warnings?: readonly string[];
   readonly modelVerification: ModelVerificationSummary;
   readonly usage: UsageSummary;
   readonly cost: CostSummary;

@@ -33,6 +33,8 @@ export const FAILURE_CODES = [
   "executable_not_found",
   "spawn_error",
   "non_zero_exit",
+  "cli_error_event",
+  "adapter_execution_failed",
   "permission_denied",
   "timed_out",
   "cancelled",
@@ -147,6 +149,8 @@ const FAILED_FAILURE_CODES: ReadonlySet<FailureCode> = new Set<FailureCode>([
   "executable_not_found",
   "spawn_error",
   "non_zero_exit",
+  "cli_error_event",
+  "adapter_execution_failed",
   "permission_denied",
   "corrupted_output",
   "invalid_text_response",
@@ -426,6 +430,8 @@ export interface RunReport {
   readonly frozenDesignId?: string | null;
   readonly frozenRequirementSummary?: string;
   readonly frozenAcceptanceCriteria?: readonly NumberedAcceptanceCriterion[];
+  // Optional non-fatal execution diagnostics (e.g., recovered transport reconnect warnings)
+  readonly warnings?: readonly string[];
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -1160,6 +1166,10 @@ export function isRunReport(
   const textResponse = value["textResponse"];
   const permissionDenials = value["permissionDenials"];
   const cleanReplayAssertions = value["cleanReplayAssertions"];
+  const warnings = value["warnings"];
+  if (warnings !== undefined && !isStringArray(warnings)) {
+    return false;
+  }
 
   if (isV01B) {
     if (
@@ -1620,6 +1630,7 @@ export interface CrossReviewReport {
   readonly independence: CrossModelIndependenceReport;
   readonly review: StructuredReviewOutput | null;
   readonly permissionDenials: readonly string[];
+  readonly warnings?: readonly string[];
   readonly sanitizedError: string | null;
   readonly evidence: CrossReviewEvidencePaths;
 }
@@ -2016,6 +2027,11 @@ export function isCrossReviewReport(value: unknown): value is CrossReviewReport 
     return false;
   }
 
+  const warnings = value["warnings"];
+  if (warnings !== undefined && !isStringArray(warnings)) {
+    return false;
+  }
+
   const candidateDigestVersion = value["candidateDigestVersion"];
   if (candidateDigestVersion !== undefined && !isCandidateDigestVersion(candidateDigestVersion)) {
     return false;
@@ -2293,6 +2309,7 @@ export interface DesignReport {
   readonly readOnlyCheck: ReviewerReadOnlyCheckSummary | null;
   readonly design: StructuredDesignOutput | null;
   readonly permissionDenials: readonly string[];
+  readonly warnings?: readonly string[];
   readonly sanitizedError: string | null;
   readonly evidence: DesignEvidencePaths;
 }
@@ -2397,6 +2414,7 @@ export function isDesignReport(value: unknown): value is DesignReport {
   const readOnlyCheck = value["readOnlyCheck"];
   const design = value["design"];
   const permissionDenials = value["permissionDenials"];
+  const warnings = value["warnings"];
   const sanitizedError = value["sanitizedError"];
   const evidence = value["evidence"];
 
@@ -2424,6 +2442,7 @@ export function isDesignReport(value: unknown): value is DesignReport {
     (readOnlyCheck !== null && !isReviewerReadOnlyCheckSummary(readOnlyCheck)) ||
     (design !== null && !isStructuredDesignOutput(design)) ||
     !isStringArray(permissionDenials) ||
+    (warnings !== undefined && !isStringArray(warnings)) ||
     (sanitizedError !== null && typeof sanitizedError !== "string") ||
     !isDesignEvidencePaths(evidence, designId)
   ) {
@@ -2574,6 +2593,7 @@ export interface CollabReport {
   readonly programmaticVerification: CollabProgrammaticSummary;
   readonly independence: CrossModelIndependenceReport | null;
   readonly totals: CollabTotalsSummary;
+  readonly warnings?: readonly string[];
   readonly sanitizedError: string | null;
   readonly evidence: CollabEvidencePaths;
 }
@@ -2759,6 +2779,7 @@ export function isCollabReport(value: unknown): value is CollabReport {
   const programmaticVerification = value["programmaticVerification"];
   const independence = value["independence"];
   const totals = value["totals"];
+  const warnings = value["warnings"];
   const sanitizedError = value["sanitizedError"];
   const evidence = value["evidence"];
 
@@ -2785,6 +2806,7 @@ export function isCollabReport(value: unknown): value is CollabReport {
     !isCollabProgrammaticSummary(programmaticVerification) ||
     (independence !== null && !isCrossModelIndependenceReport(independence)) ||
     !isCollabTotalsSummary(totals) ||
+    (warnings !== undefined && !isStringArray(warnings)) ||
     (sanitizedError !== null && typeof sanitizedError !== "string") ||
     !isCollabEvidencePaths(evidence, collabId)
   ) {

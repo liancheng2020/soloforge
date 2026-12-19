@@ -3,7 +3,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import type { AdapterInternalHooks, ExecutionAdapter } from "./adapter.js";
-import { evaluateRoleModelIdentityPolicy } from "./adapterCommon.js";
+import {
+  evaluateRoleModelIdentityPolicy,
+  resolveAdapterFailedFailureCode,
+} from "./adapterCommon.js";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter.js";
 import { CodexCliAdapter } from "./codexCliAdapter.js";
 import { resolveParticipantCanonicalFamily } from "./crossModelIndependence.js";
@@ -318,6 +321,7 @@ async function runDesignAnalysisInternal(
   let readOnlyCheck: ReviewerReadOnlyCheckSummary | null = null;
   let parsedDesign: StructuredDesignOutput | null = null;
   let permissionDenials: readonly string[] = [];
+  let warnings: readonly string[] = [];
   let designerCliVersion: string | null = null;
   let designerExecutionMode: ExecutionMode = initialExecutionMode;
   let designerModel: ModelVerificationSummary = {
@@ -425,6 +429,7 @@ async function runDesignAnalysisInternal(
       readOnlyCheck,
       design: parsedDesign,
       permissionDenials,
+      ...(warnings.length > 0 ? { warnings } : {}),
       sanitizedError,
       evidence,
     };
@@ -631,6 +636,7 @@ async function runDesignAnalysisInternal(
     designerUsage = adapterOutput.usage;
     designerCost = adapterOutput.cost;
     permissionDenials = [...adapterOutput.permissionDenials];
+    warnings = [...(adapterOutput.warnings ?? [])];
 
     const persistDesignerLogs = async (): Promise<void> => {
       await writeFile(
@@ -715,7 +721,8 @@ async function runDesignAnalysisInternal(
     }
     if (adapterOutput.outcome === "failed") {
       const msg = adapterOutput.errorMessage ?? "Designer CLI exited with an error.";
-      return await finalize("failed", "not_ready", "non_zero_exit", `Failed: ${msg}`, msg);
+      const failureCode = resolveAdapterFailedFailureCode(adapterOutput);
+      return await finalize("failed", "not_ready", failureCode, `Failed: ${msg}`, msg);
     }
 
     // 9b. Unified model identity & upstream verification policy.

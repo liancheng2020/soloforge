@@ -314,6 +314,315 @@ if (argv.includes("--version")) {
   } else if (mode === "non_zero_exit") {
     process.stderr.write("Simulated Codex CLI fatal error\n");
     process.exit(2);
+  } else if (mode === "reconnect_recover_8ac") {
+    // Sanitized JSONL stream modeled on real Codex CLI 0.179.0 WebSocket reconnect -> HTTPS fallback recovery.
+    const designPayload8Ac = JSON.stringify({
+      status: "ready",
+      requirementSummary:
+        "Fix removeEmptyTags(tags) to remove empty and whitespace-only strings while preserving original values, order, duplicates, and existing TypeError validation.",
+      technicalPlan:
+        "Update src/tags.mjs to filter with tags.filter(tag => tag.trim().length > 0) while preserving input validation, non-mutation, and original string values.",
+      modificationScope: ["src/tags.mjs"],
+      nonGoals: [
+        "Modifying TASK.md, package.json, or other files outside src/tags.mjs.",
+        "Adding external dependencies or deduplicating non-empty tags.",
+      ],
+      risks: ["Trimming returned values would alter non-empty tags with surrounding whitespace."],
+      openQuestions: [],
+      acceptanceCriteria: [
+        { id: "AC-1", description: "removeEmptyTags(['A', '', 'B', 'A']) returns ['A', 'B', 'A'].", verificationMethod: "Automated Node.js deep equality assertion." },
+        { id: "AC-2", description: "removeEmptyTags(['A', '   ', '\\t', '\\n', 'B']) returns ['A', 'B'].", verificationMethod: "Automated Node.js deep equality assertion." },
+        { id: "AC-3", description: "removeEmptyTags([]) returns [].", verificationMethod: "Automated Node.js deep equality assertion." },
+        { id: "AC-4", description: "removeEmptyTags(['', '   ']) returns [].", verificationMethod: "Automated Node.js deep equality assertion." },
+        { id: "AC-5", description: "removeEmptyTags([' A ', '', ' B ']) returns [' A ', ' B '].", verificationMethod: "Automated Node.js deep equality assertion." },
+        { id: "AC-6", description: "Non-array inputs throw TypeError with message 'tags must be an array'.", verificationMethod: "Automated Node.js exception assertions." },
+        { id: "AC-7", description: "Input array is not mutated and a new array is returned deterministically.", verificationMethod: "Automated Node.js frozen-array and identity assertions." },
+        { id: "AC-8", description: "Only src/tags.mjs is modified with no external dependencies introduced.", verificationMethod: "Inspect diff and changed file list." },
+      ],
+    });
+    const streamEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-reconnect-thread" },
+      { type: "turn.started" },
+      { type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: Connection reset by peer (os error 54))" },
+      { type: "error", message: "Reconnecting... 3/5 (stream disconnected before completion: Connection reset by peer (os error 54))" },
+      { type: "error", message: "Reconnecting... 4/5 (stream disconnected before completion: Connection reset by peer (os error 54))" },
+      { type: "error", message: "Reconnecting... 5/5 (stream disconnected before completion: Connection reset by peer (os error 54))" },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_0",
+          type: "error",
+          message: "Falling back from WebSockets to HTTPS transport. stream disconnected before completion: Connection reset by peer (os error 54)",
+          severity: "warning",
+        },
+      },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_1",
+          type: "agent_message",
+          text: "Inspecting baseline fixture files to verify scope.",
+          phase: "commentary",
+        },
+      },
+      { type: "item.started", item: { id: "item_2", type: "tool_call", tool: "exec" } },
+      { type: "item.completed", item: { id: "item_2", type: "tool_call", tool: "exec" } },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_4",
+          type: "agent_message",
+          text: designPayload8Ac,
+          phase: "final_answer",
+        },
+      },
+      {
+        type: "turn.completed",
+        // Intentionally omits `model` to mirror real Codex CLI 0.179.0 JSONL output.
+        usage: {
+          input_tokens: 22485,
+          cached_input_tokens: 11078,
+          cache_write_input_tokens: 0,
+          output_tokens: 672,
+          reasoning_output_tokens: 0,
+        },
+      },
+    ];
+    if (lastMessagePath !== null) {
+      writeFileSync(lastMessagePath, designPayload8Ac, "utf8");
+    }
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  } else if (mode === "reconnect_then_turn_failed") {
+    const streamEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-fail-thread" },
+      { type: "turn.started" },
+      { type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: Connection reset by peer (os error 54))" },
+      { type: "turn.failed", error: { message: "stream disconnected before completion after max retries" } },
+    ];
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  } else if (mode === "reconnect_incomplete_stream") {
+    const streamEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-incomplete-thread" },
+      { type: "turn.started" },
+      { type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: Connection reset by peer (os error 54))" },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_0",
+          type: "error",
+          message: "Falling back from WebSockets to HTTPS transport. stream disconnected before completion: Connection reset by peer (os error 54)",
+          severity: "warning",
+        },
+      },
+    ];
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  } else if (mode === "fatal_error_event_exit_zero") {
+    const streamEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-fatal-err-thread" },
+      { type: "turn.started" },
+      { type: "error", message: "Upstream account quota exceeded" },
+      {
+        type: "item.completed",
+        item: { id: "item_1", type: "agent_message", text: "{}", phase: "final_answer" },
+      },
+      { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 10 } },
+    ];
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  } else if (mode === "reconnect_empty_output_exit_zero") {
+    const streamEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-empty-thread" },
+      { type: "turn.started" },
+      { type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion)" },
+      { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 0 } },
+    ];
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  } else if (mode === "truncated_stream_exit_zero") {
+    const padBytes = Number(process.env["FAKE_CODEX_TRUNCATE_PAD_BYTES"] ?? "4096");
+    const streamEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-trunc-thread" },
+      { type: "turn.started" },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_1",
+          type: "agent_message",
+          text: JSON.stringify({ status: "ready", pad: "x".repeat(Math.max(256, padBytes)) }),
+          phase: "final_answer",
+        },
+      },
+      { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 50 } },
+    ];
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  } else if (mode === "review_approve_8ac") {
+    const reviewPayload8Ac = JSON.stringify({
+      verdict: "approve",
+      summary: "Independent read-only review verified src/tags.mjs against all 8 frozen acceptance criteria.",
+      findings: [],
+      unverifiedItems: ["Host OS kernel sandboxing is not independently enforced in V01-C1."],
+      checkedCriteria: ["AC-1", "AC-2", "AC-3", "AC-4", "AC-5", "AC-6", "AC-7", "AC-8"],
+      criteriaResults: [
+        { criterionId: "AC-1", status: "pass", evidence: "Order and duplicates preserved." },
+        { criterionId: "AC-2", status: "pass", evidence: "Whitespace-only strings filtered." },
+        { criterionId: "AC-3", status: "pass", evidence: "Empty array returns []." },
+        { criterionId: "AC-4", status: "pass", evidence: "All-empty array returns []." },
+        { criterionId: "AC-5", status: "pass", evidence: "Surrounding whitespace on non-empty tags preserved." },
+        { criterionId: "AC-6", status: "pass", evidence: "Non-array throws TypeError." },
+        { criterionId: "AC-7", status: "pass", evidence: "Input array not mutated; returns new array." },
+        { criterionId: "AC-8", status: "pass", evidence: "Only src/tags.mjs modified." },
+      ],
+    });
+    const streamEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-review-8ac-thread" },
+      { type: "turn.started" },
+      {
+        type: "item.completed",
+        item: { id: "item_1", type: "agent_message", text: reviewPayload8Ac, phase: "final_answer" },
+      },
+      {
+        type: "turn.completed",
+        usage: {
+          input_tokens: 240,
+          cached_input_tokens: 40,
+          cache_write_input_tokens: 0,
+          output_tokens: 95,
+        },
+        total_cost_usd: 0.0025,
+      },
+    ];
+    if (lastMessagePath !== null) {
+      writeFileSync(lastMessagePath, reviewPayload8Ac, "utf8");
+    }
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
+  } else if (
+    mode === "turn2_empty_after_turn1_answer" ||
+    mode === "commentary_only_exit_zero" ||
+    mode === "post_completion_answer_exit_zero" ||
+    mode === "turn2_unclosed_after_turn1_answer" ||
+    mode === "fallback_terminal_error_exit_zero" ||
+    mode === "reconnect_mixed_business_error_exit_zero" ||
+    mode === "multi_turn_missing_usage_exit_zero"
+  ) {
+    const validDesignPayload = JSON.stringify({
+      status: "ready",
+      requirementSummary: "Filter empty and whitespace-only string tags in removeEmptyTags(tags).",
+      technicalPlan: "Update src/tags.mjs filter predicate without mutating input array.",
+      modificationScope: ["src/tags.mjs"],
+      nonGoals: ["Do not touch files outside src/tags.mjs."],
+      risks: ["Low risk."],
+      openQuestions: [],
+      acceptanceCriteria: [
+        { id: "AC-1", description: "Filters empty and whitespace-only tags.", verificationMethod: "Unit test" },
+        { id: "AC-2", description: "Preserves non-empty values and order.", verificationMethod: "Unit test" },
+      ],
+    });
+    let streamEvents: Record<string, unknown>[];
+    if (mode === "turn2_empty_after_turn1_answer") {
+      streamEvents = [
+        { type: "thread.started", thread_id: "fake-codex-turn2-empty" },
+        { type: "turn.started" },
+        { type: "item.completed", item: { id: "item_1", type: "agent_message", text: validDesignPayload, phase: "final_answer" } },
+        { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 40 } },
+        { type: "turn.started" },
+        { type: "item.completed", item: { id: "item_2", type: "agent_message", text: "Re-checking files...", phase: "commentary" } },
+        { type: "turn.completed", usage: { input_tokens: 80, output_tokens: 20 } },
+      ];
+    } else if (mode === "commentary_only_exit_zero") {
+      streamEvents = [
+        { type: "thread.started", thread_id: "fake-codex-commentary-only" },
+        { type: "turn.started" },
+        // Even if commentary contains valid-looking JSON, explicit phase="commentary" MUST NOT be accepted.
+        { type: "item.completed", item: { id: "item_1", type: "agent_message", text: validDesignPayload, phase: "commentary" } },
+        { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 40 } },
+      ];
+    } else if (mode === "post_completion_answer_exit_zero") {
+      streamEvents = [
+        { type: "thread.started", thread_id: "fake-codex-post-completion" },
+        { type: "turn.started" },
+        { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 40 } },
+        { type: "item.completed", item: { id: "item_1", type: "agent_message", text: validDesignPayload, phase: "final_answer" } },
+      ];
+    } else if (mode === "turn2_unclosed_after_turn1_answer") {
+      streamEvents = [
+        { type: "thread.started", thread_id: "fake-codex-turn2-unclosed" },
+        { type: "turn.started" },
+        { type: "item.completed", item: { id: "item_1", type: "agent_message", text: validDesignPayload, phase: "final_answer" } },
+        { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 40 } },
+        { type: "turn.started" },
+        { type: "item.completed", item: { id: "item_2", type: "agent_message", text: validDesignPayload, phase: "final_answer" } },
+      ];
+    } else if (mode === "fallback_terminal_error_exit_zero") {
+      streamEvents = [
+        { type: "thread.started", thread_id: "fake-codex-fallback-terminal" },
+        { type: "turn.started" },
+        {
+          type: "item.completed",
+          item: {
+            id: "item_0",
+            type: "error",
+            message: "Falling back from WebSockets to HTTPS transport failed: 401 Unauthorized",
+            severity: "warning",
+          },
+        },
+        { type: "item.completed", item: { id: "item_1", type: "agent_message", text: validDesignPayload, phase: "final_answer" } },
+        { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 40 } },
+      ];
+    } else if (mode === "reconnect_mixed_business_error_exit_zero") {
+      streamEvents = [
+        { type: "thread.started", thread_id: "fake-codex-mixed-business-error" },
+        { type: "turn.started" },
+        {
+          type: "error",
+          message:
+            "Reconnecting... 2/5 (stream disconnected before completion: context_length_exceeded)",
+        },
+        { type: "item.completed", item: { id: "item_1", type: "agent_message", text: validDesignPayload, phase: "final_answer" } },
+        { type: "turn.completed", usage: { input_tokens: 100, output_tokens: 40 } },
+      ];
+    } else {
+      // multi_turn_missing_usage_exit_zero: Turn 1 has usage, Turn 2 completes with valid answer but NO usage.
+      streamEvents = [
+        { type: "thread.started", thread_id: "fake-codex-multiturn-missing-usage" },
+        { type: "turn.started" },
+        { type: "item.completed", item: { id: "item_1", type: "agent_message", text: "Drafting plan...", phase: "commentary" } },
+        {
+          type: "turn.completed",
+          usage: { input_tokens: 1000, cached_input_tokens: 200, cache_write_input_tokens: 0, output_tokens: 100 },
+        },
+        { type: "turn.started" },
+        { type: "item.completed", item: { id: "item_2", type: "agent_message", text: validDesignPayload, phase: "final_answer" } },
+        { type: "turn.completed" },
+      ];
+    }
+    if (lastMessagePath !== null) {
+      // Intentionally write validDesignPayload to --output-last-message to prove stale/commentary/late
+      // fallback files NEVER bypass turn-bound JSONL final-answer validation.
+      writeFileSync(lastMessagePath, validDesignPayload, "utf8");
+    }
+    for (const ev of streamEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(0);
   } else {
     if (mode === "modify_workspace" || mode === "design_modify_workspace") {
       writeFileSync(

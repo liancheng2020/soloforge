@@ -1010,3 +1010,23 @@ export function evaluateRoleModelIdentityPolicy(params: {
   }
   return { ok: true };
 }
+
+/**
+ * Classifies adapter `outcome === "failed"` accurately instead of labeling all failures
+ * as `non_zero_exit`:
+ * - Non-zero process exit code or abnormal signal termination -> "non_zero_exit"
+ * - Process exited 0 but CLI emitted a fatal error event / turn.failed / incomplete stream -> "cli_error_event"
+ * - Pre-launch or unlaunched adapter failure (exitCode === null && signal === null) -> "adapter_execution_failed"
+ */
+export function resolveAdapterFailedFailureCode(
+  adapterOutput: Pick<AdapterExecutionOutput, "processResult">,
+): "non_zero_exit" | "cli_error_event" | "adapter_execution_failed" {
+  const { exitCode, signal } = adapterOutput.processResult.summary;
+  if ((exitCode !== null && exitCode !== 0) || signal !== null) {
+    return "non_zero_exit";
+  }
+  if (exitCode === 0) {
+    return "cli_error_event";
+  }
+  return "adapter_execution_failed";
+}

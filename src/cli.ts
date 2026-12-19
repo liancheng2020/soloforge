@@ -498,6 +498,9 @@ function formatCrossReviewSummary(
     lines.push(`FreshnessMsg:  ${reusability.reason}`);
   }
   lines.push(`Decision:      ${report.orchestratorDecision}`);
+  if (report.warnings !== undefined && report.warnings.length > 0) {
+    lines.push(`Warnings:      ${report.warnings.join("; ")}`);
+  }
   if (report.sanitizedError !== null) {
     lines.push(`Error:         ${report.sanitizedError}`);
   }
@@ -546,6 +549,9 @@ function formatDesignSummary(report: DesignReport): string {
     lines.push(`Summary:       ${report.design.requirementSummary}`);
   }
   lines.push(`Decision:      ${report.orchestratorDecision}`);
+  if (report.warnings !== undefined && report.warnings.length > 0) {
+    lines.push(`Warnings:      ${report.warnings.join("; ")}`);
+  }
   if (report.sanitizedError !== null) {
     lines.push(`Error:         ${report.sanitizedError}`);
   }
@@ -571,6 +577,8 @@ function formatRoleLedgerLine(entry: CollabRoleLedgerEntry): string {
   }
   const p = entry.participant;
   const tokensStr = p.usage.totalTokens === null ? "unknown" : String(p.usage.totalTokens);
+  const cacheReadSuffix =
+    p.usage.cacheReadInputTokens !== null ? ` cacheRead=${String(p.usage.cacheReadInputTokens)}` : "";
   const billing = p.billingMode ?? p.cost.billingMode ?? "unknown";
   const costStr =
     billing === "subscription_quota"
@@ -579,7 +587,7 @@ function formatRoleLedgerLine(entry: CollabRoleLedgerEntry): string {
         ? "unknown"
         : `$${String(p.cost.totalUsd)}`;
   const authSuffix = p.authType !== undefined && p.authType !== null ? ` auth=${p.authType}` : "";
-  return `${padded}status=${entry.status}${entry.failureCode !== null ? ` (${entry.failureCode})` : ""} tool=${p.adapterName}(${p.cliVersion ?? "unknown"}) provider=${p.connectionProvider ?? "(none)"}${authSuffix} billing=${billing} mode=${p.executionMode} req=${p.model.requestedModel ?? "(none)"} ret=${p.model.returnedModel ?? "(unknown)"} up=${p.model.verifiedUpstreamModel ?? "(unverified)"} verify=${p.model.verificationStatus} tokens=${tokensStr} cost=${costStr} duration=${String(p.durationMs)}ms report=${entry.reportPath ?? "(none)"}`;
+  return `${padded}status=${entry.status}${entry.failureCode !== null ? ` (${entry.failureCode})` : ""} tool=${p.adapterName}(${p.cliVersion ?? "unknown"}) provider=${p.connectionProvider ?? "(none)"}${authSuffix} billing=${billing} mode=${p.executionMode} req=${p.model.requestedModel ?? "(none)"} ret=${p.model.returnedModel ?? "(unknown)"} up=${p.model.verifiedUpstreamModel ?? "(unverified)"} verify=${p.model.verificationStatus} tokens=${tokensStr}${cacheReadSuffix} cost=${costStr} duration=${String(p.durationMs)}ms report=${entry.reportPath ?? "(none)"}`;
 }
 
 function formatCollabSummary(report: CollabReport): string {
@@ -611,6 +619,9 @@ function formatCollabSummary(report: CollabReport): string {
     `Totals:        cliLaunches=${String(report.totals.totalCliLaunches)} tokens=${report.totals.totalTokens === null ? "unknown" : String(report.totals.totalTokens)} (complete=${String(report.totals.tokensComplete)}) costUsd=${report.totals.totalCostUsd === null ? "unknown" : String(report.totals.totalCostUsd)} (complete=${String(report.totals.costComplete)})${billingBreakdown} duration=${String(report.totals.durationMs)}ms`,
   );
   lines.push(`Decision:      ${report.orchestratorDecision}`);
+  if (report.warnings !== undefined && report.warnings.length > 0) {
+    lines.push(`Warnings:      ${report.warnings.join("; ")}`);
+  }
   if (report.sanitizedError !== null) {
     lines.push(`Error:         ${report.sanitizedError}`);
   }

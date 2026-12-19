@@ -28,7 +28,7 @@ npm ci
 # 2. TypeScript 严格类型检查（完全离线）
 npm run typecheck
 
-# 3. 编译并运行全部自动化测试（V01-A 25 项 + V01-B1 17 项 + V01-B2 12 项 + V01-C1 23 项 + V01-C2 15 项，共 92 项，完全离线）
+# 3. 编译并运行全部自动化测试（V01-A 25 项 + V01-B1 17 项 + V01-B2 12 项 + V01-C1 23 项 + V01-C2 21 项，共 98 项，完全离线）
 npm test
 
 # 4. 运行固定样例离线演示（完全离线，在临时目录执行）
@@ -160,4 +160,4 @@ npm run soloforge -- collab \
 - `test/v01a.test.ts`：V01-A 全部 25 项离线自动化测试
 - `test/fakeClaudeCli.ts` / `test/v01b1.test.ts` / `test/v01b2.test.ts`：本地 Fake Claude CLI 替身与 V01-B1/B2 全部离线自动化测试
 - `test/fakeCodexCli.ts` / `test/v01c1.test.ts`：本地 Fake Codex CLI 替身与 V01-C1 全部 23 项离线自动化测试（含角色权限矩阵、产品设计、独立只读审查、9 类反例及独立评审回归测试）
-- `test/v01c2.test.ts`：V01-C2 多角色协作、共同验收依据、双认证（ChatGPT 会员隔离 `CODEX_HOME` + DeepSeek 官方 Responses API 及严格登录态/超时/截断/未确认退出日志保护/脱敏校验）、跨模型独立性区分、会员/API 计费分离、失败阻断、超时取消与 CLI 全部 15 项离线自动化测试
+- `test/v01c2.test.ts`：V01-C2 多角色协作、共同验收依据、双认证（ChatGPT 会员隔离 `CODEX_HOME` + DeepSeek 官方 Responses API 及严格登录态/超时/截断/未确认退出日志保护/脱敏校验）、Codex JSONL 轮次绑定与重连恢复白名单、模型核验策略、Codex 单轮/多轮 Token 统计完整性、跨模型独立性区分、会员/API 计费分离、失败阻断、超时取消与 CLI 全部 21 项离线自动化测试

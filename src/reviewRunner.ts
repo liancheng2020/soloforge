@@ -3,7 +3,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promis
 import os from "node:os";
 import path from "node:path";
 import type { AdapterInternalHooks, ExecutionAdapter } from "./adapter.js";
-import { evaluateRoleModelIdentityPolicy } from "./adapterCommon.js";
+import {
+  evaluateRoleModelIdentityPolicy,
+  resolveAdapterFailedFailureCode,
+} from "./adapterCommon.js";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter.js";
 import { CodexCliAdapter } from "./codexCliAdapter.js";
 import {
@@ -1520,6 +1523,7 @@ async function runIndependentReviewInternal(
   let readOnlyCheck: ReviewerReadOnlyCheckSummary | null = null;
   let reviewOutput: StructuredReviewOutput | null = null;
   let permissionDenials: string[] = [];
+  let warnings: string[] = [];
   let status: RunStatus = "failed";
   let failureCode: FailureCode | null = null;
   let sanitizedError: string | null = null;
@@ -1610,6 +1614,7 @@ async function runIndependentReviewInternal(
       independence,
       review: reviewOutput,
       permissionDenials,
+      ...(warnings.length > 0 ? { warnings } : {}),
       sanitizedError,
       evidence,
     };
@@ -1970,6 +1975,7 @@ async function runIndependentReviewInternal(
     reviewerUsage = adapterOutput.usage;
     reviewerCost = adapterOutput.cost;
     permissionDenials = [...adapterOutput.permissionDenials];
+    warnings = [...(adapterOutput.warnings ?? [])];
 
     const stdoutAbsPath = path.join(reviewDir, "reviewer.stdout.log");
     const stderrAbsPath = path.join(reviewDir, "reviewer.stderr.log");
@@ -2204,7 +2210,7 @@ async function runIndependentReviewInternal(
 
     if (adapterOutput.outcome === "failed") {
       status = "failed";
-      failureCode = "non_zero_exit";
+      failureCode = resolveAdapterFailedFailureCode(adapterOutput);
       sanitizedError = redactText(
         adapterOutput.errorMessage ?? "Reviewer CLI exited unsuccessfully.",
         runtimeSecrets,

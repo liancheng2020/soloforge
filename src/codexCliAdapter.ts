@@ -102,11 +102,120 @@ export async function resolveAndVerifyTrustedCodexCli(
   return resolveAndVerifyTrustedCli(CODEX_CLI_SPEC, profile, workspaceDir, envSource, hooks);
 }
 
+// Strict allowlist for recoverable transport reconnect / fallback notices emitted by Codex CLI.
+// Any error event that does not match these exact transport-recovery patterns, carries an invalid
+// retry counter, or contains terminal/contradictory/unknown error text remains fatal.
+const CODEX_RECOVERABLE_RECONNECT_PATTERN =
+  /^Reconnecting\.\.\.\s+(\d+)\/(\d+)(?:\s*\((.+)\))?\.?$/i;
+const CODEX_RECOVERABLE_TRANSPORT_FALLBACK_PATTERN =
+  /^Falling back from WebSockets to HTTPS transport(?:\.(?:\s+(.+))?|:\s+(.+)|\s*\((.+)\))?$/i;
+const CODEX_TRANSIENT_OS_ERROR_SUFFIX =
+  "(?:\\s*\\(os\\s+error\\s+(?:32|54|60|104|110|10053|10054|10060)\\))?";
+const CODEX_STRICT_TRANSIENT_TRANSPORT_CLAUSE_PATTERN = new RegExp(
+  `^(?:${[
+    "stream\\s+disconnected\\s+before\\s+completion",
+    "connection\\s+reset\\s+by\\s+peer",
+    "connection\\s+(?:reset|closed(?:\\s+(?:unexpectedly|before\\s+message\\s+completed))?|lost|dropped|timed\\s+out|timeout)",
+    "broken\\s+pipe",
+    "(?:unexpected|early)\\s+(?:eof|end\\s+of\\s+file)",
+    "websockets?\\s+(?:connection\\s+)?(?:closed|disconnected|reset|timed\\s+out|timeout|lost)",
+    "transport\\s+(?:closed|disconnected|reset|timed\\s+out|timeout)",
+    "socket\\s+(?:closed|hang\\s+up|reset|timed\\s+out|timeout)",
+    "network\\s+(?:reset|interrupted|unreachable|timed\\s+out|timeout)",
+    "(?:operation\\s+|request\\s+|read\\s+)?(?:timed\\s+out|timeout)",
+    "os\\s+error\\s+(?:32|54|60|104|110|10053|10054|10060)",
+    "econnreset",
+    "etimedout",
+    "epipe",
+    "econnaborted",
+    "enetreset",
+  ].join("|")})${CODEX_TRANSIENT_OS_ERROR_SUFFIX}$`,
+  "i",
+);
+const CODEX_TERMINAL_OR_CONTRADICTORY_ERROR_PATTERN =
+  /\b(?:failed|failure|unable|cannot|can't|could[\s_-]+not|unrecoverable|fatal|abort(?:ed)?|cancel(?:led|ed)?|max[\s_-]+retries|retries?[\s_-]+exhausted|exhausted|auth(?:entication|orization)?(?:[\s_-]+(?:error|failed|rejected))?|unauthenticated|unauthorized|forbidden|permission[\s_-]+denied|access[\s_-]+denied|rejected|denied|invalid[\s_-]+(?:api[\s_-]?key|key|token|credentials?|auth|request|model)(?:[\s_-]+error)?|context[\s_-]+length[\s_-]+exceeded|content[\s_-]+policy|token[\s_-]+expired|revoked|expired|quota|insufficient[\s_-]+(?:quota|credits?|balance|funds?)|rate[\s_-]?limit(?:ed)?|too[\s_-]+many[\s_-]+requests|billing|payment|insufficient|policy|not[\s_-]+logged[\s_-]+in|suspended|bad[\s_-]+request|model[\s_-]+not[\s_-]+found|unsupported[\s_-]+model|overloaded|server[\s_-]+error|400|401|402|403|404|422|429|500|502|503)\b/i;
+
+export type CodexErrorEventClassification = "recoverable_transport" | "fatal";
+
+function isAllowedTransientTransportDetail(detail: string | undefined): boolean {
+  if (detail === undefined) {
+    return true;
+  }
+  const trimmed = detail.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  if (CODEX_TERMINAL_OR_CONTRADICTORY_ERROR_PATTERN.test(trimmed)) {
+    return false;
+  }
+  const withoutTrailingPeriod = trimmed.endsWith(".") ? trimmed.slice(0, -1).trim() : trimmed;
+  if (withoutTrailingPeriod.length === 0) {
+    return false;
+  }
+  // Require strict full-string / clause-by-clause allowlist match (at most 3 `:`-delimited clauses),
+  // so matching a network keyword can never mask unknown, business, or terminal errors.
+  const clauses = withoutTrailingPeriod.split(":");
+  if (clauses.length === 0 || clauses.length > 3) {
+    return false;
+  }
+  return clauses.every((rawClause) => {
+    const clause = rawClause.trim();
+    return clause.length > 0 && CODEX_STRICT_TRANSIENT_TRANSPORT_CLAUSE_PATTERN.test(clause);
+  });
+}
+
+export function classifyCodexErrorEvent(
+  message: string | null,
+  severity?: string | null,
+): CodexErrorEventClassification {
+  if (message === null) {
+    return "fatal";
+  }
+  const trimmed = message.trim();
+  if (trimmed.length === 0 || /[\r\n]/.test(trimmed)) {
+    return "fatal";
+  }
+  if (severity !== undefined && severity !== null) {
+    const normalizedSeverity = severity.trim().toLowerCase();
+    if (normalizedSeverity.length > 0 && normalizedSeverity !== "warning") {
+      return "fatal";
+    }
+  }
+  if (CODEX_TERMINAL_OR_CONTRADICTORY_ERROR_PATTERN.test(trimmed)) {
+    return "fatal";
+  }
+  const reconnectMatch = CODEX_RECOVERABLE_RECONNECT_PATTERN.exec(trimmed);
+  if (reconnectMatch !== null) {
+    const attempt = Number(reconnectMatch[1]);
+    const maxAttempts = Number(reconnectMatch[2]);
+    if (
+      !Number.isSafeInteger(attempt) ||
+      !Number.isSafeInteger(maxAttempts) ||
+      attempt < 1 ||
+      maxAttempts < 1 ||
+      attempt > maxAttempts
+    ) {
+      return "fatal";
+    }
+    return isAllowedTransientTransportDetail(reconnectMatch[3]) ? "recoverable_transport" : "fatal";
+  }
+  const fallbackMatch = CODEX_RECOVERABLE_TRANSPORT_FALLBACK_PATTERN.exec(trimmed);
+  if (fallbackMatch !== null) {
+    const detail = fallbackMatch[1] ?? fallbackMatch[2] ?? fallbackMatch[3];
+    return isAllowedTransientTransportDetail(detail) ? "recoverable_transport" : "fatal";
+  }
+  return "fatal";
+}
+
 export interface ParsedCodexJsonlResult {
   readonly isError: boolean;
+  readonly streamCompleted: boolean;
+  readonly hasTurnFailed: boolean;
   readonly textResponse: string | null;
   readonly textResponseValid: boolean;
   readonly errors: readonly string[];
+  readonly fatalErrors: readonly string[];
+  readonly warnings: readonly string[];
   readonly permissionDenials: readonly string[];
   readonly conversationTurns: number | null;
   readonly apiRequestCount: number | null;
@@ -206,16 +315,37 @@ export function parseCodexJsonlOutput(
   }
 
   const viaGateway = options?.viaGateway === true;
-  let isError = false;
-  const errors: string[] = [];
+  let hasTurnFailed = false;
+  let hasUnclosedTurn = false;
+  let hasPostCompletionAgentMessage = false;
+  const fatalErrors: string[] = [];
+  const warnings: string[] = [];
   const permissionDenials: string[] = [];
-  const agentMessages: string[] = [];
   let returnedModel: string | null = null;
   let upstreamAttestation: UpstreamAttestation | null = null;
   let explicitTurns: number | null = null;
-  let turnCompletedCount = 0;
+  let lastRecoverableWarningIndex = -1;
+  let lastTurnCompletedIndex = -1;
   let explicitApiRequests: number | null = null;
   let reportedCostUsd: number | null = null;
+
+  interface ActiveTurnState {
+    readonly startedExplicitly: boolean;
+    finalAnswerMessages: string[];
+    untypedAgentMessages: string[];
+    sawAnyAgentMessage: boolean;
+    sawNonFinalPhaseMessage: boolean;
+    usageRecordCount: number;
+  }
+  interface CompletedTurnSummary {
+    readonly finalText: string | null;
+    readonly sawAnyAgentMessage: boolean;
+    readonly sawNonFinalPhaseMessage: boolean;
+    readonly hasUsage: boolean;
+  }
+  let activeTurn: ActiveTurnState | null = null;
+  const completedTurns: CompletedTurnSummary[] = [];
+  let completedTurnsWithoutUsage = 0;
 
   let usageRecordCount = 0;
   let sumIn = 0;
@@ -227,7 +357,8 @@ export function parseCodexJsonlOutput(
   let countCacheRead = 0;
   let countCacheCreate = 0;
 
-  for (const event of events) {
+  for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
+    const event = events[eventIndex]!;
     const eventType = typeof event["type"] === "string" ? event["type"].trim() : "";
 
     const eventModel = readModelString(event);
@@ -274,52 +405,21 @@ export function parseCodexJsonlOutput(
       }
     }
 
-    if (eventType === "error") {
-      isError = true;
-      if (typeof event["message"] === "string" && event["message"].trim().length > 0) {
-        errors.push(event["message"].trim());
-      }
-    } else if (eventType === "turn.failed") {
-      isError = true;
-      const errObj = event["error"];
-      if (isRecord(errObj) && typeof errObj["message"] === "string" && errObj["message"].trim().length > 0) {
-        errors.push(errObj["message"].trim());
-      } else if (typeof event["message"] === "string" && event["message"].trim().length > 0) {
-        errors.push(event["message"].trim());
-      }
-    } else if (eventType === "turn.completed") {
-      turnCompletedCount += 1;
-    }
-
-    if (eventType === "item.completed" && isRecord(event["item"])) {
-      const item = event["item"];
-      const itemType = typeof item["type"] === "string" ? item["type"].trim() : "";
-      const itemModel = readModelString(item);
-      if (itemModel !== null) {
-        returnedModel = itemModel;
-      }
-      if (itemType === "agent_message" || itemType === "message") {
-        const extracted = extractTextFromAgentItem(item);
-        if (extracted !== null) {
-          agentMessages.push(extracted);
-        }
-      } else if (itemType === "error") {
-        isError = true;
-        if (typeof item["message"] === "string" && item["message"].trim().length > 0) {
-          errors.push(item["message"].trim());
-        }
-      }
-    }
-
     const rawUsage = event["usage"];
-    if (isRecord(rawUsage)) {
+    const eventHasUsage = isRecord(rawUsage);
+    if (eventHasUsage) {
       usageRecordCount += 1;
+      if (activeTurn !== null) {
+        activeTurn.usageRecordCount += 1;
+      }
       const inTok = readNonNegInt(rawUsage["input_tokens"]);
       const outTok = readNonNegInt(rawUsage["output_tokens"]);
       const cacheReadTok =
         readNonNegInt(rawUsage["cached_input_tokens"]) ??
         readNonNegInt(rawUsage["cache_read_input_tokens"]);
-      const cacheCreateTok = readNonNegInt(rawUsage["cache_creation_input_tokens"]);
+      const cacheCreateTok =
+        readNonNegInt(rawUsage["cache_write_input_tokens"]) ??
+        readNonNegInt(rawUsage["cache_creation_input_tokens"]);
       if (inTok !== null) {
         sumIn += inTok;
         countIn += 1;
@@ -337,20 +437,130 @@ export function parseCodexJsonlOutput(
         countCacheCreate += 1;
       }
     }
+
+    if (eventType === "error") {
+      const rawMessage = typeof event["message"] === "string" ? event["message"].trim() : "";
+      const rawSeverity = typeof event["severity"] === "string" ? event["severity"].trim() : null;
+      if (classifyCodexErrorEvent(rawMessage.length > 0 ? rawMessage : null, rawSeverity) === "recoverable_transport") {
+        warnings.push(rawMessage);
+        lastRecoverableWarningIndex = eventIndex;
+      } else {
+        fatalErrors.push(rawMessage.length > 0 ? rawMessage : "Codex CLI emitted an error event without a message.");
+      }
+    } else if (eventType === "turn.failed") {
+      hasTurnFailed = true;
+      activeTurn = null;
+      const errObj = event["error"];
+      if (isRecord(errObj) && typeof errObj["message"] === "string" && errObj["message"].trim().length > 0) {
+        fatalErrors.push(errObj["message"].trim());
+      } else if (typeof event["message"] === "string" && event["message"].trim().length > 0) {
+        fatalErrors.push(event["message"].trim());
+      } else {
+        fatalErrors.push("Codex CLI emitted turn.failed without an error message.");
+      }
+    } else if (eventType === "turn.started") {
+      if (activeTurn !== null) {
+        hasUnclosedTurn = true;
+      }
+      activeTurn = {
+        startedExplicitly: true,
+        finalAnswerMessages: [],
+        untypedAgentMessages: [],
+        sawAnyAgentMessage: false,
+        sawNonFinalPhaseMessage: false,
+        usageRecordCount: 0,
+      };
+    } else if (eventType === "turn.completed") {
+      const turnFinalText =
+        activeTurn !== null
+          ? activeTurn.finalAnswerMessages.length > 0
+            ? activeTurn.finalAnswerMessages[activeTurn.finalAnswerMessages.length - 1] ?? null
+            : activeTurn.untypedAgentMessages.length > 0
+              ? activeTurn.untypedAgentMessages[activeTurn.untypedAgentMessages.length - 1] ?? null
+              : null
+          : null;
+      const turnHasUsage = (activeTurn?.usageRecordCount ?? 0) > 0 || eventHasUsage;
+      if (!turnHasUsage) {
+        completedTurnsWithoutUsage += 1;
+      }
+      completedTurns.push({
+        finalText: turnFinalText,
+        sawAnyAgentMessage: activeTurn?.sawAnyAgentMessage ?? false,
+        sawNonFinalPhaseMessage: activeTurn?.sawNonFinalPhaseMessage ?? false,
+        hasUsage: turnHasUsage,
+      });
+      activeTurn = null;
+      lastTurnCompletedIndex = eventIndex;
+    }
+
+    if (eventType === "item.completed" && isRecord(event["item"])) {
+      const item = event["item"];
+      const itemType = typeof item["type"] === "string" ? item["type"].trim() : "";
+      const itemModel = readModelString(item);
+      if (itemModel !== null) {
+        returnedModel = itemModel;
+      }
+      if (itemType === "agent_message" || itemType === "message") {
+        if (activeTurn === null) {
+          if (completedTurns.length > 0) {
+            // An agent_message appearing after turn.completed without a new turn.started
+            // MUST NOT retroactively backfill or overwrite the completed turn.
+            hasPostCompletionAgentMessage = true;
+          } else {
+            // Legacy single-turn fixture compatibility when turn.started was omitted.
+            activeTurn = {
+              startedExplicitly: false,
+              finalAnswerMessages: [],
+              untypedAgentMessages: [],
+              sawAnyAgentMessage: false,
+              sawNonFinalPhaseMessage: false,
+              usageRecordCount: 0,
+            };
+          }
+        }
+        if (activeTurn !== null) {
+          activeTurn.sawAnyAgentMessage = true;
+          const extracted = extractTextFromAgentItem(item);
+          const rawPhase = item["phase"];
+          if (rawPhase === undefined || rawPhase === null) {
+            // Legacy compatibility: valid agent_message without a phase field.
+            if (extracted !== null) {
+              activeTurn.untypedAgentMessages.push(extracted);
+            }
+          } else if (typeof rawPhase === "string" && rawPhase.trim().toLowerCase() === "final_answer") {
+            if (extracted !== null) {
+              activeTurn.finalAnswerMessages.push(extracted);
+            }
+          } else {
+            // Explicit non-final phase (e.g. "commentary", "analysis") is NEVER a final answer.
+            activeTurn.sawNonFinalPhaseMessage = true;
+          }
+        }
+      } else if (itemType === "error") {
+        const rawMessage = typeof item["message"] === "string" ? item["message"].trim() : "";
+        const rawSeverity = typeof item["severity"] === "string" ? item["severity"].trim() : null;
+        if (classifyCodexErrorEvent(rawMessage.length > 0 ? rawMessage : null, rawSeverity) === "recoverable_transport") {
+          warnings.push(rawMessage);
+          lastRecoverableWarningIndex = eventIndex;
+        } else {
+          fatalErrors.push(
+            rawMessage.length > 0 ? rawMessage : "Codex CLI emitted an item error without a message.",
+          );
+        }
+      }
+    }
   }
 
-  const inputTokens = usageRecordCount > 0 && countIn === usageRecordCount ? sumIn : null;
-  const outputTokens = usageRecordCount > 0 && countOut === usageRecordCount ? sumOut : null;
+  // Multi-turn token accounting completeness: every completed turn MUST have reported usage.
+  // If any completed turn completely omitted usage, partial sums from other turns are NEVER
+  // presented as complete run totals.
+  const totalUsageSlots = usageRecordCount + completedTurnsWithoutUsage;
+  const inputTokens = totalUsageSlots > 0 && countIn === totalUsageSlots ? sumIn : null;
+  const outputTokens = totalUsageSlots > 0 && countOut === totalUsageSlots ? sumOut : null;
   const cacheReadInputTokens =
-    usageRecordCount > 0 && countCacheRead === usageRecordCount ? sumCacheRead : null;
+    totalUsageSlots > 0 && countCacheRead === totalUsageSlots ? sumCacheRead : null;
   const cacheCreationInputTokens =
-    usageRecordCount > 0 && countCacheCreate === usageRecordCount ? sumCacheCreate : null;
-  const hasIncompleteUsageAggregation =
-    usageRecordCount > 0 &&
-    ((countIn > 0 && countIn < usageRecordCount) ||
-      (countOut > 0 && countOut < usageRecordCount) ||
-      (countCacheRead > 0 && countCacheRead < usageRecordCount) ||
-      (countCacheCreate > 0 && countCacheCreate < usageRecordCount));
+    totalUsageSlots > 0 && countCacheCreate === totalUsageSlots ? sumCacheCreate : null;
 
   const hasCoreTokens = inputTokens !== null && outputTokens !== null;
   const hasAnyTokens =
@@ -358,10 +568,34 @@ export function parseCodexJsonlOutput(
     outputTokens !== null ||
     cacheReadInputTokens !== null ||
     cacheCreationInputTokens !== null;
-  const totalTokens =
-    hasCoreTokens && !hasIncompleteUsageAggregation
-      ? inputTokens + outputTokens + (cacheReadInputTokens ?? 0) + (cacheCreationInputTokens ?? 0)
-      : null;
+  // In OpenAI / Codex Responses API usage semantics, cached_input_tokens (and cache_write_input_tokens)
+  // are breakdown subsets already included inside input_tokens; never double-add them to totalTokens.
+  const totalTokens = hasCoreTokens ? inputTokens + outputTokens : null;
+
+  const turnCompletedCount = completedTurns.length;
+  const streamCompleted =
+    turnCompletedCount > 0 && activeTurn === null && !hasUnclosedTurn && !hasTurnFailed;
+  const recoveredAfterTransportWarnings =
+    warnings.length === 0 || (streamCompleted && lastTurnCompletedIndex > lastRecoverableWarningIndex);
+  const isError =
+    hasTurnFailed || fatalErrors.length > 0 || !streamCompleted || !recoveredAfterTransportWarnings;
+  const errors: string[] = !isError
+    ? []
+    : fatalErrors.length > 0
+      ? [...fatalErrors]
+      : hasTurnFailed
+        ? ["Codex CLI reported turn.failed without an error message."]
+        : !streamCompleted
+          ? [
+              ...warnings,
+              hasUnclosedTurn || activeTurn !== null
+                ? "Codex CLI event stream contained an unclosed turn without a confirming turn.completed event."
+                : "Codex CLI event stream ended without a confirming turn.completed event.",
+            ]
+          : [
+              ...warnings,
+              "Codex CLI emitted transport reconnect/fallback warning(s) without a subsequent confirming turn.completed event.",
+            ];
 
   const usageSource: UsageDataSource = hasAnyTokens
     ? executionMode === "fake_cli"
@@ -409,19 +643,37 @@ export function parseCodexJsonlOutput(
     explicitTurns !== null ? explicitTurns : turnCompletedCount > 0 ? turnCompletedCount : null;
   const apiRequestCount = explicitApiRequests;
 
-  const lastAgentMessage = agentMessages.length > 0 ? agentMessages[agentMessages.length - 1] ?? null : null;
+  const lastCompletedTurn =
+    completedTurns.length > 0 ? completedTurns[completedTurns.length - 1] ?? null : null;
   const fallbackMessage =
     typeof options?.lastMessageFallback === "string" && options.lastMessageFallback.trim().length > 0
       ? options.lastMessageFallback.trim()
       : null;
-  const textResponse = lastAgentMessage ?? fallbackMessage;
+  // Only allow --output-last-message fallback for a clean single-turn completion that emitted no
+  // agent_message items at all (never masking commentary-only, multi-turn empty, or post-completion output).
+  const canUseLastMessageFallback =
+    streamCompleted &&
+    recoveredAfterTransportWarnings &&
+    completedTurns.length === 1 &&
+    lastCompletedTurn !== null &&
+    !lastCompletedTurn.sawAnyAgentMessage &&
+    !lastCompletedTurn.sawNonFinalPhaseMessage &&
+    !hasPostCompletionAgentMessage;
+  const textResponse =
+    streamCompleted && recoveredAfterTransportWarnings && lastCompletedTurn !== null
+      ? lastCompletedTurn.finalText ?? (canUseLastMessageFallback ? fallbackMessage : null)
+      : null;
   const textResponseValid = textResponse !== null && textResponse.trim().length > 0;
 
   return {
     isError,
+    streamCompleted,
+    hasTurnFailed,
     textResponse,
     textResponseValid,
     errors,
+    fatalErrors,
+    warnings,
     permissionDenials,
     conversationTurns,
     apiRequestCount,
@@ -1932,6 +2184,11 @@ export class CodexCliAdapter implements ExecutionAdapter {
         lastMessageFallback,
       },
     );
+    const redactedWarnings =
+      parsed !== null
+        ? parsed.warnings.map((warning) => redactText(warning, runtimeSecrets))
+        : [];
+    const warningsField = redactedWarnings.length > 0 ? { warnings: redactedWarnings } : {};
 
     if (processResult.summary.exitCode !== 0) {
       const modelVerification =
@@ -1946,8 +2203,10 @@ export class CodexCliAdapter implements ExecutionAdapter {
       const detail =
         parsed !== null && parsed.errors.length > 0
           ? parsed.errors.join("; ")
-          : processResult.stderr.trim().slice(0, 400) ||
-            `Codex CLI exited with code ${String(processResult.summary.exitCode)}.`;
+          : parsed !== null && parsed.warnings.length > 0
+            ? parsed.warnings.join("; ")
+            : processResult.stderr.trim().slice(0, 400) ||
+              `Codex CLI exited with code ${String(processResult.summary.exitCode)}.`;
       return {
         adapterName: "codex_cli",
         executionMode: resolution.executionMode,
@@ -1963,10 +2222,33 @@ export class CodexCliAdapter implements ExecutionAdapter {
         textResponseSucceeded: parsed?.textResponseValid ?? false,
         actorClaim: null,
         permissionDenials: parsed?.permissionDenials ?? [],
+        ...warningsField,
         modelVerification,
         usage: parsed?.usage ?? fallbackUsage,
         cost: parsed?.cost ?? fallbackCost,
         errorMessage: redactText(detail, runtimeSecrets),
+      };
+    }
+
+    if (processResult.summary.outputTruncated) {
+      return {
+        adapterName: "codex_cli",
+        executionMode: resolution.executionMode,
+        source: "codex_cli",
+        isAi,
+        cliVersion,
+        processResult,
+        outcome: "corrupted_output",
+        textResponse: null,
+        textResponseSucceeded: false,
+        actorClaim: null,
+        permissionDenials: parsed?.permissionDenials ?? [],
+        ...warningsField,
+        modelVerification: unverifiedModel,
+        usage: fallbackUsage,
+        cost: fallbackCost,
+        errorMessage:
+          "Codex CLI stdout was truncated at the configured maxOutputBytes limit; refusing to trust incomplete JSONL output.",
       };
     }
 
@@ -2010,6 +2292,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
         textResponseSucceeded: parsed.textResponseValid,
         actorClaim: null,
         permissionDenials: parsed.permissionDenials,
+        ...warningsField,
         modelVerification,
         usage: parsed.usage,
         cost: parsed.cost,
@@ -2030,6 +2313,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
         textResponseSucceeded: parsed.textResponseValid,
         actorClaim: null,
         permissionDenials: [],
+        ...warningsField,
         modelVerification,
         usage: parsed.usage,
         cost: parsed.cost,
@@ -2037,6 +2321,28 @@ export class CodexCliAdapter implements ExecutionAdapter {
           parsed.errors.join("; ") || "Codex CLI reported an execution error event.",
           runtimeSecrets,
         ),
+      };
+    }
+
+    if (redactedWarnings.length > 0 && !parsed.textResponseValid) {
+      return {
+        adapterName: "codex_cli",
+        executionMode: resolution.executionMode,
+        source: "codex_cli",
+        isAi,
+        cliVersion,
+        processResult,
+        outcome: "failed",
+        textResponse: null,
+        textResponseSucceeded: false,
+        actorClaim: null,
+        permissionDenials: [],
+        ...warningsField,
+        modelVerification,
+        usage: parsed.usage,
+        cost: parsed.cost,
+        errorMessage:
+          "Codex CLI emitted transport reconnect/fallback warnings and exited 0 without producing a valid final response; recovery not confirmed.",
       };
     }
 
@@ -2052,6 +2358,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
       textResponseSucceeded: parsed.textResponseValid,
       actorClaim: null,
       permissionDenials: [],
+      ...warningsField,
       modelVerification,
       usage: parsed.usage,
       cost: parsed.cost,

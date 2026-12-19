@@ -44,7 +44,7 @@
           "outputTokens": 95,
           "cacheReadInputTokens": 40,
           "cacheCreationInputTokens": null,
-          "totalTokens": 375,
+          "totalTokens": 335,
           "source": "simulated_fake_cli"
         },
         "cost": {
@@ -138,7 +138,7 @@
           "outputTokens": 95,
           "cacheReadInputTokens": 40,
           "cacheCreationInputTokens": null,
-          "totalTokens": 375,
+          "totalTokens": 335,
           "source": "simulated_fake_cli"
         },
         "cost": {
@@ -192,7 +192,7 @@
   "totals": {
     "durationMs": 1250,
     "totalCliLaunches": 3,
-    "totalTokens": 2490,
+    "totalTokens": 2410,
     "tokensComplete": true,
     "totalCostUsd": 0.0175,
     "costComplete": true

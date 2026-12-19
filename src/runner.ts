@@ -8,7 +8,10 @@ import type {
   AdapterPreflightResult,
   ExecutionAdapter,
 } from "./adapter.js";
-import { evaluateRoleModelIdentityPolicy } from "./adapterCommon.js";
+import {
+  evaluateRoleModelIdentityPolicy,
+  resolveAdapterFailedFailureCode,
+} from "./adapterCommon.js";
 import { ClaudeCodeAdapter } from "./claudeCodeAdapter.js";
 import { CodexCliAdapter } from "./codexCliAdapter.js";
 import {
@@ -870,6 +873,7 @@ async function executeManagedRunInner(
   };
   let textResponse: string | null = null;
   let permissionDenials: readonly string[] = [];
+  let warnings: readonly string[] = [];
   const stages: {
     textResponseSucceeded: boolean;
     codeModificationSucceeded: boolean;
@@ -935,6 +939,7 @@ async function executeManagedRunInner(
             stages: { ...stages } satisfies VerificationStagesSummary,
             textResponse,
             permissionDenials: [...permissionDenials],
+            ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
             cleanReplayAssertions,
             ...(resolvedFrozenDesign !== null
               ? {
@@ -1242,6 +1247,7 @@ async function executeManagedRunInner(
     costSummary = adapterOutput.cost;
     textResponse = adapterOutput.textResponse;
     permissionDenials = adapterOutput.permissionDenials;
+    warnings = adapterOutput.warnings ?? [];
     stages.textResponseSucceeded = adapterOutput.textResponseSucceeded;
 
     const persistActorLogs = async (): Promise<void> => {
@@ -1361,7 +1367,7 @@ async function executeManagedRunInner(
       await captureAndSaveDiff();
       return await finalize(
         "failed",
-        "non_zero_exit",
+        resolveAdapterFailedFailureCode(adapterOutput),
         adapterOutput.errorMessage ?? "Adapter execution failed.",
       );
     }

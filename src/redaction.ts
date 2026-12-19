@@ -834,6 +834,9 @@ export function sanitizeRunReport(
           })),
         }
       : {}),
+    ...(report.warnings !== undefined
+      ? { warnings: report.warnings.map((item) => redactText(item, extraSecrets)) }
+      : {}),
   };
 }
 
@@ -1023,6 +1026,9 @@ export function sanitizeCrossReviewReport(
         ? null
         : sanitizeStructuredReviewOutput(report.review, extraSecrets),
     permissionDenials: report.permissionDenials.map((item) => redactText(item, extraSecrets)),
+    ...(report.warnings !== undefined
+      ? { warnings: report.warnings.map((item) => redactText(item, extraSecrets)) }
+      : {}),
     sanitizedError:
       report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
     evidence: {
@@ -1106,6 +1112,9 @@ export function sanitizeDesignReport(
     design:
       report.design === null ? null : sanitizeStructuredDesignOutput(report.design, extraSecrets),
     permissionDenials: report.permissionDenials.map((item) => redactText(item, extraSecrets)),
+    ...(report.warnings !== undefined
+      ? { warnings: report.warnings.map((item) => redactText(item, extraSecrets)) }
+      : {}),
     sanitizedError:
       report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
     evidence: {
@@ -1187,6 +1196,9 @@ export function sanitizeCollabReport(
             reason: redactText(report.independence.reason, extraSecrets),
           },
     totals: { ...report.totals },
+    ...(report.warnings !== undefined
+      ? { warnings: report.warnings.map((item) => redactText(item, extraSecrets)) }
+      : {}),
     sanitizedError:
       report.sanitizedError === null ? null : redactText(report.sanitizedError, extraSecrets),
     evidence: {
