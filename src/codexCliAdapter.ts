@@ -102,13 +102,19 @@ export async function resolveAndVerifyTrustedCodexCli(
   return resolveAndVerifyTrustedCli(CODEX_CLI_SPEC, profile, workspaceDir, envSource, hooks);
 }
 
-// Strict allowlist for recoverable transport reconnect / fallback notices emitted by Codex CLI.
-// Any error event that does not match these exact transport-recovery patterns, carries an invalid
-// retry counter, or contains terminal/contradictory/unknown error text remains fatal.
+// Strict allowlist for recoverable transport reconnect / fallback notices and local model metadata
+// fallback warnings emitted by Codex CLI.
+// Any error event that does not match these exact patterns, carries an invalid retry counter,
+// lacks required warning severity, or contains terminal/contradictory/unknown error text remains fatal.
 const CODEX_RECOVERABLE_RECONNECT_PATTERN =
   /^Reconnecting\.\.\.\s+(\d+)\/(\d+)(?:\s*\((.+)\))?\.?$/i;
 const CODEX_RECOVERABLE_TRANSPORT_FALLBACK_PATTERN =
   /^Falling back from WebSockets to HTTPS transport(?:\.(?:\s+(.+))?|:\s+(.+)|\s*\((.+)\))?$/i;
+// Non-fatal local catalog notice emitted when a custom/third-party model slug is absent from Codex CLI's
+// bundled model metadata table. Does NOT hardcode any provider/model name, requires a single clean model
+// identifier inside backticks, exact fallback phrasing with no extra clauses, and severity="warning".
+const CODEX_RECOVERABLE_MODEL_METADATA_FALLBACK_PATTERN =
+  /^Model metadata for `([A-Za-z0-9][A-Za-z0-9._:/@-]{0,127})` not found\. Defaulting to fallback metadata; this can degrade performance and cause issues\.$/;
 const CODEX_TRANSIENT_OS_ERROR_SUFFIX =
   "(?:\\s*\\(os\\s+error\\s+(?:32|54|60|104|110|10053|10054|10060)\\))?";
 const CODEX_STRICT_TRANSIENT_TRANSPORT_CLAUSE_PATTERN = new RegExp(
@@ -135,7 +141,10 @@ const CODEX_STRICT_TRANSIENT_TRANSPORT_CLAUSE_PATTERN = new RegExp(
 const CODEX_TERMINAL_OR_CONTRADICTORY_ERROR_PATTERN =
   /\b(?:failed|failure|unable|cannot|can't|could[\s_-]+not|unrecoverable|fatal|abort(?:ed)?|cancel(?:led|ed)?|max[\s_-]+retries|retries?[\s_-]+exhausted|exhausted|auth(?:entication|orization)?(?:[\s_-]+(?:error|failed|rejected))?|unauthenticated|unauthorized|forbidden|permission[\s_-]+denied|access[\s_-]+denied|rejected|denied|invalid[\s_-]+(?:api[\s_-]?key|key|token|credentials?|auth|request|model)(?:[\s_-]+error)?|context[\s_-]+length[\s_-]+exceeded|content[\s_-]+policy|token[\s_-]+expired|revoked|expired|quota|insufficient[\s_-]+(?:quota|credits?|balance|funds?)|rate[\s_-]?limit(?:ed)?|too[\s_-]+many[\s_-]+requests|billing|payment|insufficient|policy|not[\s_-]+logged[\s_-]+in|suspended|bad[\s_-]+request|model[\s_-]+not[\s_-]+found|unsupported[\s_-]+model|overloaded|server[\s_-]+error|400|401|402|403|404|422|429|500|502|503)\b/i;
 
-export type CodexErrorEventClassification = "recoverable_transport" | "fatal";
+export type CodexErrorEventClassification =
+  | "recoverable_transport"
+  | "recoverable_model_metadata_fallback"
+  | "fatal";
 
 function isAllowedTransientTransportDetail(detail: string | undefined): boolean {
   if (detail === undefined) {
@@ -175,10 +184,14 @@ export function classifyCodexErrorEvent(
   if (trimmed.length === 0 || /[\r\n]/.test(trimmed)) {
     return "fatal";
   }
+  let normalizedSeverity: string | null = null;
   if (severity !== undefined && severity !== null) {
-    const normalizedSeverity = severity.trim().toLowerCase();
-    if (normalizedSeverity.length > 0 && normalizedSeverity !== "warning") {
-      return "fatal";
+    const norm = severity.trim().toLowerCase();
+    if (norm.length > 0) {
+      if (norm !== "warning") {
+        return "fatal";
+      }
+      normalizedSeverity = norm;
     }
   }
   if (CODEX_TERMINAL_OR_CONTRADICTORY_ERROR_PATTERN.test(trimmed)) {
@@ -204,8 +217,20 @@ export function classifyCodexErrorEvent(
     const detail = fallbackMatch[1] ?? fallbackMatch[2] ?? fallbackMatch[3];
     return isAllowedTransientTransportDetail(detail) ? "recoverable_transport" : "fatal";
   }
+  if (
+    normalizedSeverity === "warning" &&
+    CODEX_RECOVERABLE_MODEL_METADATA_FALLBACK_PATTERN.test(trimmed)
+  ) {
+    return "recoverable_model_metadata_fallback";
+  }
   return "fatal";
 }
+
+export type CodexModelEvidenceSource =
+  | "turn.completed"
+  | "response.completed"
+  | "item.completed:agent_message"
+  | "none";
 
 export interface ParsedCodexJsonlResult {
   readonly isError: boolean;
@@ -222,6 +247,7 @@ export interface ParsedCodexJsonlResult {
   readonly usage: UsageSummary;
   readonly cost: CostSummary;
   readonly returnedModel: string | null;
+  readonly returnedModelSource: CodexModelEvidenceSource;
   readonly upstreamAttestation: UpstreamAttestation | null;
 }
 
@@ -248,14 +274,139 @@ function extractTextFromAgentItem(item: Record<string, unknown>): string | null 
   return null;
 }
 
-function readModelString(record: Record<string, unknown>): string | null {
-  for (const key of ["model", "response_model"]) {
-    const val = record[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      return val.trim();
+const SYNTHETIC_MODEL_PLACEHOLDER_PATTERN = /^<[^>]+>$/;
+
+function readSafeModelId(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    /[\r\n\0]/.test(trimmed) ||
+    SYNTHETIC_MODEL_PLACEHOLDER_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function hasTruthyErrorProperty(value: unknown): boolean {
+  if (value === undefined || value === null || value === false) {
+    return false;
+  }
+  if (typeof value === "string") {
+    return value.trim().length > 0;
+  }
+  return true;
+}
+
+function isCodexFailure(record: Record<string, unknown>): boolean {
+  if (record["is_error"] === true || record["is_api_error_message"] === true) {
+    return true;
+  }
+  if (hasTruthyErrorProperty(record["error"])) {
+    return true;
+  }
+  const rawSeverity = record["severity"];
+  if (typeof rawSeverity === "string") {
+    const normalizedSeverity = rawSeverity.trim().toLowerCase();
+    if (normalizedSeverity === "error" || normalizedSeverity === "fatal") {
+      return true;
     }
   }
-  return null;
+  const rawStatus = record["status"];
+  if (typeof rawStatus === "string") {
+    const normalizedStatus = rawStatus.trim().toLowerCase();
+    if (
+      normalizedStatus === "failed" ||
+      normalizedStatus === "error" ||
+      normalizedStatus === "cancelled" ||
+      normalizedStatus === "canceled" ||
+      normalizedStatus === "incomplete"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isCodexErrorOrDiagnosticRecord(record: Record<string, unknown>): boolean {
+  const severity = record["severity"];
+  return isCodexFailure(record) ||
+    (typeof severity === "string" && /^(warning|diagnostic)$/i.test(severity.trim()));
+}
+
+function completionFailureMessage(record: Record<string, unknown>, eventType: string): string {
+  const error = record["error"];
+  const message = isRecord(error) ? error["message"] : error;
+  for (const detail of [message, record["message"], record["status"]]) {
+    if (typeof detail === "string" && detail.trim()) {
+      return detail.trim();
+    }
+  }
+  return `Codex CLI emitted an error-flagged ${eventType} event.`;
+}
+
+function completionUsage(event: Record<string, unknown>): Record<string, unknown> | null {
+  if (isRecord(event["usage"])) {
+    return event["usage"];
+  }
+  const response = event["response"];
+  return isRecord(response) && isRecord(response["usage"]) ? response["usage"] : null;
+}
+
+/**
+ * Extracts a returned model identifier ONLY from an already-validated trusted response record
+ * (turn.completed, response.completed, or a turn-bound non-error final agent_message item).
+ * Priority reflects explicit response semantics: response_model > response.model > model.
+ * Never call this on local diagnostic, error, reconnect, metadata fallback, thread/turn init,
+ * tool execution, or sub-agent events.
+ */
+function extractTrustedModelFromRecord(record: Record<string, unknown>): string | null {
+  if (isCodexErrorOrDiagnosticRecord(record)) {
+    return null;
+  }
+  const explicitResponseModel = readSafeModelId(record["response_model"]);
+  if (explicitResponseModel !== null) {
+    return explicitResponseModel;
+  }
+  const nestedResponse = record["response"];
+  if (isRecord(nestedResponse) && !isCodexErrorOrDiagnosticRecord(nestedResponse)) {
+    const nestedModel =
+      readSafeModelId(nestedResponse["response_model"]) ??
+      readSafeModelId(nestedResponse["model"]);
+    if (nestedModel !== null) {
+      return nestedModel;
+    }
+  }
+  return readSafeModelId(record["model"]);
+}
+
+/**
+ * Extracts upstream attestation ONLY from trusted completed response events
+ * (turn.completed / response.completed) that carry no error or diagnostic markers.
+ */
+function extractTrustedUpstreamAttestation(
+  record: Record<string, unknown>,
+): UpstreamAttestation | null {
+  if (isCodexErrorOrDiagnosticRecord(record)) {
+    return null;
+  }
+  const rawAttestation = record["upstream_attestation"];
+  if (!isRecord(rawAttestation)) {
+    return null;
+  }
+  const verifiedUpstreamModel = readSafeModelId(rawAttestation["verified_upstream_model"]);
+  const requestId =
+    typeof rawAttestation["request_id"] === "string" ? rawAttestation["request_id"].trim() : "";
+  if (verifiedUpstreamModel === null || requestId.length === 0 || /[\r\n\0]/.test(requestId)) {
+    return null;
+  }
+  return {
+    verifiedUpstreamModel,
+    requestId,
+  };
 }
 
 export function buildControlledProviderConfigToml(
@@ -321,8 +472,6 @@ export function parseCodexJsonlOutput(
   const fatalErrors: string[] = [];
   const warnings: string[] = [];
   const permissionDenials: string[] = [];
-  let returnedModel: string | null = null;
-  let upstreamAttestation: UpstreamAttestation | null = null;
   let explicitTurns: number | null = null;
   let lastRecoverableWarningIndex = -1;
   let lastTurnCompletedIndex = -1;
@@ -330,18 +479,20 @@ export function parseCodexJsonlOutput(
   let reportedCostUsd: number | null = null;
 
   interface ActiveTurnState {
-    readonly startedExplicitly: boolean;
-    finalAnswerMessages: string[];
-    untypedAgentMessages: string[];
+    answer: { text: string; model: string | null; explicitFinal: boolean } | null;
+    completedResponse: Record<string, unknown> | null;
+    responseUsage: Record<string, unknown> | null;
+    responseMetrics: Record<string, unknown> | null;
     sawAnyAgentMessage: boolean;
     sawNonFinalPhaseMessage: boolean;
-    usageRecordCount: number;
   }
   interface CompletedTurnSummary {
     readonly finalText: string | null;
     readonly sawAnyAgentMessage: boolean;
     readonly sawNonFinalPhaseMessage: boolean;
-    readonly hasUsage: boolean;
+    readonly returnedModel: string | null;
+    readonly returnedModelSource: CodexModelEvidenceSource;
+    readonly upstreamAttestation: UpstreamAttestation | null;
   }
   let activeTurn: ActiveTurnState | null = null;
   const completedTurns: CompletedTurnSummary[] = [];
@@ -357,29 +508,48 @@ export function parseCodexJsonlOutput(
   let countCacheRead = 0;
   let countCacheCreate = 0;
 
-  for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
-    const event = events[eventIndex]!;
-    const eventType = typeof event["type"] === "string" ? event["type"].trim() : "";
+  const createActiveTurn = (): ActiveTurnState => ({
+    answer: null,
+    completedResponse: null,
+    responseUsage: null,
+    responseMetrics: null,
+    sawAnyAgentMessage: false,
+    sawNonFinalPhaseMessage: false,
+  });
 
-    const eventModel = readModelString(event);
-    if (eventModel !== null) {
-      returnedModel = eventModel;
+  const recordUsageObject = (rawUsage: unknown): boolean => {
+    if (!isRecord(rawUsage)) {
+      return false;
     }
-
-    const rawAttestation = event["upstream_attestation"];
-    if (
-      isRecord(rawAttestation) &&
-      typeof rawAttestation["verified_upstream_model"] === "string" &&
-      rawAttestation["verified_upstream_model"].trim().length > 0 &&
-      typeof rawAttestation["request_id"] === "string" &&
-      rawAttestation["request_id"].trim().length > 0
-    ) {
-      upstreamAttestation = {
-        verifiedUpstreamModel: rawAttestation["verified_upstream_model"].trim(),
-        requestId: rawAttestation["request_id"].trim(),
-      };
+    usageRecordCount += 1;
+    const inTok = readNonNegInt(rawUsage["input_tokens"]);
+    const outTok = readNonNegInt(rawUsage["output_tokens"]);
+    const cacheReadTok =
+      readNonNegInt(rawUsage["cached_input_tokens"]) ??
+      readNonNegInt(rawUsage["cache_read_input_tokens"]);
+    const cacheCreateTok =
+      readNonNegInt(rawUsage["cache_write_input_tokens"]) ??
+      readNonNegInt(rawUsage["cache_creation_input_tokens"]);
+    if (inTok !== null) {
+      sumIn += inTok;
+      countIn += 1;
     }
+    if (outTok !== null) {
+      sumOut += outTok;
+      countOut += 1;
+    }
+    if (cacheReadTok !== null) {
+      sumCacheRead += cacheReadTok;
+      countCacheRead += 1;
+    }
+    if (cacheCreateTok !== null) {
+      sumCacheCreate += cacheCreateTok;
+      countCacheCreate += 1;
+    }
+    return true;
+  };
 
+  const recordCompletionMetrics = (event: Record<string, unknown>): void => {
     const numTurns = readNonNegInt(event["num_turns"]);
     if (numTurns !== null) {
       explicitTurns = numTurns;
@@ -392,7 +562,13 @@ export function parseCodexJsonlOutput(
     if (costVal !== null) {
       reportedCostUsd = costVal;
     }
+  };
 
+  for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
+    const event = events[eventIndex]!;
+    const eventType = typeof event["type"] === "string" ? event["type"].trim() : "";
+
+    // Fail-closed security signal: capture permission denials from any event.
     if (Array.isArray(event["permission_denials"])) {
       for (const denial of event["permission_denials"]) {
         if (typeof denial === "string" && denial.trim().length > 0) {
@@ -405,39 +581,8 @@ export function parseCodexJsonlOutput(
       }
     }
 
-    const rawUsage = event["usage"];
-    const eventHasUsage = isRecord(rawUsage);
-    if (eventHasUsage) {
-      usageRecordCount += 1;
-      if (activeTurn !== null) {
-        activeTurn.usageRecordCount += 1;
-      }
-      const inTok = readNonNegInt(rawUsage["input_tokens"]);
-      const outTok = readNonNegInt(rawUsage["output_tokens"]);
-      const cacheReadTok =
-        readNonNegInt(rawUsage["cached_input_tokens"]) ??
-        readNonNegInt(rawUsage["cache_read_input_tokens"]);
-      const cacheCreateTok =
-        readNonNegInt(rawUsage["cache_write_input_tokens"]) ??
-        readNonNegInt(rawUsage["cache_creation_input_tokens"]);
-      if (inTok !== null) {
-        sumIn += inTok;
-        countIn += 1;
-      }
-      if (outTok !== null) {
-        sumOut += outTok;
-        countOut += 1;
-      }
-      if (cacheReadTok !== null) {
-        sumCacheRead += cacheReadTok;
-        countCacheRead += 1;
-      }
-      if (cacheCreateTok !== null) {
-        sumCacheCreate += cacheCreateTok;
-        countCacheCreate += 1;
-      }
-    }
-
+    // Local diagnostic, error, reconnect, init, and metadata-fallback events MUST NEVER supply
+    // or overwrite returnedModel, upstreamAttestation, usage, or completion metrics.
     if (eventType === "error") {
       const rawMessage = typeof event["message"] === "string" ? event["message"].trim() : "";
       const rawSeverity = typeof event["severity"] === "string" ? event["severity"].trim() : null;
@@ -447,7 +592,10 @@ export function parseCodexJsonlOutput(
       } else {
         fatalErrors.push(rawMessage.length > 0 ? rawMessage : "Codex CLI emitted an error event without a message.");
       }
-    } else if (eventType === "turn.failed") {
+      continue;
+    }
+
+    if (eventType === "turn.failed") {
       hasTurnFailed = true;
       activeTurn = null;
       const errObj = event["error"];
@@ -458,88 +606,135 @@ export function parseCodexJsonlOutput(
       } else {
         fatalErrors.push("Codex CLI emitted turn.failed without an error message.");
       }
-    } else if (eventType === "turn.started") {
+      continue;
+    }
+
+    if (eventType === "turn.started") {
       if (activeTurn !== null) {
         hasUnclosedTurn = true;
       }
-      activeTurn = {
-        startedExplicitly: true,
-        finalAnswerMessages: [],
-        untypedAgentMessages: [],
-        sawAnyAgentMessage: false,
-        sawNonFinalPhaseMessage: false,
-        usageRecordCount: 0,
-      };
-    } else if (eventType === "turn.completed") {
-      const turnFinalText =
-        activeTurn !== null
-          ? activeTurn.finalAnswerMessages.length > 0
-            ? activeTurn.finalAnswerMessages[activeTurn.finalAnswerMessages.length - 1] ?? null
-            : activeTurn.untypedAgentMessages.length > 0
-              ? activeTurn.untypedAgentMessages[activeTurn.untypedAgentMessages.length - 1] ?? null
-              : null
-          : null;
-      const turnHasUsage = (activeTurn?.usageRecordCount ?? 0) > 0 || eventHasUsage;
-      if (!turnHasUsage) {
+      activeTurn = createActiveTurn();
+      continue;
+    }
+
+    const failedResponse = eventType === "response.failed" || eventType === "response.incomplete";
+    if (failedResponse || eventType === "turn.completed" || eventType === "response.completed") {
+      const nested = isRecord(event["response"]) ? event["response"] : null;
+      // A successful envelope cannot supersede a terminal failure in the response.
+      const nestedFailure = nested !== null && isCodexFailure(nested);
+      if (failedResponse || nestedFailure || isCodexFailure(event)) {
+        hasTurnFailed = true;
+        activeTurn = null;
+        fatalErrors.push(completionFailureMessage(nestedFailure ? nested : event, eventType));
+        continue;
+      }
+      if (isCodexErrorOrDiagnosticRecord(event) || (nested && isCodexErrorOrDiagnosticRecord(nested))) {
+        continue;
+      }
+    }
+
+    if (eventType === "response.completed") {
+      if (activeTurn === null && completedTurns.length > 0) {
+        continue;
+      }
+      activeTurn ??= createActiveTurn();
+      // A new response cannot certify the previous answer. Usage is accounted per turn,
+      // independently of which response supplied the final text.
+      if (activeTurn.completedResponse !== null) {
+        activeTurn.answer = null;
+      }
+      activeTurn.completedResponse = event;
+      activeTurn.responseUsage = completionUsage(event) ?? activeTurn.responseUsage;
+      activeTurn.responseMetrics = event;
+      continue;
+    }
+
+    if (eventType === "turn.completed") {
+      const response = activeTurn?.completedResponse;
+      const answer = activeTurn?.answer;
+      const usage = completionUsage(event) ?? activeTurn?.responseUsage;
+      if (!recordUsageObject(usage)) {
         completedTurnsWithoutUsage += 1;
       }
+      if (activeTurn?.responseMetrics) {
+        recordCompletionMetrics(activeTurn.responseMetrics);
+      }
+      recordCompletionMetrics(event);
+
+      const turnModel = extractTrustedModelFromRecord(event);
+      const responseModel = response ? extractTrustedModelFromRecord(response) : null;
+      const source: CodexModelEvidenceSource = turnModel
+        ? "turn.completed"
+        : responseModel
+          ? "response.completed"
+          : answer?.model
+            ? "item.completed:agent_message"
+            : "none";
       completedTurns.push({
-        finalText: turnFinalText,
+        finalText: answer?.text ?? null,
         sawAnyAgentMessage: activeTurn?.sawAnyAgentMessage ?? false,
         sawNonFinalPhaseMessage: activeTurn?.sawNonFinalPhaseMessage ?? false,
-        hasUsage: turnHasUsage,
+        returnedModel: turnModel ?? responseModel ?? answer?.model ?? null,
+        returnedModelSource: source,
+        upstreamAttestation: extractTrustedUpstreamAttestation(event) ??
+          (response ? extractTrustedUpstreamAttestation(response) : null),
       });
       activeTurn = null;
       lastTurnCompletedIndex = eventIndex;
+      continue;
     }
 
     if (eventType === "item.completed" && isRecord(event["item"])) {
       const item = event["item"];
       const itemType = typeof item["type"] === "string" ? item["type"].trim() : "";
-      const itemModel = readModelString(item);
-      if (itemModel !== null) {
-        returnedModel = itemModel;
-      }
       if (itemType === "agent_message" || itemType === "message") {
         if (activeTurn === null) {
           if (completedTurns.length > 0) {
             // An agent_message appearing after turn.completed without a new turn.started
-            // MUST NOT retroactively backfill or overwrite the completed turn.
+            // MUST NOT retroactively backfill or overwrite the completed turn or its model identity.
             hasPostCompletionAgentMessage = true;
           } else {
             // Legacy single-turn fixture compatibility when turn.started was omitted.
-            activeTurn = {
-              startedExplicitly: false,
-              finalAnswerMessages: [],
-              untypedAgentMessages: [],
-              sawAnyAgentMessage: false,
-              sawNonFinalPhaseMessage: false,
-              usageRecordCount: 0,
-            };
+            activeTurn = createActiveTurn();
           }
         }
         if (activeTurn !== null) {
           activeTurn.sawAnyAgentMessage = true;
+          const records = [item["response"], event["response"], item, event].filter(isRecord);
+          const failure = records.find(isCodexFailure);
+          if (failure) {
+            hasTurnFailed = true;
+            fatalErrors.push(completionFailureMessage(failure, itemType));
+            continue;
+          }
+          if (records.some(isCodexErrorOrDiagnosticRecord)) {
+            continue;
+          }
           const extracted = extractTextFromAgentItem(item);
           const rawPhase = item["phase"];
-          if (rawPhase === undefined || rawPhase === null) {
-            // Legacy compatibility: valid agent_message without a phase field.
-            if (extracted !== null) {
-              activeTurn.untypedAgentMessages.push(extracted);
-            }
-          } else if (typeof rawPhase === "string" && rawPhase.trim().toLowerCase() === "final_answer") {
-            if (extracted !== null) {
-              activeTurn.finalAnswerMessages.push(extracted);
-            }
-          } else {
-            // Explicit non-final phase (e.g. "commentary", "analysis") is NEVER a final answer.
+          const explicitFinal = typeof rawPhase === "string" && rawPhase.trim().toLowerCase() === "final_answer";
+          if (rawPhase !== undefined && rawPhase !== null && !explicitFinal) {
             activeTurn.sawNonFinalPhaseMessage = true;
+          } else if (extracted !== null && (explicitFinal || !activeTurn.answer?.explicitFinal)) {
+            // An explicit final answer outranks legacy phase-less messages. Replace text and
+            // identity together, even when the replacement has no model.
+            if (activeTurn.answer !== null) {
+              activeTurn.completedResponse = null;
+            }
+            activeTurn.answer = { text: extracted, model: extractTrustedModelFromRecord(item), explicitFinal };
           }
         }
       } else if (itemType === "error") {
         const rawMessage = typeof item["message"] === "string" ? item["message"].trim() : "";
         const rawSeverity = typeof item["severity"] === "string" ? item["severity"].trim() : null;
-        if (classifyCodexErrorEvent(rawMessage.length > 0 ? rawMessage : null, rawSeverity) === "recoverable_transport") {
+        const classification = classifyCodexErrorEvent(
+          rawMessage.length > 0 ? rawMessage : null,
+          rawSeverity,
+        );
+        if (
+          classification === "recoverable_transport" ||
+          classification === "recoverable_model_metadata_fallback"
+        ) {
           warnings.push(rawMessage);
           lastRecoverableWarningIndex = eventIndex;
         } else {
@@ -575,10 +770,10 @@ export function parseCodexJsonlOutput(
   const turnCompletedCount = completedTurns.length;
   const streamCompleted =
     turnCompletedCount > 0 && activeTurn === null && !hasUnclosedTurn && !hasTurnFailed;
-  const recoveredAfterTransportWarnings =
+  const recoveredAfterRecoverableWarnings =
     warnings.length === 0 || (streamCompleted && lastTurnCompletedIndex > lastRecoverableWarningIndex);
   const isError =
-    hasTurnFailed || fatalErrors.length > 0 || !streamCompleted || !recoveredAfterTransportWarnings;
+    hasTurnFailed || fatalErrors.length > 0 || !streamCompleted || !recoveredAfterRecoverableWarnings;
   const errors: string[] = !isError
     ? []
     : fatalErrors.length > 0
@@ -594,7 +789,7 @@ export function parseCodexJsonlOutput(
             ]
           : [
               ...warnings,
-              "Codex CLI emitted transport reconnect/fallback warning(s) without a subsequent confirming turn.completed event.",
+              "Codex CLI emitted recoverable diagnostic/transport warning(s) without a subsequent confirming turn.completed event.",
             ];
 
   const usageSource: UsageDataSource = hasAnyTokens
@@ -645,6 +840,7 @@ export function parseCodexJsonlOutput(
 
   const lastCompletedTurn =
     completedTurns.length > 0 ? completedTurns[completedTurns.length - 1] ?? null : null;
+  const finalEvidence = streamCompleted ? lastCompletedTurn : null;
   const fallbackMessage =
     typeof options?.lastMessageFallback === "string" && options.lastMessageFallback.trim().length > 0
       ? options.lastMessageFallback.trim()
@@ -653,14 +849,14 @@ export function parseCodexJsonlOutput(
   // agent_message items at all (never masking commentary-only, multi-turn empty, or post-completion output).
   const canUseLastMessageFallback =
     streamCompleted &&
-    recoveredAfterTransportWarnings &&
+    recoveredAfterRecoverableWarnings &&
     completedTurns.length === 1 &&
     lastCompletedTurn !== null &&
     !lastCompletedTurn.sawAnyAgentMessage &&
     !lastCompletedTurn.sawNonFinalPhaseMessage &&
     !hasPostCompletionAgentMessage;
   const textResponse =
-    streamCompleted && recoveredAfterTransportWarnings && lastCompletedTurn !== null
+    streamCompleted && recoveredAfterRecoverableWarnings && lastCompletedTurn !== null
       ? lastCompletedTurn.finalText ?? (canUseLastMessageFallback ? fallbackMessage : null)
       : null;
   const textResponseValid = textResponse !== null && textResponse.trim().length > 0;
@@ -698,8 +894,9 @@ export function parseCodexJsonlOutput(
       budgetCapUsd,
       hardCapEnforced: false,
     },
-    returnedModel,
-    upstreamAttestation,
+    returnedModel: finalEvidence?.returnedModel ?? null,
+    returnedModelSource: finalEvidence?.returnedModelSource ?? "none",
+    upstreamAttestation: finalEvidence?.upstreamAttestation ?? null,
   };
 }
 
@@ -2200,13 +2397,19 @@ export class CodexCliAdapter implements ExecutionAdapter {
               resolution.executionMode,
             )
           : unverifiedModel;
+      const stderrSummary = processResult.stderr.trim().slice(0, 400);
       const detail =
-        parsed !== null && parsed.errors.length > 0
-          ? parsed.errors.join("; ")
-          : parsed !== null && parsed.warnings.length > 0
-            ? parsed.warnings.join("; ")
-            : processResult.stderr.trim().slice(0, 400) ||
-              `Codex CLI exited with code ${String(processResult.summary.exitCode)}.`;
+        parsed !== null && parsed.fatalErrors.length > 0
+          ? parsed.fatalErrors.join("; ")
+          : parsed !== null && parsed.errors.length > 0
+            ? stderrSummary.length > 0
+              ? `${parsed.errors.join("; ")} (stderr: ${stderrSummary})`
+              : parsed.errors.join("; ")
+            : stderrSummary.length > 0
+              ? `Codex CLI exited with code ${String(processResult.summary.exitCode)}: ${stderrSummary}`
+              : parsed !== null && parsed.warnings.length > 0
+                ? `Codex CLI exited with code ${String(processResult.summary.exitCode)} (warnings: ${parsed.warnings.join("; ")}).`
+                : `Codex CLI exited with code ${String(processResult.summary.exitCode)}.`;
       return {
         adapterName: "codex_cli",
         executionMode: resolution.executionMode,
@@ -2342,7 +2545,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
         usage: parsed.usage,
         cost: parsed.cost,
         errorMessage:
-          "Codex CLI emitted transport reconnect/fallback warnings and exited 0 without producing a valid final response; recovery not confirmed.",
+          "Codex CLI emitted recoverable diagnostic/transport warnings and exited 0 without producing a valid final response; recovery not confirmed.",
       };
     }
 

@@ -515,6 +515,259 @@ if (argv.includes("--version")) {
     }
     process.exit(0);
   } else if (
+    mode === "review_model_metadata_fallback_approve" ||
+    mode === "review_model_metadata_fallback_then_api_error_exit_zero" ||
+    mode === "review_model_metadata_fallback_incomplete_stream_exit_zero" ||
+    mode === "review_model_metadata_fallback_nonzero_exit" ||
+    mode === "review_model_metadata_fallback_with_diagnostic_models" ||
+    mode === "review_valid_response_model_with_metadata_fallback_and_post_diag"
+  ) {
+    const fallbackWarningMsg = `Model metadata for \`${requestedModel}\` not found. Defaulting to fallback metadata; this can degrade performance and cause issues.`;
+    const criteriaCount = process.env["FAKE_CODEX_CRITERIA_COUNT"] === "9" ? 9 : 4;
+    const criteriaIds = Array.from({ length: criteriaCount }, (_, idx) => `AC-${String(idx + 1)}`);
+    const reviewPayload = JSON.stringify({
+      verdict: "approve",
+      summary:
+        "Candidate patch removes empty and whitespace-only strings while preserving order, duplicates, exact content, and input validation.",
+      findings: [],
+      unverifiedItems: [],
+      checkedCriteria: criteriaIds,
+      criteriaResults: criteriaIds.map((criterionId) => ({
+        criterionId,
+        status: "pass",
+        evidence: `Verified ${criterionId} via read-only inspection and isolated Node assertion check.`,
+      })),
+    });
+    const baseEvents: Record<string, unknown>[] = [
+      { type: "thread.started", thread_id: "fake-codex-metadata-fallback-thread" },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_0",
+          type: "error",
+          message: fallbackWarningMsg,
+          severity: "warning",
+        },
+      },
+      { type: "turn.started" },
+      {
+        type: "item.started",
+        item: {
+          id: "item_1",
+          type: "command_execution",
+          command: "/bin/zsh -lc 'sed -n 1,60p src/tags.mjs'",
+          aggregated_output: "",
+          exit_code: null,
+          status: "in_progress",
+        },
+      },
+      {
+        type: "item.completed",
+        item: {
+          id: "item_1",
+          type: "command_execution",
+          command: "/bin/zsh -lc 'sed -n 1,60p src/tags.mjs'",
+          aggregated_output: "export function removeEmptyTags(tags) { ... }\n",
+          exit_code: 0,
+          status: "completed",
+        },
+      },
+    ];
+    // Deliberately omit any returned `model` field to mirror real Codex CLI 0.179.0 `exec --json` output.
+    let exitCode = 0;
+    if (mode === "review_model_metadata_fallback_with_diagnostic_models") {
+      baseEvents.length = 0;
+      baseEvents.push(
+        {
+          type: "thread.started",
+          thread_id: "fake-codex-diag-model-isolation",
+          model: requestedModel,
+          upstream_attestation: { verified_upstream_model: requestedModel, request_id: "req-init-untrusted" },
+        },
+        {
+          type: "item.completed",
+          model: requestedModel,
+          response_model: requestedModel,
+          upstream_attestation: { verified_upstream_model: requestedModel, request_id: "req-meta-untrusted" },
+          item: {
+            id: "item_0",
+            type: "error",
+            message: fallbackWarningMsg,
+            severity: "warning",
+            model: requestedModel,
+            response_model: requestedModel,
+          },
+        },
+        { type: "turn.started", model: requestedModel },
+        {
+          type: "error",
+          message: "Reconnecting... 1/5 (stream disconnected before completion: Connection reset by peer (os error 54))",
+          model: requestedModel,
+          usage: { input_tokens: 999, output_tokens: 999 },
+        },
+        {
+          type: "item.completed",
+          model: requestedModel,
+          item: {
+            id: "item_1",
+            type: "command_execution",
+            command: "/bin/zsh -lc 'sed -n 1,60p src/tags.mjs'",
+            aggregated_output: "export function removeEmptyTags(tags) { ... }\n",
+            exit_code: 0,
+            status: "completed",
+            model: requestedModel,
+          },
+        },
+        {
+          type: "item.completed",
+          item: {
+            id: "item_sub",
+            type: "sub_agent_activity",
+            model: "gpt-5.3-codex",
+          },
+        },
+        {
+          type: "item.completed",
+          item: {
+            id: "item_commentary",
+            type: "agent_message",
+            text: "Inspecting candidate file...",
+            phase: "commentary",
+            model: requestedModel,
+          },
+        },
+        {
+          type: "item.completed",
+          model: requestedModel,
+          item: { id: "item_2", type: "agent_message", text: reviewPayload, phase: "final_answer" },
+        },
+        {
+          type: "turn.completed",
+          usage: {
+            input_tokens: 28688,
+            cached_input_tokens: 19456,
+            cache_write_input_tokens: 0,
+            output_tokens: 2612,
+            reasoning_output_tokens: 841,
+          },
+        },
+      );
+    } else if (mode === "review_valid_response_model_with_metadata_fallback_and_post_diag") {
+      const validReturnedModel = process.env["FAKE_CODEX_RETURNED_MODEL"] ?? "gpt-5.3-codex";
+      baseEvents.length = 0;
+      baseEvents.push(
+        { type: "thread.started", thread_id: "fake-codex-valid-resp-preserve", model: "init-config-model" },
+        {
+          type: "item.completed",
+          model: "outer-metadata-fallback-model",
+          upstream_attestation: { verified_upstream_model: "fake-before", request_id: "req-before" },
+          item: {
+            id: "item_0",
+            type: "error",
+            message: fallbackWarningMsg,
+            severity: "warning",
+            model: "inner-metadata-fallback-model",
+            response_model: "inner-metadata-fallback-model",
+          },
+        },
+        { type: "turn.started", model: "turn-start-model" },
+        {
+          type: "item.completed",
+          item: { id: "item_2", type: "agent_message", text: reviewPayload, phase: "final_answer" },
+        },
+        {
+          type: "turn.completed",
+          response_model: validReturnedModel,
+          usage: {
+            input_tokens: 28688,
+            cached_input_tokens: 19456,
+            cache_write_input_tokens: 0,
+            output_tokens: 2612,
+            reasoning_output_tokens: 841,
+          },
+        },
+        {
+          type: "diagnostic",
+          model: "post-diag-spoof-model",
+          response_model: "post-diag-spoof-model",
+          upstream_attestation: { verified_upstream_model: "fake-after", request_id: "req-after" },
+        },
+        {
+          type: "item.completed",
+          item: { id: "item_sub_late", type: "sub_agent_activity", model: "post-subagent-spoof-model" },
+        },
+      );
+    } else if (mode === "review_model_metadata_fallback_then_api_error_exit_zero") {
+      baseEvents.push(
+        { type: "error", message: "401 Unauthorized: invalid_api_key" },
+        {
+          type: "item.completed",
+          item: { id: "item_2", type: "agent_message", text: reviewPayload, phase: "final_answer" },
+        },
+        {
+          type: "turn.completed",
+          usage: {
+            input_tokens: 28688,
+            cached_input_tokens: 19456,
+            cache_write_input_tokens: 0,
+            output_tokens: 2612,
+            reasoning_output_tokens: 841,
+          },
+        },
+      );
+    } else if (mode === "review_model_metadata_fallback_incomplete_stream_exit_zero") {
+      baseEvents.push({
+        type: "item.completed",
+        item: { id: "item_2", type: "agent_message", text: reviewPayload, phase: "final_answer" },
+      });
+    } else if (mode === "review_model_metadata_fallback_nonzero_exit") {
+      const leakedSecret = process.env["DEEPSEEK_API_KEY"] ?? process.env["OPENAI_API_KEY"] ?? "";
+      process.stderr.write(
+        `Upstream connection terminated unexpectedly (auth=${leakedSecret})\n`,
+      );
+      baseEvents.push(
+        {
+          type: "item.completed",
+          item: { id: "item_2", type: "agent_message", text: reviewPayload, phase: "final_answer" },
+        },
+        {
+          type: "turn.completed",
+          usage: {
+            input_tokens: 28688,
+            cached_input_tokens: 19456,
+            cache_write_input_tokens: 0,
+            output_tokens: 2612,
+            reasoning_output_tokens: 841,
+          },
+        },
+      );
+      exitCode = 1;
+    } else {
+      baseEvents.push(
+        {
+          type: "item.completed",
+          item: { id: "item_2", type: "agent_message", text: reviewPayload, phase: "final_answer" },
+        },
+        {
+          type: "turn.completed",
+          usage: {
+            input_tokens: 28688,
+            cached_input_tokens: 19456,
+            cache_write_input_tokens: 0,
+            output_tokens: 2612,
+            reasoning_output_tokens: 841,
+          },
+        },
+      );
+    }
+    if (lastMessagePath !== null) {
+      writeFileSync(lastMessagePath, reviewPayload, "utf8");
+    }
+    for (const ev of baseEvents) {
+      process.stdout.write(`${JSON.stringify(ev)}\n`);
+    }
+    process.exit(exitCode);
+  } else if (
     mode === "turn2_empty_after_turn1_answer" ||
     mode === "commentary_only_exit_zero" ||
     mode === "post_completion_answer_exit_zero" ||
