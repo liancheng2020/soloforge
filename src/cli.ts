@@ -49,7 +49,7 @@ import {
   type TaskStatus,
   type WorkflowMode,
 } from "./stateTypes.js";
-import { handleTaskCliCommand } from "./taskCli.js";
+import { formatV02BFourRoleReportHuman, handleTaskCliCommand } from "./taskCli.js";
 import {
   INDEPENDENCE_POLICIES,
   isIndependencePolicy,
@@ -63,6 +63,8 @@ import {
   type MockScenario,
   type RunReport,
 } from "./types.js";
+import { listV02BReportIds, readV02BReport } from "./v02bReport.js";
+import type { V02BFourRoleReport } from "./v02bRunner.js";
 
 let activeRuntimeSecrets: readonly string[] = [];
 
@@ -75,8 +77,8 @@ Usage:
   node dist/src/cli.js run [--config <profile.json>] [--design-report <designId|path>] [options]
   node dist/src/cli.js review --developer-report <runId|path> --config <reviewer.json> [--design-report <designId|path>] [options]
   node dist/src/cli.js collab --designer-config <designer.json> --developer-config <developer.json> --reviewer-config <reviewer.json> [--preflight] [--disclosure] [options]
-  node dist/src/cli.js task <demo|create|run|list|show|events|inspect|resume|cancel> [args] [options]
-  node dist/src/cli.js report <runId|designId|reviewId|collabId|path.json> [--check-freshness] [--evidence-dir <dir>] [--json]
+  node dist/src/cli.js task <demo|demo-v02b|create|run|list|show|events|inspect|resume|cancel> [args] [options]
+  node dist/src/cli.js report <runId|designId|reviewId|collabId|v02bId|path.json> [--check-freshness] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js list [--evidence-dir <dir>]
 
 Run / Preflight / Design / Review / Collab / Task options:
@@ -780,6 +782,14 @@ function emitCollabReport(report: CollabReport, asJson: boolean): void {
   }
 }
 
+function emitV02BReport(report: V02BFourRoleReport, asJson: boolean): void {
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(formatV02BFourRoleReportHuman(report));
+  }
+}
+
 function formatCollabPlan(plan: CollabPreExecutionPlan, includeDisclosure: boolean): string {
   const lines: string[] = [
     "=== SoloForge V01-C2 Multi-Role Offline Preflight & Call Plan ===",
@@ -1175,8 +1185,16 @@ async function main(): Promise<void> {
     const target = flags.positional[0];
     if (target === undefined) {
       throw new Error(
-        "Missing <runId|designId|reviewId|collabId|path.json> argument for report command.",
+        "Missing <runId|designId|reviewId|collabId|v02bId|path.json> argument for report command.",
       );
+    }
+    let v02bReadError: unknown = null;
+    try {
+      const v02bReport = await readV02BReport(target, flags.evidenceBaseDir);
+      emitV02BReport(v02bReport, flags.json);
+      return;
+    } catch (err: unknown) {
+      v02bReadError = err;
     }
     try {
       const report = await readRunReport(target, flags.evidenceBaseDir);
@@ -1212,6 +1230,13 @@ async function main(): Promise<void> {
             emitCollabReport(collabReport, flags.json);
             return;
           } catch {
+            if (
+              v02bReadError !== null &&
+              (target.trim().startsWith("v02b-") ||
+                (v02bReadError instanceof Error && v02bReadError.message.includes("V02-B")))
+            ) {
+              throw v02bReadError;
+            }
             throw runErr;
           }
         }
@@ -1224,7 +1249,8 @@ async function main(): Promise<void> {
     const designIds = await listDesignIds(flags.evidenceBaseDir);
     const reviewIds = await listReviewIds(flags.evidenceBaseDir);
     const collabIds = await listCollabIds(flags.evidenceBaseDir);
-    const allIds = [...runIds, ...designIds, ...reviewIds, ...collabIds].sort();
+    const v02bIds = await listV02BReportIds(flags.evidenceBaseDir);
+    const allIds = [...runIds, ...designIds, ...reviewIds, ...collabIds, ...v02bIds].sort();
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(allIds, null, 2)}\n`);
     } else if (allIds.length === 0) {

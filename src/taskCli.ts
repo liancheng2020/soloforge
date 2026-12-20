@@ -34,6 +34,18 @@ import {
   TaskOrchestrator,
 } from "./taskOrchestrator.js";
 import { isRecord, type IndependencePolicy, type MockScenario } from "./types.js";
+import {
+  computeDeliveryRecordsBaselineRef,
+  validateV02BFixedRequirement,
+  V02B_DEFAULT_RAW_REQUIREMENT,
+} from "./v02bFixture.js";
+import {
+  buildV02BConfigSnapshot,
+  resumeV02BFourRoleTask,
+  runV02BFourRoleTask,
+  type V02BFourRoleReport,
+  type V02BRunResult,
+} from "./v02bRunner.js";
 
 export interface TaskCliFlags {
   readonly subcommand?: string;
@@ -508,17 +520,203 @@ export async function runV02AOfflineDemo(options?: {
   }
 }
 
+export interface V02BDemoSummary {
+  readonly demoMode: "v02b_offline_four_role_loop";
+  readonly simulated: true;
+  readonly executionMode: "mock";
+  readonly verifierIsAgent: false;
+  readonly evidenceDir: string;
+  readonly stateDbPath: string;
+  readonly schemaVersion: number;
+  readonly taskId: string;
+  readonly report: V02BFourRoleReport;
+  readonly reopenedVerification: {
+    readonly taskStatus: TaskStatus;
+    readonly allEvidenceIntegrityValid: boolean;
+    readonly candidateAAuthorized: boolean;
+    readonly candidateBAuthorized: boolean;
+    readonly duplicateFailureEventCode: string | null;
+    readonly round2DevelopNodeCount: number;
+    readonly totalAttempts: number;
+    readonly totalCandidates: number;
+    readonly totalEvidences: number;
+    readonly totalEvents: number;
+  };
+}
+
+export function formatV02BFourRoleReportHuman(report: V02BFourRoleReport): string {
+  const lines: string[] = [
+    "=== SoloForge V02-B Offline Four-Role Loop Report (SIMULATED / MOCK) ===",
+    `Task ID:            ${report.taskId}`,
+    `Collab Report ID:   ${report.collabId} (${report.reportPath})`,
+    `Workflow / Source:  ${report.workflowMode} | simulated=${String(report.simulated)} | executionMode=${report.executionMode} | verifierIsAgent=${String(report.verifierIsAgent)}`,
+    `SQLite DB:          ${report.stateDbPath}`,
+    `Evidence Dir:       ${report.evidenceDir}`,
+    `Status:             ${report.status} (taskStatus=${report.taskStatus}, localDeliveryEligible=${String(report.deliveryEligible)}${report.failureCode !== null ? `, failureCode=${report.failureCode}` : ""})`,
+    `Independence:       policy=${report.requestedIndependencePolicy} level=${report.independence?.effectiveLevel ?? "n/a"} passed=${String(report.independence?.passed ?? false)}`,
+    `Requirement / Plan: req=v${String(report.requirementVersion)} baseline=${report.baselineRef} design=${report.designReportPath ?? "(none)"} testPlan=${report.testPlanPath ?? "(none)"} (${report.verificationPlanVersion ?? "n/a"})`,
+    `Decision:           ${redactText(report.orchestratorDecision)}`,
+  ];
+  if (report.reworkHandoff !== null) {
+    lines.push(
+      "",
+      "--- Controlled Rework Handoff (Round 1 -> Round 2) ---",
+      `Previous Candidate: ${report.reworkHandoff.previousCandidateId} (digest=${report.reworkHandoff.previousCandidateDigest.slice(0, 12)})`,
+      `Failed Criteria:    [${report.reworkHandoff.failedCriteria.join(", ")}] | includesTestSourceCode=${String(report.reworkHandoff.includesTestSourceCode)}`,
+      `Minimal Repro:      ${report.reworkHandoff.minimalRepro}`,
+      `Expected:           ${report.reworkHandoff.expected}`,
+      `Actual:             ${report.reworkHandoff.actual}`,
+      `Evidence Refs:      [${report.reworkHandoff.evidenceRefs.join(", ")}]`,
+    );
+  }
+  lines.push("", `--- Candidates (${String(report.candidates.length)}) ---`);
+  for (const cand of report.candidates) {
+    lines.push(
+      `- Round ${String(cand.round)} ${cand.candidateId} status=${cand.status} digest=${cand.candidateDigest.slice(0, 12)} verifyPassed=${String(cand.verificationPassed)} (${cand.verificationTestsSummary ?? "not_run"}) authorized=${String(cand.authorization.authorized)}${cand.failedCriteria.length > 0 ? ` failed=[${cand.failedCriteria.join(", ")}]` : ""}`,
+      `    diff=${cand.diffPath} dev=${cand.developerReportPath} verify=${cand.verificationReportPath ?? "(none)"} review=${cand.reviewReportPath ?? "(none)"}`,
+    );
+  }
+  if (report.sanitizedError !== null) {
+    lines.push(`Sanitized Error:    ${redactText(report.sanitizedError)}`);
+  }
+  const diagnostics = [...new Set(report.candidates.flatMap((cand) => cand.diagnostics ?? []))];
+  if (diagnostics.length > 0) {
+    lines.push("", "--- Diagnostics: Structured Failure Reasons ---");
+    for (const diagnostic of diagnostics) {
+      lines.push(`- ${redactText(diagnostic)}`);
+    }
+  }
+  if (report.criteriaResults.length > 0) {
+    lines.push("", "--- Independent Reviewer Per-Criterion Verdict ---");
+    for (const cr of report.criteriaResults) {
+      lines.push(`- ${cr.id}: ${cr.status} — ${redactText(cr.evidence)}`);
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export async function runV02BOfflineDemo(options?: {
+  readonly evidenceDir?: string;
+  readonly stateDbPath?: string;
+  readonly independencePolicy?: IndependencePolicy;
+  readonly independencePolicyExplicit?: boolean;
+}): Promise<V02BDemoSummary> {
+  const evidenceDir =
+    options?.evidenceDir !== undefined
+      ? path.resolve(options.evidenceDir)
+      : await mkdtemp(path.join(os.tmpdir(), "soloforge-v02b-demo-"));
+  const stateDbPath = path.resolve(options?.stateDbPath ?? getDefaultStateDbPath(evidenceDir));
+
+  const runRes = await runV02BFourRoleTask({
+    evidenceBaseDir: evidenceDir,
+    evidenceBaseDirExplicit: true,
+    stateDbPath,
+    independencePolicy: options?.independencePolicy ?? "independent_session",
+    independencePolicyExplicit: options?.independencePolicyExplicit === true,
+  });
+  if (runRes.report === null) {
+    throw new Error(`V02-B demo unexpectedly paused without finalizing report (taskId=${runRes.taskId}).`);
+  }
+
+  // Reopen SQLite independently to verify persistence, disk SHA-256 integrity, authorization isolation, and replay idempotency.
+  const verifyStore = new SqliteStateStore({ dbPath: stateDbPath });
+  try {
+    const schemaVersion = verifyStore.getSchemaVersion();
+    const verifyOrch = new TaskOrchestrator(verifyStore, evidenceDir);
+    const detail = verifyOrch.getTaskDetail(runRes.taskId);
+    if (detail === null) {
+      throw new Error(`V02-B demo task ${runRes.taskId} missing after reopening SQLite.`);
+    }
+    const allEvidenceIntegrityValid =
+      detail.evidenceIntegrity.length > 0 &&
+      detail.evidenceIntegrity.every((check) => check.valid);
+
+    const candA = detail.candidates.find((c) => c.round === 1);
+    const candB = detail.candidates.find((c) => c.round === 2);
+    const authA =
+      candA !== undefined
+        ? verifyOrch.verifyCandidateAuthorization(runRes.taskId, candA.candidateId, {
+            requireVerificationAndReview: true,
+          }).authorized
+        : false;
+    const authB =
+      candB !== undefined
+        ? verifyOrch.verifyCandidateAuthorization(runRes.taskId, candB.candidateId, {
+            requireVerificationAndReview: true,
+          }).authorized
+        : false;
+
+    // Replay round-1 verify failure event to prove no duplicate round-2 rework node is created.
+    const r1VerifyEvent = detail.events.find(
+      (e) =>
+        e.eventType === "attempt_completed" &&
+        e.processingResult === "applied" &&
+        e.round === 1 &&
+        e.payload["nodeType"] === "verify",
+    );
+    let dupCode: string | null = null;
+    if (
+      r1VerifyEvent !== undefined &&
+      r1VerifyEvent.nodeId !== null &&
+      r1VerifyEvent.attemptId !== null
+    ) {
+      const replayRes = verifyOrch.submitAttemptCompletion({
+        eventId: r1VerifyEvent.eventId,
+        taskId: runRes.taskId,
+        requirementVersion: r1VerifyEvent.requirementVersion,
+        nodeId: r1VerifyEvent.nodeId,
+        round: 1,
+        attemptId: r1VerifyEvent.attemptId,
+        attemptNo: r1VerifyEvent.attemptNo ?? 1,
+        leaseToken: r1VerifyEvent.leaseToken ?? "replayed",
+        outcome: "completed",
+      });
+      dupCode = replayRes.failureCode;
+    }
+    const round2DevelopNodeCount = verifyStore
+      .listNodes(runRes.taskId)
+      .filter((n) => n.nodeType === "develop" && n.round === 2).length;
+
+    return {
+      demoMode: "v02b_offline_four_role_loop",
+      simulated: true,
+      executionMode: "mock",
+      verifierIsAgent: false,
+      evidenceDir,
+      stateDbPath,
+      schemaVersion,
+      taskId: runRes.taskId,
+      report: runRes.report,
+      reopenedVerification: {
+        taskStatus: detail.task.status,
+        allEvidenceIntegrityValid,
+        candidateAAuthorized: authA,
+        candidateBAuthorized: authB,
+        duplicateFailureEventCode: dupCode,
+        round2DevelopNodeCount,
+        totalAttempts: detail.attempts.length,
+        totalCandidates: detail.candidates.length,
+        totalEvidences: detail.evidences.length,
+        totalEvents: detail.events.length,
+      },
+    };
+  } finally {
+    verifyStore.close();
+  }
+}
+
 export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number> {
   const sub = flags.subcommand;
   if (sub === undefined || sub === "--help" || sub === "-h") {
     process.stdout.write(
       [
-        "SoloForge V02-A Persistent Task Orchestration CLI",
+        "SoloForge V02-A / V02-B Persistent Task Orchestration CLI",
         "",
         "Usage:",
         "  node dist/src/cli.js task demo [--evidence-dir <dir>] [--state-db <file>] [--json]",
-        "  node dist/src/cli.js task create [--requirement <text>] [--workflow-mode collab_v01|fan_in_verify] [--state-db <file>] [--evidence-dir <dir>] [--json]",
-        "  node dist/src/cli.js task run [--task-id <id>] [--max-stages <n>] [--scenario <name>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task demo-v02b [--evidence-dir <dir>] [--state-db <file>] [--json]",
+        "  node dist/src/cli.js task create [--requirement <text>] [--workflow-mode collab_v01|fan_in_verify|four_role_v02b] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task run [--task-id <id>] [--workflow-mode collab_v01|four_role_v02b] [--max-stages <n>] [--scenario <name>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task list [--status <status>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task show <taskId> [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task events <taskId> [--after-seq <n>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
@@ -528,6 +726,43 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       ].join("\n") + "\n",
     );
     return 0;
+  }
+
+  if (sub === "demo-v02b") {
+    const summary = await runV02BOfflineDemo({
+      ...(flags.evidenceBaseDirExplicit === true ? { evidenceDir: flags.evidenceBaseDir } : {}),
+      ...(flags.stateDbPath !== undefined ? { stateDbPath: flags.stateDbPath } : {}),
+      ...(flags.independencePolicyExplicit === true
+        ? { independencePolicy: flags.independencePolicy, independencePolicyExplicit: true }
+        : {}),
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    } else {
+      process.stdout.write(formatV02BFourRoleReportHuman(summary.report));
+      process.stdout.write(
+        [
+          "",
+          "--- Reopened SQLite Independent Check ---",
+          `Schema Version:     v${String(summary.schemaVersion)} | taskStatus=${summary.reopenedVerification.taskStatus}`,
+          `Disk Integrity:     allEvidenceIntegrityValid=${String(summary.reopenedVerification.allEvidenceIntegrityValid)}`,
+          `Candidate Auth:     A=${String(summary.reopenedVerification.candidateAAuthorized)} (must be false), B=${String(summary.reopenedVerification.candidateBAuthorized)} (must be true)`,
+          `Idempotent Replay:  dupEventCode=${String(summary.reopenedVerification.duplicateFailureEventCode)} round2DevelopNodes=${String(summary.reopenedVerification.round2DevelopNodeCount)}`,
+          `Persisted Counts:   attempts=${String(summary.reopenedVerification.totalAttempts)} candidates=${String(summary.reopenedVerification.totalCandidates)} evidences=${String(summary.reopenedVerification.totalEvidences)} events=${String(summary.reopenedVerification.totalEvents)}`,
+          "",
+        ].join("\n"),
+      );
+    }
+    const ok =
+      summary.report.status === "passed" &&
+      summary.report.deliveryEligible === true &&
+      summary.reopenedVerification.taskStatus === "ready_for_delivery" &&
+      summary.reopenedVerification.allEvidenceIntegrityValid === true &&
+      summary.reopenedVerification.candidateAAuthorized === false &&
+      summary.reopenedVerification.candidateBAuthorized === true &&
+      summary.reopenedVerification.duplicateFailureEventCode === "duplicate_event_id" &&
+      summary.reopenedVerification.round2DevelopNodeCount === 1;
+    return ok ? 0 : 1;
   }
 
   if (sub === "demo") {
@@ -567,35 +802,62 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
   const dbPath = resolveDbPath(flags);
 
   if (sub === "create") {
-    const { designerProfile, developerProfile, reviewerProfile, effectiveIndependencePolicy } =
-      await resolveTaskRoleProfiles(flags);
+    const workflowMode = flags.workflowMode ?? "collab_v01";
+    if (!isWorkflowMode(workflowMode)) {
+      throw new Error(`Invalid --workflow-mode: ${String(workflowMode)}`);
+    }
+    if (workflowMode === "four_role_v02b") {
+      const fixedRequirementCheck = validateV02BFixedRequirement(
+        flags.requirement ?? V02B_DEFAULT_RAW_REQUIREMENT,
+      );
+      if (!fixedRequirementCheck.ok) {
+        throw new Error(fixedRequirementCheck.reason);
+      }
+    }
+    const workspaceKey = flags.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
+    const resolvedEvidenceDir = path.resolve(flags.evidenceBaseDir);
     const store = new SqliteStateStore({ dbPath });
     try {
       const orchestrator = new TaskOrchestrator(store, flags.evidenceBaseDir);
-      const workflowMode = flags.workflowMode ?? "collab_v01";
-      if (!isWorkflowMode(workflowMode)) {
-        throw new Error(`Invalid --workflow-mode: ${String(workflowMode)}`);
+      let configSnapshot: Readonly<Record<string, unknown>>;
+      let baselineRef: string | undefined;
+      let defaultReq =
+        "Fix removeEmptyTags(tags) in src/tags.mjs so empty/whitespace tags are removed while preserving order and duplicates.";
+      if (workflowMode === "four_role_v02b") {
+        baselineRef = computeDeliveryRecordsBaselineRef();
+        defaultReq = V02B_DEFAULT_RAW_REQUIREMENT;
+        const effectivePolicy: IndependencePolicy =
+          flags.independencePolicyExplicit === true
+            ? flags.independencePolicy
+            : "independent_session";
+        configSnapshot = buildV02BConfigSnapshot({
+          workspaceKey,
+          evidenceDir: resolvedEvidenceDir,
+          independencePolicy: effectivePolicy,
+          timeoutMs: flags.timeoutMs ?? 15_000,
+          baselineRef,
+        });
+      } else {
+        const { designerProfile, developerProfile, reviewerProfile, effectiveIndependencePolicy } =
+          await resolveTaskRoleProfiles(flags);
+        configSnapshot = buildSanitizedConfigSnapshot({
+          designerProfile,
+          developerProfile,
+          reviewerProfile,
+          independencePolicy: effectiveIndependencePolicy,
+          workflowMode,
+          workspaceKey,
+          evidenceDir: resolvedEvidenceDir,
+          ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
+        });
       }
-      const workspaceKey = flags.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
-      const resolvedEvidenceDir = path.resolve(flags.evidenceBaseDir);
-      const configSnapshot = buildSanitizedConfigSnapshot({
-        designerProfile,
-        developerProfile,
-        reviewerProfile,
-        independencePolicy: effectiveIndependencePolicy,
-        workflowMode,
-        workspaceKey,
-        evidenceDir: resolvedEvidenceDir,
-        ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
-      });
       const created = orchestrator.createTask({
         ...(flags.taskId !== undefined ? { taskId: flags.taskId } : {}),
         collabId: null,
         workflowMode,
         workspaceKey,
-        rawRequirement:
-          flags.requirement ??
-          "Fix removeEmptyTags(tags) in src/tags.mjs so empty/whitespace tags are removed while preserving order and duplicates.",
+        ...(baselineRef !== undefined ? { baselineRef } : {}),
+        rawRequirement: flags.requirement ?? defaultReq,
         configSnapshot,
         evidenceDir: resolvedEvidenceDir,
       });
@@ -623,6 +885,42 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       flags.evidenceBaseDirExplicit === true
         ? flags.evidenceBaseDir
         : (persistedTask?.evidenceDir ?? flags.evidenceBaseDir);
+    if (persistedTask?.workflowMode === "four_role_v02b") {
+      if (flags.workflowMode !== undefined && flags.workflowMode !== "four_role_v02b") {
+        throw new Error(
+          `Resume --workflow-mode (${flags.workflowMode}) conflicts with persisted task workflowMode (four_role_v02b).`,
+        );
+      }
+      const result: V02BRunResult = await resumeV02BFourRoleTask({
+        taskId: targetTaskId,
+        evidenceBaseDir: effectiveEvidenceDir,
+        evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,
+        stateDbPath: dbPath,
+        ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+        workspaceKeyExplicit: flags.workspaceKeyExplicit === true,
+        ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+        ...(flags.independencePolicyExplicit === true
+          ? { independencePolicy: flags.independencePolicy, independencePolicyExplicit: true }
+          : {}),
+        ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs, timeoutMsExplicit: true } : {}),
+        ...(flags.maxStages !== undefined ? { maxStagesToExecute: flags.maxStages } : {}),
+        ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+        ...(flags.signal !== undefined ? { signal: flags.signal } : {}),
+      });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else if (result.report !== null) {
+        process.stdout.write(formatV02BFourRoleReportHuman(result.report));
+      } else if (result.detail !== null) {
+        process.stdout.write(formatTaskDetailHuman(result.detail));
+      } else {
+        process.stdout.write(`Task ${result.taskId}: paused\n`);
+      }
+      if (result.paused) {
+        return 0;
+      }
+      return result.report !== null && result.report.status === "passed" && result.report.deliveryEligible ? 0 : 1;
+    }
     const { designerProfile, developerProfile, reviewerProfile, effectiveIndependencePolicy } =
       await resolveTaskRoleProfiles(flags, persistedTask);
     const result: PersistentCollabResult = await resumePersistentCollabTask({
@@ -664,7 +962,7 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       if (!isWorkflowMode(flags.workflowMode)) {
         throw new Error(`Invalid --workflow-mode: ${String(flags.workflowMode)}`);
       }
-      if (flags.workflowMode !== "collab_v01") {
+      if (flags.workflowMode !== "collab_v01" && flags.workflowMode !== "four_role_v02b") {
         throw new Error(
           `Workflow mode "${flags.workflowMode}" is not executable by "task run" (role_not_implemented; test_plan/verify executors are not yet implemented). Refusing to silently switch to "collab_v01".`,
         );
@@ -676,6 +974,42 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       flags.evidenceBaseDirExplicit === true
         ? flags.evidenceBaseDir
         : (persistedTask?.evidenceDir ?? flags.evidenceBaseDir);
+    const isFourRoleV02B =
+      flags.workflowMode === "four_role_v02b" ||
+      (flags.workflowMode === undefined && persistedTask?.workflowMode === "four_role_v02b");
+    if (isFourRoleV02B) {
+      const result: V02BRunResult = await runV02BFourRoleTask({
+        ...(flags.taskId !== undefined ? { taskId: flags.taskId } : {}),
+        evidenceBaseDir: effectiveEvidenceDir,
+        evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,
+        stateDbPath: dbPath,
+        ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+        workspaceKeyExplicit: flags.workspaceKeyExplicit === true,
+        ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+        independencePolicy:
+          flags.independencePolicyExplicit === true
+            ? flags.independencePolicy
+            : "independent_session",
+        independencePolicyExplicit: flags.independencePolicyExplicit === true,
+        ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs, timeoutMsExplicit: true } : {}),
+        ...(flags.maxStages !== undefined ? { maxStagesToExecute: flags.maxStages } : {}),
+        ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+        ...(flags.signal !== undefined ? { signal: flags.signal } : {}),
+      });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else if (result.report !== null) {
+        process.stdout.write(formatV02BFourRoleReportHuman(result.report));
+      } else if (result.detail !== null) {
+        process.stdout.write(formatTaskDetailHuman(result.detail));
+      } else {
+        process.stdout.write(`Task ${result.taskId}: paused\n`);
+      }
+      if (result.paused) {
+        return 0;
+      }
+      return result.report !== null && result.report.status === "passed" && result.report.deliveryEligible ? 0 : 1;
+    }
     const { designerProfile, developerProfile, reviewerProfile, effectiveIndependencePolicy } =
       await resolveTaskRoleProfiles(flags, persistedTask);
     const result: PersistentCollabResult = await runPersistentCollabTask({

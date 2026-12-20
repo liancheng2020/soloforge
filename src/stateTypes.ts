@@ -11,7 +11,7 @@ import type {
 
 export const CURRENT_STATE_SCHEMA_VERSION = 1;
 
-export const WORKFLOW_MODES = ["collab_v01", "fan_in_verify"] as const;
+export const WORKFLOW_MODES = ["collab_v01", "fan_in_verify", "four_role_v02b"] as const;
 export type WorkflowMode = (typeof WORKFLOW_MODES)[number];
 
 export const TASK_STATUSES = [
@@ -104,6 +104,7 @@ export const EVIDENCE_TYPES = [
   "candidate_verifier",
   "clean_replay_verifier",
   "test_plan",
+  "independent_cases",
   "verification_report",
   "review_report",
   "collab_report",

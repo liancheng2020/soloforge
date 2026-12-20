@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import {
+  detectCanonicalModelFamily,
+  isSameModelOrVersionSnapshot,
+} from "./adapterCommon.js";
+import { isShortModelAlias } from "./executionConfig.js";
 import { getDisposableFixturePreview } from "./fixture.js";
 import { isPidAlive } from "./processExecutor.js";
 import { redactText, resolveEvidencePath } from "./redaction.js";
@@ -42,13 +47,29 @@ import {
 import {
   isCrossReviewReport,
   isDesignReport,
+  isIndependencePolicy,
   isRecord,
   isRunReport,
   isSafeRelativePosixPath,
   type CandidateDigestVersion,
   type ExecutionMode,
+  type IndependencePolicy,
   type NumberedAcceptanceCriterion,
 } from "./types.js";
+import {
+  buildReworkHandoffSummary,
+  validateV02BDesignReportContent,
+  validateV02BDeveloperReportContent,
+  validateV02BReviewReportContent,
+  validateV02BSealedTestPlanContent,
+  validateV02BVerificationReportContent,
+  type V02BIndependenceFacts,
+} from "./v02bContracts.js";
+import type {
+  V02BMinimalFailureHandoff,
+  V02BSealedTestPlan,
+  V02BVerificationReport,
+} from "./v02bVerifier.js";
 import { readWriterLockState } from "./writerLock.js";
 
 export const DEFAULT_VERIFICATION_PLAN_VERSION = "v01-fixture-assertions-v1";
@@ -183,6 +204,10 @@ export interface VerificationOutcomePayload {
   readonly verificationPlanVersion: string;
   readonly passed: boolean;
   readonly summary?: string;
+  readonly allowRework?: boolean;
+  readonly maxReworkRounds?: number;
+  readonly failedCriteria?: readonly string[];
+  readonly reworkHandoffSummary?: string;
 }
 
 export interface ReviewOutcomePayload {
@@ -344,6 +369,45 @@ function validateDesignReportContent(
   parsed: Readonly<Record<string, unknown>>,
   frozenDesign: FrozenDesignPayload,
 ): ContentValidationResult {
+  if (parsed["schemaVersion"] === "v02b-design-report.1") {
+    if (parsed["designId"] !== frozenDesign.sourceDesignId) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `V02-B design report designId (${String(parsed["designId"])}) does not match frozenDesign.sourceDesignId (${frozenDesign.sourceDesignId}).`,
+      };
+    }
+    if (parsed["status"] !== "passed" || parsed["designReadiness"] !== "ready") {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `V02-B design report is not ready/passed (status=${String(parsed["status"])}, readiness=${String(parsed["designReadiness"])}).`,
+      };
+    }
+    const reqSummary = parsed["requirementSummary"];
+    if (typeof reqSummary !== "string" || reqSummary.trim() !== frozenDesign.requirementSummary.trim()) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: "V02-B design report requirementSummary does not match frozenDesign payload.",
+      };
+    }
+    const rawCriteria = parsed["acceptanceCriteria"];
+    if (
+      !Array.isArray(rawCriteria) ||
+      !criteriaListsMatch(
+        rawCriteria as readonly NumberedAcceptanceCriterion[],
+        frozenDesign.acceptanceCriteria,
+      )
+    ) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: "V02-B design report acceptanceCriteria do not match frozenDesign payload.",
+      };
+    }
+    return { ok: true };
+  }
   if (parsed["schemaVersion"] !== undefined) {
     if (!isDesignReport(parsed)) {
       return {
@@ -407,6 +471,55 @@ function validateDeveloperReportContent(
   frozenReq: RequirementVersionRecord | null,
   requirePassed: boolean,
 ): ContentValidationResult {
+  if (parsed["schemaVersion"] === "v02b-developer-report.1") {
+    if (parsed["runId"] !== sealedCandidate.sourceRunId) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `V02-B developer report runId (${String(parsed["runId"])}) does not match sealedCandidate.sourceRunId (${sealedCandidate.sourceRunId}).`,
+      };
+    }
+    if (parsed["diffSha256"] !== sealedCandidate.diffSha256) {
+      return {
+        ok: false,
+        failureCode: "evidence_digest_mismatch",
+        reason: "V02-B developer report diffSha256 does not match sealedCandidate.diffSha256.",
+      };
+    }
+    if (parsed["snapshotSha256"] !== sealedCandidate.snapshotSha256) {
+      return {
+        ok: false,
+        failureCode: "candidate_digest_mismatch",
+        reason: "V02-B developer report snapshotSha256 does not match sealedCandidate.snapshotSha256.",
+      };
+    }
+    if (
+      frozenReq?.sourceDesignId !== null &&
+      frozenReq?.sourceDesignId !== undefined &&
+      parsed["frozenDesignId"] !== frozenReq.sourceDesignId
+    ) {
+      return {
+        ok: false,
+        failureCode: "evidence_version_mismatch",
+        reason: `V02-B developer report frozenDesignId (${String(parsed["frozenDesignId"])}) does not match requirement sourceDesignId (${frozenReq.sourceDesignId}).`,
+      };
+    }
+    if (parsed["exitConfirmed"] === false) {
+      return {
+        ok: false,
+        failureCode: "exit_unconfirmed",
+        reason: "V02-B developer report records exitConfirmed=false; refusing to seal candidate.",
+      };
+    }
+    if (requirePassed && parsed["status"] !== "passed") {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `V02-B developer report status is "${String(parsed["status"])}", expected "passed".`,
+      };
+    }
+    return { ok: true };
+  }
   if (parsed["schemaVersion"] !== undefined) {
     if (!isRunReport(parsed)) {
       return {
@@ -502,6 +615,14 @@ function validateDeveloperReportContent(
   return { ok: true };
 }
 
+function isFanInWorkflowMode(mode: WorkflowMode): boolean {
+  return mode === "fan_in_verify" || mode === "four_role_v02b";
+}
+
+function isFourRoleV02BWorkflow(mode: WorkflowMode): boolean {
+  return mode === "four_role_v02b";
+}
+
 function validateVerificationReportContent(
   parsed: Readonly<Record<string, unknown>>,
   params: {
@@ -509,6 +630,7 @@ function validateVerificationReportContent(
     readonly expectedPlanVersion: string | null;
     readonly expectedReqVersion: number;
     readonly claimedPassed?: boolean;
+    readonly requireNonZeroTests?: boolean;
   },
 ): ContentValidationResult {
   const rawCandDigest = parsed["candidateDigest"];
@@ -527,12 +649,52 @@ function validateVerificationReportContent(
       reason: `Verification report candidateId (${String(rawCandId)}) does not match expected candidate ${params.candidate.candidateId}.`,
     };
   }
+  const rawRound = parsed["round"];
+  if (rawRound !== undefined && rawRound !== params.candidate.round) {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: `Verification report round (${String(rawRound)}) does not match expected candidate round (${String(params.candidate.round)}).`,
+    };
+  }
   const rawRunId = parsed["developerRunId"] ?? parsed["sourceRunId"];
   if (rawRunId !== undefined && rawRunId !== params.candidate.sourceRunId) {
     return {
       ok: false,
       failureCode: "candidate_evidence_mismatch",
       reason: `Verification report developerRunId (${String(rawRunId)}) does not match candidate sourceRunId (${params.candidate.sourceRunId}).`,
+    };
+  }
+  const rawDiffSha = parsed["diffSha256"];
+  if (params.requireNonZeroTests === true) {
+    if (typeof rawDiffSha !== "string" || rawDiffSha !== params.candidate.diffSha256) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Verification report diffSha256 (${String(rawDiffSha)}) does not match candidate ${params.candidate.candidateId} diffSha256.`,
+      };
+    }
+  } else if (rawDiffSha !== undefined && rawDiffSha !== params.candidate.diffSha256) {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: `Verification report diffSha256 (${String(rawDiffSha)}) does not match candidate ${params.candidate.candidateId} diffSha256.`,
+    };
+  }
+  const rawSnapshotSha = parsed["snapshotSha256"];
+  if (params.requireNonZeroTests === true) {
+    if (typeof rawSnapshotSha !== "string" || rawSnapshotSha !== params.candidate.snapshotSha256) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Verification report snapshotSha256 (${String(rawSnapshotSha)}) does not match candidate ${params.candidate.candidateId} snapshotSha256.`,
+      };
+    }
+  } else if (rawSnapshotSha !== undefined && rawSnapshotSha !== params.candidate.snapshotSha256) {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: `Verification report snapshotSha256 (${String(rawSnapshotSha)}) does not match candidate ${params.candidate.candidateId} snapshotSha256.`,
     };
   }
   const rawPlan = parsed["verificationPlanVersion"];
@@ -562,6 +724,35 @@ function validateVerificationReportContent(
       reason: "Verification report must include boolean passed field.",
     };
   }
+  const rawStatus = parsed["status"];
+  if (params.claimedPassed === true && rawStatus !== undefined && rawStatus !== "passed") {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: `Verification report status is "${String(rawStatus)}", rejecting claimed pass.`,
+    };
+  }
+  const rawTotalTests = parsed["totalTests"];
+  if (
+    params.claimedPassed === true &&
+    (params.requireNonZeroTests === true || rawTotalTests !== undefined)
+  ) {
+    if (typeof rawTotalTests !== "number" || !Number.isInteger(rawTotalTests) || rawTotalTests <= 0) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Verification report recorded totalTests=${String(rawTotalTests)}; zero assertions cannot pass.`,
+      };
+    }
+    const rawFailedTests = parsed["failedTests"];
+    if (typeof rawFailedTests === "number" && rawFailedTests > 0) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Verification report recorded failedTests=${String(rawFailedTests)}; rejecting claimed pass.`,
+      };
+    }
+  }
   if (params.claimedPassed === true && !rawPassed) {
     return {
       ok: false,
@@ -579,9 +770,11 @@ function validateReviewReportContent(
     readonly frozenReq: RequirementVersionRecord | null;
     readonly expectedPlanVersion: string | null;
     readonly claimedDeliveryEligible?: boolean;
+    readonly requirePlanVersionMatch?: boolean;
   },
 ): ContentValidationResult {
-  if (parsed["schemaVersion"] !== undefined) {
+  const isV02BReviewSchema = parsed["schemaVersion"] === "v02b-review-report.1";
+  if (parsed["schemaVersion"] !== undefined && !isV02BReviewSchema) {
     if (!isCrossReviewReport(parsed)) {
       return {
         ok: false,
@@ -701,6 +894,60 @@ function validateReviewReportContent(
       reason: `Review artifact requirementVersion (${String(rawReqVer)}) does not match expected v${String(params.candidate.requirementVersion)}.`,
     };
   }
+  const rawRound = parsed["round"];
+  if (rawRound !== undefined && rawRound !== params.candidate.round) {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: `Review artifact round (${String(rawRound)}) does not match expected candidate round (${String(params.candidate.round)}).`,
+    };
+  }
+  const rawDiffSha = parsed["diffSha256"];
+  if (params.requirePlanVersionMatch === true) {
+    if (typeof rawDiffSha !== "string" || rawDiffSha !== params.candidate.diffSha256) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Review artifact diffSha256 (${String(rawDiffSha)}) does not match candidate ${params.candidate.candidateId} diffSha256.`,
+      };
+    }
+  } else if (rawDiffSha !== undefined && rawDiffSha !== params.candidate.diffSha256) {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: `Review artifact diffSha256 (${String(rawDiffSha)}) does not match candidate ${params.candidate.candidateId} diffSha256.`,
+    };
+  }
+  const rawSnapshotSha = parsed["snapshotSha256"];
+  if (params.requirePlanVersionMatch === true) {
+    if (typeof rawSnapshotSha !== "string" || rawSnapshotSha !== params.candidate.snapshotSha256) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Review artifact snapshotSha256 (${String(rawSnapshotSha)}) does not match candidate ${params.candidate.candidateId} snapshotSha256.`,
+      };
+    }
+  } else if (rawSnapshotSha !== undefined && rawSnapshotSha !== params.candidate.snapshotSha256) {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: `Review artifact snapshotSha256 (${String(rawSnapshotSha)}) does not match candidate ${params.candidate.candidateId} snapshotSha256.`,
+    };
+  }
+  const rawReviewerSessionId = parsed["reviewerSessionId"];
+  const rawDeveloperSessionId = parsed["developerSessionId"];
+  if (
+    typeof rawReviewerSessionId === "string" &&
+    typeof rawDeveloperSessionId === "string" &&
+    rawReviewerSessionId.trim().length > 0 &&
+    rawReviewerSessionId === rawDeveloperSessionId
+  ) {
+    return {
+      ok: false,
+      failureCode: "candidate_evidence_mismatch",
+      reason: "Review artifact shares session ID with Developer; independent review requires a fresh session.",
+    };
+  }
   const rawDesignId = parsed["frozenDesignId"];
   if (
     params.frozenReq?.sourceDesignId !== null &&
@@ -728,16 +975,68 @@ function validateReviewReportContent(
     };
   }
   const rawPlanVer = parsed["verificationPlanVersion"];
-  if (
-    params.expectedPlanVersion !== null &&
-    rawPlanVer !== undefined &&
-    rawPlanVer !== params.expectedPlanVersion
-  ) {
-    return {
-      ok: false,
-      failureCode: "evidence_version_mismatch",
-      reason: `Review artifact verificationPlanVersion (${String(rawPlanVer)}) does not match expected (${params.expectedPlanVersion}).`,
-    };
+  if (params.expectedPlanVersion !== null) {
+    if (params.requirePlanVersionMatch === true) {
+      if (typeof rawPlanVer !== "string" || rawPlanVer !== params.expectedPlanVersion) {
+        return {
+          ok: false,
+          failureCode: "evidence_version_mismatch",
+          reason: `Review artifact verificationPlanVersion (${String(rawPlanVer)}) must match expected (${params.expectedPlanVersion}).`,
+        };
+      }
+    } else if (rawPlanVer !== undefined && rawPlanVer !== params.expectedPlanVersion) {
+      return {
+        ok: false,
+        failureCode: "evidence_version_mismatch",
+        reason: `Review artifact verificationPlanVersion (${String(rawPlanVer)}) does not match expected (${params.expectedPlanVersion}).`,
+      };
+    }
+  }
+  const rawIndependence = parsed["independence"];
+  const independencePassed = isV02BReviewSchema
+    ? isRecord(rawIndependence) && rawIndependence["passed"] === true
+    : !isRecord(rawIndependence) || rawIndependence["passed"] === true;
+  const rawCriteriaResults = parsed["criteriaResults"];
+  let criteriaCoverageOk = true;
+  let criteriaFailureReason: string | null = null;
+  if (isV02BReviewSchema && rawCriteriaResults === undefined) {
+    criteriaCoverageOk = false;
+    criteriaFailureReason = "V02-B review report must include per-criterion criteriaResults.";
+  } else if (rawCriteriaResults !== undefined) {
+    if (!Array.isArray(rawCriteriaResults) || rawCriteriaResults.length === 0) {
+      criteriaCoverageOk = false;
+      criteriaFailureReason = "Review artifact criteriaResults must be a non-empty array.";
+    } else {
+      const seenIds = new Set<string>();
+      for (const item of rawCriteriaResults) {
+        if (!isRecord(item)) {
+          criteriaCoverageOk = false;
+          criteriaFailureReason = "Review artifact contains non-object criteriaResults entry.";
+          break;
+        }
+        const cid = typeof item["id"] === "string" ? item["id"].trim() : "";
+        const cStatus = typeof item["status"] === "string" ? item["status"] : "";
+        const cEvidence = typeof item["evidence"] === "string" ? item["evidence"].trim() : "";
+        if (cid.length === 0 || seenIds.has(cid)) {
+          criteriaCoverageOk = false;
+          criteriaFailureReason = `Review artifact criteriaResults has invalid or duplicate id "${cid}".`;
+          break;
+        }
+        seenIds.add(cid);
+        if (cStatus !== "pass" || cEvidence.length === 0) {
+          criteriaCoverageOk = false;
+          criteriaFailureReason = `Review criterion ${cid} did not pass with evidence (status=${cStatus || "missing"}).`;
+          break;
+        }
+      }
+      if (criteriaCoverageOk && params.frozenReq !== null && params.frozenReq.acceptanceCriteria.length > 0) {
+        const expectedIds = params.frozenReq.acceptanceCriteria.map((c) => c.id.trim());
+        if (seenIds.size !== expectedIds.length || !expectedIds.every((id) => seenIds.has(id))) {
+          criteriaCoverageOk = false;
+          criteriaFailureReason = "Review artifact criteriaResults does not cover all frozen acceptance criteria 1-to-1.";
+        }
+      }
+    }
   }
   const rawEligible = parsed["deliveryEligible"];
   const nestedReview = parsed["review"];
@@ -758,12 +1057,18 @@ function validateReviewReportContent(
   const fileDeliveryEligible =
     rawEligible === true &&
     rawVerdict === "approve" &&
+    independencePassed &&
+    criteriaCoverageOk &&
     (rawStatus === undefined || rawStatus === "passed");
   if (params.claimedDeliveryEligible === true && !fileDeliveryEligible) {
     return {
       ok: false,
       failureCode: "candidate_evidence_mismatch",
-      reason: `Review artifact on disk does not approve delivery (deliveryEligible=${String(rawEligible)}, verdict=${rawVerdict}, status=${String(rawStatus ?? "none")}).`,
+      reason:
+        criteriaFailureReason ??
+        (!independencePassed
+          ? "Review artifact independence check did not pass; delivery is blocked."
+          : `Review artifact on disk does not approve delivery (deliveryEligible=${String(rawEligible)}, verdict=${rawVerdict}, status=${String(rawStatus ?? "none")}).`),
     };
   }
   return { ok: true, deliveryEligible: fileDeliveryEligible };
@@ -784,6 +1089,56 @@ function hasNonMockRoleInConfigSnapshot(configSnapshot: Readonly<Record<string, 
     }
   }
   return false;
+}
+
+type V02BFailure = { readonly ok: false; readonly failureCode: string; readonly reason: string };
+
+type V02BPlanResolution =
+  | {
+      readonly ok: true;
+      readonly testPlanNode: ExecutionNodeRecord;
+      readonly testPlanAttempt: ExecutionAttemptRecord;
+      readonly testPlanEvidence: EvidenceRecord;
+      readonly casesEvidence: EvidenceRecord;
+      readonly plan: V02BSealedTestPlan;
+    }
+  | V02BFailure;
+
+type V02BReworkResolution =
+  | {
+      readonly ok: true;
+      readonly handoff: V02BMinimalFailureHandoff;
+      readonly upstreamVerifyNode: ExecutionNodeRecord;
+      readonly upstreamAttempt: ExecutionAttemptRecord;
+      readonly evidence: EvidenceRecord;
+    }
+  | V02BFailure;
+
+type V02BIndependenceResolution =
+  | {
+      readonly ok: true;
+      readonly policy: IndependencePolicy;
+      readonly facts: V02BIndependenceFacts;
+    }
+  | V02BFailure;
+
+type V02BCandidateBundle =
+  | {
+      readonly ok: true;
+      readonly candidate: CandidateRecord;
+      readonly developNode: ExecutionNodeRecord;
+      readonly developAttempt: ExecutionAttemptRecord;
+      readonly devReport: Readonly<Record<string, unknown>>;
+      readonly developerSessionId: string;
+      readonly handoff: V02BMinimalFailureHandoff | null;
+    }
+  | V02BFailure;
+
+export interface V02BEvidenceAuditResult {
+  readonly ok: boolean;
+  readonly failureCode: string | null;
+  readonly reason: string;
+  readonly failures: readonly EvidenceIntegrityCheck[];
 }
 
 export class TaskOrchestrator {
@@ -885,6 +1240,732 @@ export class TaskOrchestrator {
     };
   }
 
+  private getV02BCompletedAttempt(
+    taskId: string,
+    node: ExecutionNodeRecord,
+  ): { readonly ok: true; readonly attempt: ExecutionAttemptRecord } | V02BFailure {
+    if (node.taskId !== taskId || node.status !== "completed" || node.activeAttemptId !== null) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Node ${node.nodeId} (${node.nodeKey}) is not a cleanly completed execution node.`,
+      };
+    }
+    const attempts = this.store.listAttemptsForNode(node.nodeId).filter((att) => att.taskId === taskId);
+    const ambiguous = attempts.filter(
+      (att) =>
+        att.status === "running" ||
+        att.status === "unknown_outcome" ||
+        att.status === "unconfirmed_exit" ||
+        att.exitConfirmed === false,
+    );
+    if (ambiguous.length > 0) {
+      return {
+        ok: false,
+        failureCode: "unknown_process_state",
+        reason: `Node ${node.nodeId} has an attempt whose exit/outcome is not confirmed.`,
+      };
+    }
+    const completed = attempts.filter((att) => att.status === "completed");
+    const attempt = completed.find((att) => att.attemptNo === node.latestAttemptNo);
+    if (
+      completed.length !== 1 ||
+      attempt === undefined ||
+      attempt.artifactSealed !== true ||
+      attempt.exitConfirmed !== true ||
+      attempt.leaseStatus !== "released" ||
+      attempt.requirementVersion !== node.requirementVersion ||
+      attempt.round !== node.round
+    ) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Node ${node.nodeId} lacks one valid completed, sealed, exit-confirmed attempt.`,
+      };
+    }
+    return { ok: true, attempt };
+  }
+
+  private getV02BPersistedIndependence(
+    task: TaskRecord,
+    developerAttempt: ExecutionAttemptRecord,
+    reviewerAttempt: ExecutionAttemptRecord,
+  ): V02BIndependenceResolution {
+    const policy = task.configSnapshot["independencePolicy"];
+    if (!isIndependencePolicy(policy)) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Task ${task.taskId} has no valid persisted independencePolicy for V02-B review authorization.`,
+      };
+    }
+    const roles = task.configSnapshot["roles"];
+    if (!isRecord(roles)) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Task ${task.taskId} config snapshot lacks persisted role execution facts.`,
+      };
+    }
+    const developerCfg = roles["developer"];
+    const reviewerCfg = roles["reviewer"];
+    if (!isRecord(developerCfg) || !isRecord(reviewerCfg)) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Task ${task.taskId} config snapshot lacks developer/reviewer role bindings.`,
+      };
+    }
+    const developerTool = developerCfg["toolKind"];
+    const reviewerTool = reviewerCfg["toolKind"];
+    const developerMode = developerCfg["executionMode"];
+    const reviewerMode = reviewerCfg["executionMode"];
+    if (
+      typeof developerTool !== "string" ||
+      typeof reviewerTool !== "string" ||
+      typeof developerMode !== "string" ||
+      typeof reviewerMode !== "string" ||
+      developerMode !== developerAttempt.executionMode ||
+      reviewerMode !== reviewerAttempt.executionMode ||
+      developerTool !== developerAttempt.executorKind ||
+      reviewerTool !== reviewerAttempt.executorKind
+    ) {
+      return {
+        ok: false,
+        failureCode: "candidate_evidence_mismatch",
+        reason: `Persisted attempts do not match task ${task.taskId} configured developer/reviewer tools and execution modes.`,
+      };
+    }
+    const isPersistedModelVerified = (
+      configuredMode: string,
+      attempt: ExecutionAttemptRecord,
+    ): boolean =>
+      configuredMode === "real_cli" &&
+      attempt.executionMode === "real_cli" &&
+      attempt.modelVerificationStatus === "verified" &&
+      attempt.verifiedUpstreamModel !== null &&
+      attempt.verifiedUpstreamModel.trim().length > 0 &&
+      !isShortModelAlias(attempt.verifiedUpstreamModel);
+    const developerModelVerified = isPersistedModelVerified(developerMode, developerAttempt);
+    const reviewerModelVerified = isPersistedModelVerified(reviewerMode, reviewerAttempt);
+    const observedModel = (
+      verified: boolean,
+      attempt: ExecutionAttemptRecord,
+    ): string | null => {
+      if (verified && attempt.verifiedUpstreamModel !== null) {
+        return attempt.verifiedUpstreamModel.trim();
+      }
+      const returned = attempt.returnedModel?.trim() ?? "";
+      return returned.length > 0 ? returned : null;
+    };
+    const developerObserved = observedModel(developerModelVerified, developerAttempt);
+    const reviewerObserved = observedModel(reviewerModelVerified, reviewerAttempt);
+    let differentModels: boolean | null = null;
+    if (developerObserved !== null && reviewerObserved !== null) {
+      const lowerDev = developerObserved.toLowerCase();
+      const lowerRev = reviewerObserved.toLowerCase();
+      if (
+        lowerDev === lowerRev ||
+        isSameModelOrVersionSnapshot(lowerDev, lowerRev) ||
+        isSameModelOrVersionSnapshot(lowerRev, lowerDev)
+      ) {
+        differentModels = false;
+      } else if (!isShortModelAlias(developerObserved) && !isShortModelAlias(reviewerObserved)) {
+        differentModels = true;
+      }
+    }
+    const developerCanonicalFamily = developerObserved !== null
+      ? detectCanonicalModelFamily(developerObserved)
+      : null;
+    const reviewerCanonicalFamily = reviewerObserved !== null
+      ? detectCanonicalModelFamily(reviewerObserved)
+      : null;
+    const differentModelFamilies =
+      developerCanonicalFamily !== null && reviewerCanonicalFamily !== null
+        ? developerCanonicalFamily.trim().toLowerCase() !==
+          reviewerCanonicalFamily.trim().toLowerCase()
+        : null;
+    return {
+      ok: true,
+      policy,
+      facts: {
+        differentTools: developerTool !== reviewerTool,
+        differentModels,
+        differentModelFamilies,
+        developerModelVerified,
+        reviewerModelVerified,
+        developerCanonicalFamily,
+        reviewerCanonicalFamily,
+      },
+    };
+  }
+
+  private getV02BValidatedPlan(
+    taskId: string,
+    requirementVersion: number,
+    planVersion: string | null,
+  ): V02BPlanResolution {
+    const task = this.store.getTask(taskId);
+    const req = this.store.getRequirementVersion(taskId, requirementVersion);
+    if (task === null || req === null || req.status !== "frozen" || req.requirementDigest === null) {
+      return { ok: false, failureCode: "evidence_missing", reason: `Task ${taskId} lacks frozen requirement v${String(requirementVersion)}.` };
+    }
+    if (planVersion === null || planVersion.trim().length === 0) {
+      return { ok: false, failureCode: "evidence_version_mismatch", reason: "A sealed verificationPlanVersion is required." };
+    }
+    const testPlanNode = this.store
+      .listNodes(taskId)
+      .find(
+        (n) =>
+          n.taskId === taskId &&
+          n.nodeType === "test_plan" &&
+          n.requirementVersion === requirementVersion &&
+          n.verificationPlanVersion === planVersion &&
+          n.status === "completed",
+      );
+    if (testPlanNode === undefined) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `No completed test_plan node matches plan ${planVersion}.` };
+    }
+    const attemptRes = this.getV02BCompletedAttempt(taskId, testPlanNode);
+    if (!attemptRes.ok) return attemptRes;
+    const bound = this.store
+      .listEvidences(taskId)
+      .filter(
+        (ev) =>
+          ev.valid &&
+          ev.taskId === taskId &&
+          ev.nodeId === testPlanNode.nodeId &&
+          ev.attemptId === attemptRes.attempt.attemptId &&
+          ev.requirementVersion === requirementVersion &&
+          ev.verificationPlanVersion === planVersion,
+      );
+    const planEvs = bound.filter((ev) => ev.evidenceType === "test_plan");
+    const casesEvs = bound.filter((ev) => ev.evidenceType === "independent_cases");
+    if (planEvs.length !== 1 || casesEvs.length !== 1) {
+      return {
+        ok: false,
+        failureCode: "evidence_missing",
+        reason: `Completed test_plan ${testPlanNode.nodeId} must have exactly one bound test_plan and one bound independent_cases evidence.`,
+      };
+    }
+    const planEvidence = planEvs[0]!;
+    const casesEvidence = casesEvs[0]!;
+    const taskDir = this.resolveTaskEvidenceDir(task);
+    for (const ev of [planEvidence, casesEvidence]) {
+      const disk = this.verifyEvidenceFileOnDisk(ev.evidenceId, ev.evidenceType, ev.filePath, ev.contentSha256, taskDir);
+      if (!disk.valid) {
+        return { ok: false, failureCode: disk.exists ? "evidence_digest_mismatch" : "evidence_missing", reason: disk.reason };
+      }
+    }
+    const parsedPlan = readEvidenceJsonRecordSync(taskDir, planEvidence.filePath);
+    if (!parsedPlan.ok) return parsedPlan;
+    const planCheck = validateV02BSealedTestPlanContent(parsedPlan.record, {
+      taskId,
+      requirementVersion,
+      requirementDigest: req.requirementDigest,
+      baselineRef: task.baselineRef,
+      expectedPlanVersion: planVersion,
+      expectedCriteriaIds: req.acceptanceCriteria.map((item) => item.id.trim()),
+    });
+    if (!planCheck.ok || planCheck.plan === undefined) {
+      return { ok: false, failureCode: planCheck.ok ? "candidate_evidence_mismatch" : planCheck.failureCode, reason: planCheck.ok ? "Sealed plan validation returned no plan." : planCheck.reason };
+    }
+    const plan = planCheck.plan;
+    if (casesEvidence.filePath !== plan.casesScriptPath || casesEvidence.contentSha256 !== plan.casesSha256) {
+      return { ok: false, failureCode: "evidence_version_mismatch", reason: "Recorded independent_cases evidence is not the sealed cases script." };
+    }
+    return { ok: true, testPlanNode, testPlanAttempt: attemptRes.attempt, testPlanEvidence: planEvidence, casesEvidence, plan };
+  }
+
+  public resolveV02BReworkHandoff(
+    taskId: string,
+    reworkNode: ExecutionNodeRecord,
+  ): V02BReworkResolution {
+    const task = this.store.getTask(taskId);
+    if (task === null || task.workflowMode !== "four_role_v02b") {
+      return { ok: false, failureCode: "workflow_mode_unsupported", reason: "Rework handoff resolution requires a four_role_v02b task." };
+    }
+    if (
+      reworkNode.taskId !== taskId ||
+      reworkNode.nodeType !== "develop" ||
+      reworkNode.round <= 1
+    ) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `Node ${reworkNode.nodeId} is not a V02-B rework round.` };
+    }
+    const verificationDeps = this.store
+      .listDependenciesForNode(reworkNode.nodeId)
+      .filter((dep) => dep.taskId === taskId && dep.dependencyType === "verification");
+    if (verificationDeps.length !== 1) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `Rework node ${reworkNode.nodeId} must depend on exactly one failed verify node.` };
+    }
+    const dep = verificationDeps[0]!;
+    if (dep.requiredStatus !== "completed") {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `Rework dependency ${dep.dependsOnNodeId} requires completed status, got ${dep.requiredStatus}.` };
+    }
+    const upstream = this.store.getNode(dep.dependsOnNodeId);
+    if (
+      upstream === null ||
+      upstream.taskId !== taskId ||
+      upstream.nodeType !== "verify" ||
+      upstream.status !== "completed" ||
+      upstream.requirementVersion !== reworkNode.requirementVersion ||
+      upstream.round !== reworkNode.round - 1 ||
+      upstream.candidateId === null ||
+      upstream.candidateDigest === null ||
+      upstream.verificationPlanVersion === null
+    ) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `Rework dependency ${dep.dependsOnNodeId} is not the prior-round completed verify node.` };
+    }
+    if (
+      reworkNode.verificationPlanVersion !== null &&
+      reworkNode.verificationPlanVersion !== upstream.verificationPlanVersion
+    ) {
+      return { ok: false, failureCode: "evidence_version_mismatch", reason: "Rework node plan version does not match its verify dependency." };
+    }
+    const attemptRes = this.getV02BCompletedAttempt(taskId, upstream);
+    if (!attemptRes.ok) return attemptRes;
+    const candidate = this.store.getCandidate(upstream.candidateId);
+    if (
+      candidate === null ||
+      candidate.taskId !== taskId ||
+      candidate.candidateDigest !== upstream.candidateDigest ||
+      candidate.requirementVersion !== upstream.requirementVersion ||
+      candidate.round !== upstream.round
+    ) {
+      return { ok: false, failureCode: "candidate_digest_mismatch", reason: "Verify dependency candidate binding does not match the sealed candidate." };
+    }
+    const planRes = this.getV02BValidatedPlan(
+      taskId,
+      upstream.requirementVersion,
+      upstream.verificationPlanVersion,
+    );
+    if (!planRes.ok) return planRes;
+    const evidenceRows = this.store
+      .listEvidences(taskId)
+      .filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "verification_report" &&
+          ev.taskId === taskId &&
+          ev.nodeId === upstream.nodeId &&
+          ev.attemptId === attemptRes.attempt.attemptId &&
+          ev.candidateId === candidate.candidateId &&
+          ev.candidateDigest === candidate.candidateDigest &&
+          ev.requirementVersion === upstream.requirementVersion &&
+          ev.verificationPlanVersion === upstream.verificationPlanVersion,
+      );
+    if (evidenceRows.length !== 1) {
+      return { ok: false, failureCode: "evidence_missing", reason: `Rework dependency verify node ${upstream.nodeId} does not have exactly one bound verification report.` };
+    }
+    const evidence = evidenceRows[0]!;
+    const taskDir = this.resolveTaskEvidenceDir(task);
+    const disk = this.verifyEvidenceFileOnDisk(
+      evidence.evidenceId,
+      evidence.evidenceType,
+      evidence.filePath,
+      evidence.contentSha256,
+      taskDir,
+    );
+    if (!disk.valid) {
+      return { ok: false, failureCode: disk.exists ? "evidence_digest_mismatch" : "evidence_missing", reason: disk.reason };
+    }
+    const parsedReport = readEvidenceJsonRecordSync(taskDir, evidence.filePath);
+    if (!parsedReport.ok) return parsedReport;
+    const reportCheck = validateV02BVerificationReportContent(parsedReport.record, {
+      taskId,
+      candidate,
+      plan: planRes.plan,
+      expectedReqVersion: upstream.requirementVersion,
+      expectedNodeId: upstream.nodeId,
+      expectedAttemptId: attemptRes.attempt.attemptId,
+      expectedReportPath: evidence.filePath,
+      expectedTestPlanPath: planRes.testPlanEvidence.filePath,
+      expectedTestPlanSha256: planRes.testPlanEvidence.contentSha256,
+      expectedPassed: false,
+    });
+    if (!reportCheck.ok || reportCheck.report === undefined) {
+      return { ok: false, failureCode: reportCheck.ok ? "candidate_evidence_mismatch" : reportCheck.failureCode, reason: reportCheck.ok ? "Verification report validation returned no report." : reportCheck.reason };
+    }
+    if (
+      reportCheck.passed !== false ||
+      reportCheck.report.status !== "failed" ||
+      reportCheck.report.failureCode !== "assertion_failed" ||
+      reportCheck.handoff === undefined ||
+      reportCheck.handoff === null
+    ) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: "Rework dependency report is not a failed assertion verification with a minimal failure handoff." };
+    }
+    return {
+      ok: true,
+      handoff: reportCheck.handoff,
+      upstreamVerifyNode: upstream,
+      upstreamAttempt: attemptRes.attempt,
+      evidence,
+    };
+  }
+
+  private getV02BValidatedCandidateBundle(
+    taskId: string,
+    candidate: CandidateRecord,
+  ): V02BCandidateBundle {
+    const task = this.store.getTask(taskId);
+    const req = this.store.getRequirementVersion(taskId, candidate.requirementVersion);
+    if (
+      task === null ||
+      req === null ||
+      req.status !== "frozen" ||
+      req.sourceDesignId === null
+    ) {
+      return { ok: false, failureCode: "evidence_missing", reason: `Candidate ${candidate.candidateId} lacks a frozen requirement/design binding.` };
+    }
+    const developNode = this.store.getNode(candidate.nodeId);
+    if (
+      developNode === null ||
+      developNode.taskId !== taskId ||
+      developNode.nodeType !== "develop" ||
+      developNode.status !== "completed" ||
+      developNode.requirementVersion !== candidate.requirementVersion ||
+      developNode.round !== candidate.round
+    ) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `Candidate ${candidate.candidateId} is not bound to a completed develop node.` };
+    }
+    const attemptRes = this.getV02BCompletedAttempt(taskId, developNode);
+    if (!attemptRes.ok) return attemptRes;
+    if (
+      candidate.attemptId !== attemptRes.attempt.attemptId ||
+      candidate.taskId !== taskId ||
+      candidate.sourceRunId.trim().length === 0 ||
+      candidate.changedFiles.length === 0
+    ) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `Candidate ${candidate.candidateId} attempt or source binding is invalid.` };
+    }
+    const bound = this.store
+      .listEvidences(taskId)
+      .filter(
+        (ev) =>
+          ev.valid &&
+          ev.taskId === taskId &&
+          ev.nodeId === developNode.nodeId &&
+          ev.attemptId === attemptRes.attempt.attemptId &&
+          ev.candidateId === candidate.candidateId &&
+          ev.candidateDigest === candidate.candidateDigest &&
+          ev.requirementVersion === candidate.requirementVersion,
+      );
+    const diffEvs = bound.filter((ev) => ev.evidenceType === "candidate_diff");
+    const reportEvs = bound.filter((ev) => ev.evidenceType === "developer_report");
+    if (diffEvs.length !== 1 || reportEvs.length !== 1) {
+      return { ok: false, failureCode: "evidence_missing", reason: `Candidate ${candidate.candidateId} must have exactly one bound diff and developer report.` };
+    }
+    const diffEv = diffEvs[0]!;
+    const reportEv = reportEvs[0]!;
+    if (
+      diffEv.filePath !== candidate.diffPath ||
+      diffEv.contentSha256 !== candidate.diffSha256 ||
+      reportEv.filePath !== candidate.reportPath
+    ) {
+      return { ok: false, failureCode: "candidate_evidence_mismatch", reason: `Candidate ${candidate.candidateId} evidence paths/digests do not match its sealed record.` };
+    }
+    const taskDir = this.resolveTaskEvidenceDir(task);
+    for (const ev of [diffEv, reportEv]) {
+      const disk = this.verifyEvidenceFileOnDisk(ev.evidenceId, ev.evidenceType, ev.filePath, ev.contentSha256, taskDir);
+      if (!disk.valid) {
+        return { ok: false, failureCode: disk.exists ? "evidence_digest_mismatch" : "evidence_missing", reason: disk.reason };
+      }
+    }
+    let handoff: V02BMinimalFailureHandoff | null = null;
+    if (candidate.round > 1) {
+      const reworkRes = this.resolveV02BReworkHandoff(taskId, developNode);
+      if (!reworkRes.ok) return reworkRes;
+      handoff = reworkRes.handoff;
+    }
+    const parsed = readEvidenceJsonRecordSync(taskDir, reportEv.filePath);
+    if (!parsed.ok) return parsed;
+    const devCheck = validateV02BDeveloperReportContent(parsed.record, {
+      taskId,
+      requirementVersion: candidate.requirementVersion,
+      round: candidate.round,
+      baselineRef: task.baselineRef,
+      frozenDesignId: req.sourceDesignId,
+      sourceRunId: candidate.sourceRunId,
+      diffPath: candidate.diffPath,
+      diffSha256: candidate.diffSha256,
+      snapshotSha256: candidate.snapshotSha256,
+      changedFiles: candidate.changedFiles,
+      expectedReworkHandoff: handoff,
+    });
+    if (!devCheck.ok || devCheck.developerSessionId === undefined) {
+      return { ok: false, failureCode: devCheck.ok ? "candidate_evidence_mismatch" : devCheck.failureCode, reason: devCheck.ok ? "Developer report validation returned no session." : devCheck.reason };
+    }
+    return {
+      ok: true,
+      candidate,
+      developNode,
+      developAttempt: attemptRes.attempt,
+      devReport: parsed.record,
+      developerSessionId: devCheck.developerSessionId,
+      handoff,
+    };
+  }
+
+  public auditV02BEvidenceIntegrity(taskId: string): V02BEvidenceAuditResult {
+    const task = this.store.getTask(taskId);
+    if (task === null) {
+      return { ok: false, failureCode: "task_not_found", reason: `Task not found: ${taskId}`, failures: [] };
+    }
+    if (task.workflowMode !== "four_role_v02b") {
+      return { ok: true, failureCode: null, reason: "Not a V02-B task.", failures: [] };
+    }
+    const taskDir = this.resolveTaskEvidenceDir(task);
+    const evidences = this.store.listEvidences(taskId);
+    const diskFailures: EvidenceIntegrityCheck[] = [];
+    for (const ev of evidences) {
+      if (!ev.valid) continue;
+      const disk = this.verifyEvidenceFileOnDisk(ev.evidenceId, ev.evidenceType, ev.filePath, ev.contentSha256, taskDir);
+      if (!disk.valid) diskFailures.push(disk);
+    }
+    if (diskFailures.length > 0) {
+      const missing = diskFailures.some((item) => !item.exists);
+      return {
+        ok: false,
+        failureCode: missing ? "evidence_missing" : "evidence_digest_mismatch",
+        reason: diskFailures.map((item) => item.reason).join(" "),
+        failures: diskFailures,
+      };
+    }
+    const req = this.store.getRequirementVersion(taskId, task.currentRequirementVersion);
+    const completedNodes = this.store
+      .listNodes(taskId)
+      .filter(
+        (n) =>
+          n.status === "completed" &&
+          n.requirementVersion === task.currentRequirementVersion,
+      );
+    if (completedNodes.length === 0) {
+      return { ok: true, failureCode: null, reason: "No completed V02-B nodes yet.", failures: [] };
+    }
+    if (req === null || req.status !== "frozen" || req.frozenRequirementSummary === null || req.requirementDigest === null) {
+      return { ok: false, failureCode: "evidence_missing", reason: `Task ${taskId} has completed nodes without a frozen requirement.`, failures: [] };
+    }
+    const deny = (failureCode: string, reason: string): V02BEvidenceAuditResult => ({
+      ok: false,
+      failureCode,
+      reason,
+      failures: [],
+    });
+
+    const designNodes = completedNodes.filter((n) => n.nodeType === "design");
+    for (const node of designNodes) {
+      const att = this.getV02BCompletedAttempt(taskId, node);
+      if (!att.ok) return deny(att.failureCode, att.reason);
+      const evs = evidences.filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "design_report" &&
+          ev.nodeId === node.nodeId &&
+          ev.attemptId === att.attempt.attemptId,
+      );
+      if (evs.length !== 1 || req.sourceDesignId === null) {
+        return deny("evidence_missing", `Completed design node ${node.nodeId} lacks exactly one bound design report.`);
+      }
+      const parsed = readEvidenceJsonRecordSync(taskDir, evs[0]!.filePath);
+      if (!parsed.ok) return deny(parsed.failureCode, parsed.reason);
+      const check = validateV02BDesignReportContent(parsed.record, {
+        taskId,
+        requirementVersion: req.version,
+        baselineRef: task.baselineRef,
+        rawRequirement: req.rawRequirement,
+        requirementSummary: req.frozenRequirementSummary,
+        acceptanceCriteria: req.acceptanceCriteria,
+        sourceDesignId: req.sourceDesignId,
+      });
+      if (!check.ok) return deny(check.failureCode, check.reason);
+    }
+
+    for (const node of completedNodes.filter((n) => n.nodeType === "test_plan")) {
+      const planRes = this.getV02BValidatedPlan(taskId, node.requirementVersion, node.verificationPlanVersion);
+      if (!planRes.ok) return deny(planRes.failureCode, planRes.reason);
+    }
+
+    const bundles = new Map<string, V02BCandidateBundle>();
+    for (const node of completedNodes.filter((n) => n.nodeType === "develop")) {
+      const candidates = this.store
+        .listCandidates(taskId)
+        .filter((cand) => cand.nodeId === node.nodeId && cand.round === node.round);
+      if (candidates.length !== 1) {
+        return deny("candidate_evidence_mismatch", `Completed develop node ${node.nodeId} must map to exactly one sealed candidate.`);
+      }
+      const bundle = this.getV02BValidatedCandidateBundle(taskId, candidates[0]!);
+      if (!bundle.ok) return deny(bundle.failureCode, bundle.reason);
+      bundles.set(bundle.candidate.candidateId, bundle);
+    }
+
+    for (const node of completedNodes.filter((n) => n.nodeType === "verify")) {
+      if (node.candidateId === null || node.candidateDigest === null) {
+        return deny("candidate_evidence_mismatch", `Completed verify node ${node.nodeId} lacks candidate binding.`);
+      }
+      const candidate = this.store.getCandidate(node.candidateId);
+      if (
+        candidate === null ||
+        candidate.taskId !== taskId ||
+        candidate.candidateDigest !== node.candidateDigest ||
+        candidate.requirementVersion !== node.requirementVersion ||
+        candidate.round !== node.round
+      ) {
+        return deny("candidate_digest_mismatch", `Verify node ${node.nodeId} candidate binding is stale or mismatched.`);
+      }
+      const bundle = this.getV02BValidatedCandidateBundle(taskId, candidate);
+      if (!bundle.ok) return deny(bundle.failureCode, bundle.reason);
+      const planRes = this.getV02BValidatedPlan(taskId, node.requirementVersion, node.verificationPlanVersion);
+      if (!planRes.ok) return deny(planRes.failureCode, planRes.reason);
+      const att = this.getV02BCompletedAttempt(taskId, node);
+      if (!att.ok) return deny(att.failureCode, att.reason);
+      const evs = evidences.filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "verification_report" &&
+          ev.nodeId === node.nodeId &&
+          ev.attemptId === att.attempt.attemptId &&
+          ev.candidateId === candidate.candidateId &&
+          ev.candidateDigest === candidate.candidateDigest &&
+          ev.requirementVersion === node.requirementVersion &&
+          ev.verificationPlanVersion === node.verificationPlanVersion,
+      );
+      if (evs.length !== 1) {
+        return deny("evidence_missing", `Completed verify node ${node.nodeId} must have exactly one bound verification report.`);
+      }
+      const parsed = readEvidenceJsonRecordSync(taskDir, evs[0]!.filePath);
+      if (!parsed.ok) return deny(parsed.failureCode, parsed.reason);
+      const check = validateV02BVerificationReportContent(parsed.record, {
+        taskId,
+        candidate,
+        plan: planRes.plan,
+        expectedReqVersion: node.requirementVersion,
+        expectedNodeId: node.nodeId,
+        expectedAttemptId: att.attempt.attemptId,
+        expectedReportPath: evs[0]!.filePath,
+        expectedTestPlanPath: planRes.testPlanEvidence.filePath,
+        expectedTestPlanSha256: planRes.testPlanEvidence.contentSha256,
+        ...(node.failureCode === null ? { expectedPassed: true } : {}),
+      });
+      if (!check.ok) return deny(check.failureCode, check.reason);
+    }
+
+    for (const node of completedNodes.filter((n) => n.nodeType === "review")) {
+      if (node.candidateId === null || node.candidateDigest === null || node.verificationPlanVersion === null) {
+        return deny("candidate_evidence_mismatch", `Completed review node ${node.nodeId} lacks candidate/plan binding.`);
+      }
+      const candidate = this.store.getCandidate(node.candidateId);
+      if (
+        candidate === null ||
+        candidate.taskId !== taskId ||
+        candidate.candidateDigest !== node.candidateDigest ||
+        candidate.requirementVersion !== node.requirementVersion ||
+        candidate.round !== node.round
+      ) {
+        return deny("candidate_digest_mismatch", `Review node ${node.nodeId} candidate binding is stale or mismatched.`);
+      }
+      const bundle = bundles.get(candidate.candidateId) ?? this.getV02BValidatedCandidateBundle(taskId, candidate);
+      if (!bundle.ok) return deny(bundle.failureCode, bundle.reason);
+      const planRes = this.getV02BValidatedPlan(taskId, node.requirementVersion, node.verificationPlanVersion);
+      if (!planRes.ok) return deny(planRes.failureCode, planRes.reason);
+      const verifyNode = this.store
+        .listNodes(taskId)
+        .find(
+          (n) =>
+            n.nodeType === "verify" &&
+            n.status === "completed" &&
+            n.candidateId === candidate.candidateId &&
+            n.candidateDigest === candidate.candidateDigest &&
+            n.requirementVersion === node.requirementVersion &&
+            n.round === node.round &&
+            n.verificationPlanVersion === node.verificationPlanVersion,
+        );
+      if (verifyNode === undefined) {
+        return deny("candidate_evidence_mismatch", `Review node ${node.nodeId} has no matching completed verify node.`);
+      }
+      const verifyAtt = this.getV02BCompletedAttempt(taskId, verifyNode);
+      if (!verifyAtt.ok) return deny(verifyAtt.failureCode, verifyAtt.reason);
+      const verifyEvs = evidences.filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "verification_report" &&
+          ev.nodeId === verifyNode.nodeId &&
+          ev.attemptId === verifyAtt.attempt.attemptId &&
+          ev.candidateId === candidate.candidateId &&
+          ev.candidateDigest === candidate.candidateDigest &&
+          ev.requirementVersion === node.requirementVersion &&
+          ev.verificationPlanVersion === node.verificationPlanVersion,
+      );
+      if (verifyEvs.length !== 1) {
+        return deny("evidence_missing", `Review node ${node.nodeId} lacks exactly one bound passing verification report.`);
+      }
+      const parsedVerify = readEvidenceJsonRecordSync(taskDir, verifyEvs[0]!.filePath);
+      if (!parsedVerify.ok) return deny(parsedVerify.failureCode, parsedVerify.reason);
+      const verifyCheck = validateV02BVerificationReportContent(parsedVerify.record, {
+        taskId,
+        candidate,
+        plan: planRes.plan,
+        expectedReqVersion: node.requirementVersion,
+        expectedNodeId: verifyNode.nodeId,
+        expectedAttemptId: verifyAtt.attempt.attemptId,
+        expectedReportPath: verifyEvs[0]!.filePath,
+        expectedTestPlanPath: planRes.testPlanEvidence.filePath,
+        expectedTestPlanSha256: planRes.testPlanEvidence.contentSha256,
+        expectedPassed: true,
+      });
+      if (!verifyCheck.ok || verifyCheck.passed !== true) {
+        return deny(
+          verifyCheck.ok ? "candidate_not_authorized" : verifyCheck.failureCode,
+          verifyCheck.ok ? `Verification evidence for review ${node.nodeId} is not passing.` : verifyCheck.reason,
+        );
+      }
+      const att = this.getV02BCompletedAttempt(taskId, node);
+      if (!att.ok) return deny(att.failureCode, att.reason);
+      const revEvs = evidences.filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "review_report" &&
+          ev.nodeId === node.nodeId &&
+          ev.attemptId === att.attempt.attemptId &&
+          ev.candidateId === candidate.candidateId &&
+          ev.candidateDigest === candidate.candidateDigest &&
+          ev.requirementVersion === node.requirementVersion &&
+          ev.verificationPlanVersion === node.verificationPlanVersion,
+      );
+      if (revEvs.length !== 1) {
+        return deny("evidence_missing", `Completed review node ${node.nodeId} must have exactly one bound review report.`);
+      }
+      const parsedRev = readEvidenceJsonRecordSync(taskDir, revEvs[0]!.filePath);
+      if (!parsedRev.ok) return deny(parsedRev.failureCode, parsedRev.reason);
+      const persistedIndependence = this.getV02BPersistedIndependence(
+        task,
+        bundle.developAttempt,
+        att.attempt,
+      );
+      if (!persistedIndependence.ok) {
+        return deny(persistedIndependence.failureCode, persistedIndependence.reason);
+      }
+      const revCheck = validateV02BReviewReportContent(parsedRev.record, {
+        taskId,
+        candidate,
+        frozenReq: req,
+        expectedPlanVersion: planRes.plan.verificationPlanVersion,
+        expectedNodeId: node.nodeId,
+        expectedAttemptId: att.attempt.attemptId,
+        expectedReportPath: revEvs[0]!.filePath,
+        expectedVerificationReportPath: verifyEvs[0]!.filePath,
+        expectedDeveloperSessionId: bundle.developerSessionId,
+        expectedTesterSessionId: planRes.plan.testerSessionId,
+        expectedIndependencePolicy: persistedIndependence.policy,
+        actualIndependenceFacts: persistedIndependence.facts,
+        claimedDeliveryEligible: node.failureCode === null,
+      });
+      if (!revCheck.ok) return deny(revCheck.failureCode, revCheck.reason);
+    }
+
+    return { ok: true, failureCode: null, reason: "All recorded V02-B evidence is bound and valid on disk.", failures: [] };
+  }
+
   createTask(input: CreateTaskInput): {
     readonly task: TaskRecord;
     readonly requirementVersion: RequirementVersionRecord;
@@ -958,19 +2039,7 @@ export class TaskOrchestrator {
       });
 
       const initialNodes: ExecutionNodeRecord[] = [];
-      if (frozen !== undefined && workflowMode === "fan_in_verify") {
-        const devNode = this.createNodeInternal({
-          taskId,
-          nodeKey: "develop:req-v1:r1",
-          nodeType: "develop",
-          role: "developer",
-          requirementVersion: 1,
-          round: 1,
-          status: "ready",
-          inputVersion: `req:v1:${reqDigest ?? "none"}`,
-          dispatchDedupKey: "develop:req-v1:r1",
-          createdAt: now,
-        });
+      if (frozen !== undefined && isFanInWorkflowMode(workflowMode)) {
         const testPlanNode = this.createNodeInternal({
           taskId,
           nodeKey: "test_plan:req-v1:r1",
@@ -981,6 +2050,28 @@ export class TaskOrchestrator {
           status: "ready",
           inputVersion: `req:v1:${reqDigest ?? "none"}`,
           dispatchDedupKey: "test_plan:req-v1:r1",
+          createdAt: now,
+        });
+        const devNode = this.createNodeInternal({
+          taskId,
+          nodeKey: "develop:req-v1:r1",
+          nodeType: "develop",
+          role: "developer",
+          requirementVersion: 1,
+          round: 1,
+          status: "ready",
+          inputVersion: `req:v1:${reqDigest ?? "none"}`,
+          dispatchDedupKey: "develop:req-v1:r1",
+          ...(isFourRoleV02BWorkflow(workflowMode)
+            ? {
+                dependencies: [
+                  {
+                    dependsOnNodeId: testPlanNode.nodeId,
+                    dependencyType: "test_plan" as const,
+                  },
+                ],
+              }
+            : {}),
           createdAt: now,
         });
         initialNodes.push(devNode, testPlanNode);
@@ -1184,7 +2275,7 @@ export class TaskOrchestrator {
       });
 
       const createdNodes: ExecutionNodeRecord[] = [];
-      if (isFrozen && task.workflowMode === "fan_in_verify") {
+      if (isFrozen && isFanInWorkflowMode(task.workflowMode)) {
         createdNodes.push(
           this.createNodeInternal({
             taskId: task.taskId,
@@ -2034,6 +3125,11 @@ export class TaskOrchestrator {
           task.taskId,
           node.requirementVersion,
         );
+        let v02bExpectedReworkHandoff: V02BMinimalFailureHandoff | null = null;
+        let v02bValidatedVerification: {
+          readonly report: V02BVerificationReport;
+          readonly handoff: V02BMinimalFailureHandoff | null;
+        } | null = null;
 
         // P1-1 / P1-C: Strictly validate ACTUAL evidence file contents on disk (never trust caller summary/metadata alone).
         if (input.outcome === "completed") {
@@ -2079,6 +3175,24 @@ export class TaskOrchestrator {
                 designContentCheck.failureCode,
                 designContentCheck.reason,
               );
+            }
+            if (isFourRoleV02BWorkflow(task.workflowMode)) {
+              const strictDesignCheck = validateV02BDesignReportContent(parsedDesign.record, {
+                taskId: task.taskId,
+                requirementVersion: node.requirementVersion,
+                baselineRef: task.baselineRef,
+                rawRequirement: reqVersionRecordForCheck?.rawRequirement ?? "",
+                requirementSummary: input.frozenDesign.requirementSummary,
+                acceptanceCriteria: input.frozenDesign.acceptanceCriteria,
+                sourceDesignId: input.frozenDesign.sourceDesignId,
+              });
+              if (!strictDesignCheck.ok) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  strictDesignCheck.failureCode,
+                  strictDesignCheck.reason,
+                );
+              }
             }
           } else if (node.nodeType === "develop") {
             if (input.sealedCandidate === undefined) {
@@ -2135,6 +3249,49 @@ export class TaskOrchestrator {
                 devContentCheck.reason,
               );
             }
+            if (isFourRoleV02BWorkflow(task.workflowMode)) {
+              if (node.round > 1) {
+                const reworkRes = this.resolveV02BReworkHandoff(task.taskId, node);
+                if (!reworkRes.ok) {
+                  return rejectAndLog(
+                    "rejected_evidence_invalid",
+                    reworkRes.failureCode,
+                    reworkRes.reason,
+                  );
+                }
+                v02bExpectedReworkHandoff = reworkRes.handoff;
+              }
+              if (
+                reqVersionRecordForCheck === null ||
+                reqVersionRecordForCheck.sourceDesignId === null
+              ) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "evidence_version_mismatch",
+                  "V02-B developer report cannot be validated without a frozen sourceDesignId.",
+                );
+              }
+              const strictDevCheck = validateV02BDeveloperReportContent(parsedDev.record, {
+                taskId: task.taskId,
+                requirementVersion: node.requirementVersion,
+                round: node.round,
+                baselineRef: task.baselineRef,
+                frozenDesignId: reqVersionRecordForCheck.sourceDesignId,
+                sourceRunId: input.sealedCandidate.sourceRunId,
+                diffPath: input.sealedCandidate.diffPath,
+                diffSha256: input.sealedCandidate.diffSha256,
+                snapshotSha256: input.sealedCandidate.snapshotSha256,
+                changedFiles: input.sealedCandidate.changedFiles,
+                expectedReworkHandoff: v02bExpectedReworkHandoff,
+              });
+              if (!strictDevCheck.ok) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  strictDevCheck.failureCode,
+                  strictDevCheck.reason,
+                );
+              }
+            }
           } else if (node.nodeType === "test_plan") {
             if (
               input.testPlan === undefined ||
@@ -2146,14 +3303,15 @@ export class TaskOrchestrator {
                 "Test plan node completion requires a non-empty verificationPlanVersion.",
               );
             }
-            const tpEv = evidenceInputs.find((e) => e.evidenceType === "test_plan");
-            if (tpEv === undefined) {
+            const tpEvs = evidenceInputs.filter((e) => e.evidenceType === "test_plan");
+            if (tpEvs.length === 0 || (isFourRoleV02BWorkflow(task.workflowMode) && tpEvs.length !== 1)) {
               return rejectAndLog(
                 "rejected_evidence_invalid",
                 "evidence_missing",
                 "Test plan node completion requires a test_plan evidence artifact.",
               );
             }
+            const tpEv = tpEvs[0]!;
             const parsedTp = readEvidenceJsonRecordSync(taskEvidenceDir, tpEv.filePath);
             if (!parsedTp.ok) {
               return rejectAndLog(
@@ -2172,6 +3330,56 @@ export class TaskOrchestrator {
                 "evidence_version_mismatch",
                 `Test plan artifact verificationPlanVersion (${rawPlanVer}) does not match submitted plan (${input.testPlan.verificationPlanVersion}).`,
               );
+            }
+            if (isFourRoleV02BWorkflow(task.workflowMode)) {
+              if (
+                reqVersionRecordForCheck === null ||
+                reqVersionRecordForCheck.status !== "frozen" ||
+                reqVersionRecordForCheck.requirementDigest === null
+              ) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "evidence_version_mismatch",
+                  "V02-B test plan requires a frozen requirement digest.",
+                );
+              }
+              const casesEvs = evidenceInputs.filter((e) => e.evidenceType === "independent_cases");
+              if (casesEvs.length !== 1) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "evidence_missing",
+                  "V02-B test plan completion requires exactly one independent_cases evidence artifact.",
+                );
+              }
+              const casesEv = casesEvs[0]!;
+              const strictPlanCheck = validateV02BSealedTestPlanContent(parsedTp.record, {
+                taskId: task.taskId,
+                requirementVersion: node.requirementVersion,
+                requirementDigest: reqVersionRecordForCheck.requirementDigest,
+                baselineRef: task.baselineRef,
+                expectedPlanVersion: input.testPlan.verificationPlanVersion,
+                expectedCriteriaIds: reqVersionRecordForCheck.acceptanceCriteria.map((item) => item.id.trim()),
+              });
+              if (!strictPlanCheck.ok || strictPlanCheck.plan === undefined) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  strictPlanCheck.ok ? "candidate_evidence_mismatch" : strictPlanCheck.failureCode,
+                  strictPlanCheck.ok ? "Sealed test plan validation returned no plan." : strictPlanCheck.reason,
+                );
+              }
+              const sealedPlan = strictPlanCheck.plan;
+              if (
+                tpEv.verificationPlanVersion !== sealedPlan.verificationPlanVersion ||
+                casesEv.verificationPlanVersion !== sealedPlan.verificationPlanVersion ||
+                casesEv.filePath !== sealedPlan.casesScriptPath ||
+                casesEv.contentSha256 !== sealedPlan.casesSha256
+              ) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "candidate_evidence_mismatch",
+                  "V02-B test plan/independent_cases evidence is not bound to the sealed plan version and hashes.",
+                );
+              }
             }
           } else if (node.nodeType === "verify") {
             const vo = input.verificationOutcome;
@@ -2215,14 +3423,15 @@ export class TaskOrchestrator {
                 `Candidate ${vo.candidateId} not found.`,
               );
             }
-            const verEv = evidenceInputs.find((e) => e.evidenceType === "verification_report");
-            if (verEv === undefined) {
+            const verEvs = evidenceInputs.filter((e) => e.evidenceType === "verification_report");
+            if (verEvs.length === 0 || (isFourRoleV02BWorkflow(task.workflowMode) && verEvs.length !== 1)) {
               return rejectAndLog(
                 "rejected_evidence_invalid",
                 "evidence_missing",
                 "Verify node completion requires a verification_report evidence artifact.",
               );
             }
+            const verEv = verEvs[0]!;
             const parsedVer = readEvidenceJsonRecordSync(taskEvidenceDir, verEv.filePath);
             if (!parsedVer.ok) {
               return rejectAndLog(
@@ -2231,18 +3440,65 @@ export class TaskOrchestrator {
                 parsedVer.reason,
               );
             }
-            const verContentCheck = validateVerificationReportContent(parsedVer.record, {
-              candidate: verifyCand,
-              expectedPlanVersion: node.verificationPlanVersion,
-              expectedReqVersion: node.requirementVersion,
-              claimedPassed: vo.passed,
-            });
-            if (!verContentCheck.ok) {
-              return rejectAndLog(
-                "rejected_evidence_invalid",
-                verContentCheck.failureCode,
-                verContentCheck.reason,
+            if (isFourRoleV02BWorkflow(task.workflowMode)) {
+              if (
+                verEv.candidateId !== verifyCand.candidateId ||
+                verEv.candidateDigest !== verifyCand.candidateDigest ||
+                verEv.requirementVersion !== node.requirementVersion ||
+                verEv.verificationPlanVersion !== node.verificationPlanVersion
+              ) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "candidate_evidence_mismatch",
+                  "V02-B verification evidence input is not explicitly bound to the candidate, requirement, and plan version.",
+                );
+              }
+              const planRes = this.getV02BValidatedPlan(
+                task.taskId,
+                node.requirementVersion,
+                node.verificationPlanVersion,
               );
+              if (!planRes.ok) {
+                return rejectAndLog("rejected_evidence_invalid", planRes.failureCode, planRes.reason);
+              }
+              const strictVerCheck = validateV02BVerificationReportContent(parsedVer.record, {
+                taskId: task.taskId,
+                candidate: verifyCand,
+                plan: planRes.plan,
+                expectedReqVersion: node.requirementVersion,
+                expectedNodeId: node.nodeId,
+                expectedAttemptId: attempt.attemptId,
+                expectedReportPath: verEv.filePath,
+                expectedTestPlanPath: planRes.testPlanEvidence.filePath,
+                expectedTestPlanSha256: planRes.testPlanEvidence.contentSha256,
+                expectedPassed: vo.passed,
+              });
+              if (!strictVerCheck.ok || strictVerCheck.report === undefined) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  strictVerCheck.ok ? "candidate_evidence_mismatch" : strictVerCheck.failureCode,
+                  strictVerCheck.ok ? "Strict verification validation returned no report." : strictVerCheck.reason,
+                );
+              }
+              v02bValidatedVerification = {
+                report: strictVerCheck.report,
+                handoff: strictVerCheck.handoff ?? null,
+              };
+            } else {
+              const verContentCheck = validateVerificationReportContent(parsedVer.record, {
+                candidate: verifyCand,
+                expectedPlanVersion: node.verificationPlanVersion,
+                expectedReqVersion: node.requirementVersion,
+                claimedPassed: vo.passed,
+                requireNonZeroTests: false,
+              });
+              if (!verContentCheck.ok) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  verContentCheck.failureCode,
+                  verContentCheck.reason,
+                );
+              }
             }
           } else if (node.nodeType === "review") {
             const ro = input.reviewOutcome;
@@ -2290,14 +3546,15 @@ export class TaskOrchestrator {
                 `Candidate ${ro.candidateId} not found.`,
               );
             }
-            const revEv = evidenceInputs.find((e) => e.evidenceType === "review_report");
-            if (revEv === undefined) {
+            const revEvs = evidenceInputs.filter((e) => e.evidenceType === "review_report");
+            if (revEvs.length === 0 || (isFourRoleV02BWorkflow(task.workflowMode) && revEvs.length !== 1)) {
               return rejectAndLog(
                 "rejected_evidence_invalid",
                 "evidence_missing",
                 "Review node completion requires a review_report evidence artifact on disk.",
               );
             }
+            const revEv = revEvs[0]!;
             const parsedRev = readEvidenceJsonRecordSync(taskEvidenceDir, revEv.filePath);
             if (!parsedRev.ok) {
               return rejectAndLog(
@@ -2306,18 +3563,152 @@ export class TaskOrchestrator {
                 parsedRev.reason,
               );
             }
-            const revContentCheck = validateReviewReportContent(parsedRev.record, {
-              candidate: reviewCand,
-              frozenReq: reqVersionRecordForCheck,
-              expectedPlanVersion: node.verificationPlanVersion,
-              claimedDeliveryEligible: ro.deliveryEligible,
-            });
-            if (!revContentCheck.ok) {
-              return rejectAndLog(
-                "rejected_evidence_invalid",
-                revContentCheck.failureCode,
-                revContentCheck.reason,
+            if (isFourRoleV02BWorkflow(task.workflowMode)) {
+              if (
+                reqVersionRecordForCheck === null ||
+                reqVersionRecordForCheck.status !== "frozen" ||
+                reqVersionRecordForCheck.sourceDesignId === null ||
+                node.verificationPlanVersion === null ||
+                revEv.candidateId !== reviewCand.candidateId ||
+                revEv.candidateDigest !== reviewCand.candidateDigest ||
+                revEv.requirementVersion !== node.requirementVersion ||
+                revEv.verificationPlanVersion !== node.verificationPlanVersion
+              ) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "candidate_evidence_mismatch",
+                  "V02-B review evidence input is not explicitly bound to the candidate, frozen requirement, and plan version.",
+                );
+              }
+              const planRes = this.getV02BValidatedPlan(
+                task.taskId,
+                node.requirementVersion,
+                node.verificationPlanVersion,
               );
+              if (!planRes.ok) {
+                return rejectAndLog("rejected_evidence_invalid", planRes.failureCode, planRes.reason);
+              }
+              const bundle = this.getV02BValidatedCandidateBundle(task.taskId, reviewCand);
+              if (!bundle.ok) {
+                return rejectAndLog("rejected_evidence_invalid", bundle.failureCode, bundle.reason);
+              }
+              const verifyNode = this.store
+                .listNodes(task.taskId)
+                .find(
+                  (n) =>
+                    n.nodeType === "verify" &&
+                    n.status === "completed" &&
+                    n.candidateId === reviewCand.candidateId &&
+                    n.candidateDigest === reviewCand.candidateDigest &&
+                    n.requirementVersion === node.requirementVersion &&
+                    n.round === node.round &&
+                    n.verificationPlanVersion === node.verificationPlanVersion,
+                );
+              if (verifyNode === undefined) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "candidate_not_authorized",
+                  `Review node ${node.nodeId} has no matching completed verify node for ${reviewCand.candidateId}.`,
+                );
+              }
+              const verifyAttempt = this.getV02BCompletedAttempt(task.taskId, verifyNode);
+              if (!verifyAttempt.ok) {
+                return rejectAndLog("rejected_evidence_invalid", verifyAttempt.failureCode, verifyAttempt.reason);
+              }
+              const boundVerifyEvs = this.store
+                .listEvidences(task.taskId)
+                .filter(
+                  (ev) =>
+                    ev.valid &&
+                    ev.evidenceType === "verification_report" &&
+                    ev.nodeId === verifyNode.nodeId &&
+                    ev.attemptId === verifyAttempt.attempt.attemptId &&
+                    ev.candidateId === reviewCand.candidateId &&
+                    ev.candidateDigest === reviewCand.candidateDigest &&
+                    ev.requirementVersion === node.requirementVersion &&
+                    ev.verificationPlanVersion === node.verificationPlanVersion,
+                );
+              if (boundVerifyEvs.length !== 1) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  "candidate_not_authorized",
+                  `Review approval for ${reviewCand.candidateId} lacks exactly one execution-bound verification report.`,
+                );
+              }
+              const parsedBoundVerify = readEvidenceJsonRecordSync(taskEvidenceDir, boundVerifyEvs[0]!.filePath);
+              if (!parsedBoundVerify.ok) {
+                return rejectAndLog("rejected_evidence_invalid", parsedBoundVerify.failureCode, parsedBoundVerify.reason);
+              }
+              const boundVerifyCheck = validateV02BVerificationReportContent(parsedBoundVerify.record, {
+                taskId: task.taskId,
+                candidate: reviewCand,
+                plan: planRes.plan,
+                expectedReqVersion: node.requirementVersion,
+                expectedNodeId: verifyNode.nodeId,
+                expectedAttemptId: verifyAttempt.attempt.attemptId,
+                expectedReportPath: boundVerifyEvs[0]!.filePath,
+                expectedTestPlanPath: planRes.testPlanEvidence.filePath,
+                expectedTestPlanSha256: planRes.testPlanEvidence.contentSha256,
+                expectedPassed: true,
+              });
+              if (!boundVerifyCheck.ok || boundVerifyCheck.passed !== true) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  boundVerifyCheck.ok ? "candidate_not_authorized" : boundVerifyCheck.failureCode,
+                  boundVerifyCheck.ok ? "Bound verification is not passing." : boundVerifyCheck.reason,
+                );
+              }
+              const persistedIndependence = this.getV02BPersistedIndependence(
+                task,
+                bundle.developAttempt,
+                attempt,
+              );
+              if (!persistedIndependence.ok) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  persistedIndependence.failureCode,
+                  persistedIndependence.reason,
+                );
+              }
+              const strictReviewCheck = validateV02BReviewReportContent(parsedRev.record, {
+                taskId: task.taskId,
+                candidate: reviewCand,
+                frozenReq: reqVersionRecordForCheck,
+                expectedPlanVersion: planRes.plan.verificationPlanVersion,
+                expectedNodeId: node.nodeId,
+                expectedAttemptId: attempt.attemptId,
+                expectedReportPath: revEv.filePath,
+                expectedVerificationReportPath: boundVerifyEvs[0]!.filePath,
+                expectedDeveloperSessionId: bundle.developerSessionId,
+                expectedTesterSessionId: planRes.plan.testerSessionId,
+                expectedIndependencePolicy: persistedIndependence.policy,
+                actualIndependenceFacts: persistedIndependence.facts,
+                claimedDeliveryEligible: ro.deliveryEligible,
+              });
+              if (!strictReviewCheck.ok || strictReviewCheck.deliveryEligible !== ro.deliveryEligible) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  strictReviewCheck.ok ? "candidate_evidence_mismatch" : strictReviewCheck.failureCode,
+                  strictReviewCheck.ok
+                    ? "Review outcome deliveryEligible contradicts the strict report on disk."
+                    : strictReviewCheck.reason,
+                );
+              }
+            } else {
+              const revContentCheck = validateReviewReportContent(parsedRev.record, {
+                candidate: reviewCand,
+                frozenReq: reqVersionRecordForCheck,
+                expectedPlanVersion: node.verificationPlanVersion,
+                claimedDeliveryEligible: ro.deliveryEligible,
+                requirePlanVersionMatch: false,
+              });
+              if (!revContentCheck.ok) {
+                return rejectAndLog(
+                  "rejected_evidence_invalid",
+                  revContentCheck.failureCode,
+                  revContentCheck.reason,
+                );
+              }
             }
           }
         } else if (isDiagnosticBlockedDispatch) {
@@ -2659,26 +4050,7 @@ export class TaskOrchestrator {
         if (input.outcome === "completed") {
           if (node.nodeType === "design" && frozenReqRecord !== null) {
             const reqInputVer = `req:v${String(node.requirementVersion)}:${frozenReqRecord.requirementDigest ?? "none"}`;
-            if (task.workflowMode === "fan_in_verify") {
-              const devDedup = `develop:req-v${String(node.requirementVersion)}:r1`;
-              const devExisted = this.store.getNodeByDispatchDedupKey(task.taskId, devDedup) !== null;
-              const devNode = this.createNodeInternal({
-                taskId: task.taskId,
-                nodeKey: devDedup,
-                nodeType: "develop",
-                role: "developer",
-                requirementVersion: node.requirementVersion,
-                round: 1,
-                status: "ready",
-                inputVersion: reqInputVer,
-                dispatchDedupKey: devDedup,
-                dependencies: [{ dependsOnNodeId: node.nodeId, dependencyType: "requirement" }],
-                createdAt: nowIso,
-              });
-              if (!devExisted) {
-                createdNextNodeIds.push(devNode.nodeId);
-              }
-
+            if (isFanInWorkflowMode(task.workflowMode)) {
               const tpDedup = `test_plan:req-v${String(node.requirementVersion)}:r1`;
               const tpExisted = this.store.getNodeByDispatchDedupKey(task.taskId, tpDedup) !== null;
               const tpNode = this.createNodeInternal({
@@ -2696,6 +4068,31 @@ export class TaskOrchestrator {
               });
               if (!tpExisted) {
                 createdNextNodeIds.push(tpNode.nodeId);
+              }
+
+              const devDedup = `develop:req-v${String(node.requirementVersion)}:r1`;
+              const devExisted = this.store.getNodeByDispatchDedupKey(task.taskId, devDedup) !== null;
+              const devNode = this.createNodeInternal({
+                taskId: task.taskId,
+                nodeKey: devDedup,
+                nodeType: "develop",
+                role: "developer",
+                requirementVersion: node.requirementVersion,
+                round: 1,
+                status: "ready",
+                inputVersion: reqInputVer,
+                dispatchDedupKey: devDedup,
+                dependencies:
+                  task.workflowMode === "four_role_v02b"
+                    ? [
+                        { dependsOnNodeId: node.nodeId, dependencyType: "requirement" },
+                        { dependsOnNodeId: tpNode.nodeId, dependencyType: "test_plan" },
+                      ]
+                    : [{ dependsOnNodeId: node.nodeId, dependencyType: "requirement" }],
+                createdAt: nowIso,
+              });
+              if (!devExisted) {
+                createdNextNodeIds.push(devNode.nodeId);
               }
             } else {
               const devDedup = `develop:req-v${String(node.requirementVersion)}:r1`;
@@ -2747,7 +4144,7 @@ export class TaskOrchestrator {
               nextTaskStatus = "running";
               nextTaskReason = `Candidate ${createdCandidate.candidateId} sealed; independent review dispatched.`;
               nextTaskFailureCode = null;
-            } else if (task.workflowMode === "fan_in_verify") {
+            } else if (isFanInWorkflowMode(task.workflowMode)) {
               const dispatchedVerify = this.tryDispatchFanInVerify(
                 task.taskId,
                 node.requirementVersion,
@@ -2765,7 +4162,7 @@ export class TaskOrchestrator {
               nextTaskFailureCode = null;
             }
           } else if (node.nodeType === "test_plan") {
-            if (task.workflowMode === "fan_in_verify") {
+            if (isFanInWorkflowMode(task.workflowMode)) {
               const candidatesForReq = this.store
                 .listCandidates(task.taskId)
                 .filter(
@@ -2826,10 +4223,85 @@ export class TaskOrchestrator {
               const cand = this.store.getCandidate(vo.candidateId);
               if (cand !== null && canTransitionCandidate(cand.status, "rejected")) {
                 this.store.updateCandidateStatus(cand.candidateId, "rejected");
+                this.store.appendEvent({
+                  taskId: task.taskId,
+                  requirementVersion: node.requirementVersion,
+                  nodeId: node.nodeId,
+                  round: node.round,
+                  candidateId: cand.candidateId,
+                  eventType: "candidate_status_changed",
+                  processingResult: "applied",
+                  payload: {
+                    from: cand.status,
+                    to: "rejected",
+                    reason: vo.summary ?? `Verification failed for candidate ${cand.candidateId}.`,
+                  },
+                  createdAt: nowIso,
+                });
               }
-              nextTaskStatus = "failed";
-              nextTaskReason = vo.summary ?? `Verification failed for candidate ${vo.candidateId}.`;
-              nextTaskFailureCode = input.failureCode ?? "assertion_failed";
+              const v02bHandoff = v02bValidatedVerification?.handoff ?? null;
+              const maxReworkRounds = isFourRoleV02BWorkflow(task.workflowMode)
+                ? Math.min(vo.maxReworkRounds ?? 1, 1)
+                : (vo.maxReworkRounds ?? 1);
+              const isAssertionDefect = isFourRoleV02BWorkflow(task.workflowMode)
+                ? input.failureCode === "assertion_failed" && v02bHandoff !== null
+                : input.failureCode === undefined ||
+                  input.failureCode === null ||
+                  input.failureCode === "assertion_failed";
+              const canDispatchControlledRework =
+                task.workflowMode === "four_role_v02b" &&
+                vo.allowRework !== false &&
+                isAssertionDefect &&
+                maxReworkRounds >= 1 &&
+                node.round <= maxReworkRounds;
+              if (canDispatchControlledRework) {
+                const nextRound = node.round + 1;
+                const reworkDedup = `develop:req-v${String(node.requirementVersion)}:r${String(nextRound)}`;
+                const reworkExisted =
+                  this.store.getNodeByDispatchDedupKey(task.taskId, reworkDedup) !== null;
+                const reqRec = this.store.getRequirementVersion(task.taskId, node.requirementVersion);
+                const designNode = this.store
+                  .listNodes(task.taskId)
+                  .find(
+                    (n) =>
+                      n.nodeType === "design" &&
+                      n.requirementVersion === node.requirementVersion &&
+                      n.status === "completed",
+                  );
+                const reworkDeps: {
+                  readonly dependsOnNodeId: string;
+                  readonly dependencyType: DependencyType;
+                }[] = [{ dependsOnNodeId: node.nodeId, dependencyType: "verification" }];
+                if (designNode !== undefined) {
+                  reworkDeps.push({ dependsOnNodeId: designNode.nodeId, dependencyType: "requirement" });
+                }
+                const reworkNode = this.createNodeInternal({
+                  taskId: task.taskId,
+                  nodeKey: reworkDedup,
+                  nodeType: "develop",
+                  role: "developer",
+                  requirementVersion: node.requirementVersion,
+                  round: nextRound,
+                  status: "ready",
+                  inputVersion: `req:v${String(node.requirementVersion)}:${reqRec?.requirementDigest ?? "none"}:rework-from-${vo.candidateId}:r${String(nextRound)}`,
+                  verificationPlanVersion: vo.verificationPlanVersion,
+                  dispatchDedupKey: reworkDedup,
+                  dependencies: reworkDeps,
+                  createdAt: nowIso,
+                });
+                if (!reworkExisted) {
+                  createdNextNodeIds.push(reworkNode.nodeId);
+                }
+                nextTaskStatus = "running";
+                nextTaskReason = v02bHandoff !== null
+                  ? buildReworkHandoffSummary(v02bHandoff, nextRound)
+                  : `Verification failed for candidate ${vo.candidateId} (round ${String(node.round)}); dispatched controlled rework round ${String(nextRound)}.`;
+                nextTaskFailureCode = null;
+              } else {
+                nextTaskStatus = "failed";
+                nextTaskReason = vo.summary ?? `Verification failed for candidate ${vo.candidateId}.`;
+                nextTaskFailureCode = input.failureCode ?? "assertion_failed";
+              }
             }
           } else if (node.nodeType === "review" && input.reviewOutcome !== undefined) {
             const ro = input.reviewOutcome;
@@ -3304,7 +4776,7 @@ export class TaskOrchestrator {
       if (wsLease !== null && wsLease.taskId === taskId && !confirmedIdleOwner) {
         if (wsLease.status === "blocked_unconfirmed_exit") {
           let updatedTask = task;
-          if (task.status !== "needs_inspection" && canTransitionTask(task.status, "needs_inspection")) {
+          if (canTransitionTask(task.status, "needs_inspection")) {
             updatedTask = this.store.updateTask({
               taskId,
               expectedStateVersion: task.stateVersion,
@@ -3371,7 +4843,7 @@ export class TaskOrchestrator {
             `Cancel requested while stale workspace lease from dead pid=${String(wsLease.holderPid)} was unreleased; exit cannot be confirmed.`,
           );
           let updatedTask = task;
-          if (task.status !== "needs_inspection" && canTransitionTask(task.status, "needs_inspection")) {
+          if (canTransitionTask(task.status, "needs_inspection")) {
             updatedTask = this.store.updateTask({
               taskId,
               expectedStateVersion: task.stateVersion,
@@ -3546,6 +5018,7 @@ export class TaskOrchestrator {
       readonly expectedRequirementVersion?: number;
       readonly expectedVerificationPlanVersion?: string;
       readonly requireReviewPass?: boolean;
+      readonly requireVerificationAndReview?: boolean;
     },
   ): CandidateAuthorizationResult {
     const task = this.store.getTask(taskId);
@@ -3620,6 +5093,106 @@ export class TaskOrchestrator {
       };
     }
 
+    if (isFourRoleV02BWorkflow(task.workflowMode)) {
+      const deny = (failureCode: string, reason: string, planVersion: string | null = null): CandidateAuthorizationResult => ({
+        authorized: false,
+        taskId,
+        candidateId,
+        candidateDigest: candidate.candidateDigest,
+        requirementVersion: candidate.requirementVersion,
+        verificationPlanVersion: planVersion,
+        failureCode,
+        reason,
+        matchedEvidenceIds: [],
+      });
+      if (task.status !== "ready_for_delivery" && task.status !== "completed") {
+        return deny(
+          "candidate_not_authorized",
+          `Task ${taskId} status is "${task.status}"; V02-B delivery authorization requires ready_for_delivery/completed.`,
+        );
+      }
+      if (candidate.status !== "verified") {
+        return deny(
+          "candidate_not_authorized",
+          `Candidate ${candidateId} status is "${candidate.status}"; V02-B delivery authorization requires verified.`,
+        );
+      }
+      const audit = this.auditV02BEvidenceIntegrity(taskId);
+      if (!audit.ok) {
+        return deny(audit.failureCode ?? "candidate_not_authorized", audit.reason);
+      }
+      const nodes = this.store.listNodes(taskId);
+      const evidences = this.store.listEvidences(taskId);
+      const reviewNodes = nodes.filter(
+        (node) =>
+          node.nodeType === "review" &&
+          node.status === "completed" &&
+          node.requirementVersion === targetReqVersion &&
+          node.candidateId === candidate.candidateId &&
+          node.candidateDigest === candidate.candidateDigest &&
+          node.verificationPlanVersion !== null &&
+          (options?.expectedVerificationPlanVersion === undefined ||
+            node.verificationPlanVersion === options.expectedVerificationPlanVersion),
+      );
+      for (const reviewNode of reviewNodes) {
+        const planVersion = reviewNode.verificationPlanVersion!;
+        const verifyNode = nodes.find(
+          (node) =>
+            node.nodeType === "verify" &&
+            node.status === "completed" &&
+            node.requirementVersion === targetReqVersion &&
+            node.candidateId === candidate.candidateId &&
+            node.candidateDigest === candidate.candidateDigest &&
+            node.round === reviewNode.round &&
+            node.verificationPlanVersion === planVersion,
+        );
+        if (verifyNode === undefined) continue;
+        const verifyAttempt = this.getV02BCompletedAttempt(taskId, verifyNode);
+        const reviewAttempt = this.getV02BCompletedAttempt(taskId, reviewNode);
+        if (!verifyAttempt.ok || !reviewAttempt.ok) continue;
+        const verifyEvs = evidences.filter(
+          (ev) =>
+            ev.valid &&
+            ev.evidenceType === "verification_report" &&
+            ev.taskId === taskId &&
+            ev.nodeId === verifyNode.nodeId &&
+            ev.attemptId === verifyAttempt.attempt.attemptId &&
+            ev.candidateId === candidate.candidateId &&
+            ev.candidateDigest === candidate.candidateDigest &&
+            ev.requirementVersion === targetReqVersion &&
+            ev.verificationPlanVersion === planVersion,
+        );
+        const reviewEvs = evidences.filter(
+          (ev) =>
+            ev.valid &&
+            ev.evidenceType === "review_report" &&
+            ev.taskId === taskId &&
+            ev.nodeId === reviewNode.nodeId &&
+            ev.attemptId === reviewAttempt.attempt.attemptId &&
+            ev.candidateId === candidate.candidateId &&
+            ev.candidateDigest === candidate.candidateDigest &&
+            ev.requirementVersion === targetReqVersion &&
+            ev.verificationPlanVersion === planVersion,
+        );
+        if (verifyEvs.length !== 1 || reviewEvs.length !== 1) continue;
+        return {
+          authorized: true,
+          taskId,
+          candidateId,
+          candidateDigest: candidate.candidateDigest,
+          requirementVersion: candidate.requirementVersion,
+          verificationPlanVersion: planVersion,
+          failureCode: null,
+          reason: `Candidate ${candidateId} (digest=${candidate.candidateDigest.slice(0, 12)}, plan=${planVersion}) is authorized by its completed verify attempt ${verifyAttempt.attempt.attemptId} and completed fresh-session review attempt ${reviewAttempt.attempt.attemptId}, with all required evidence re-validated on disk.`,
+          matchedEvidenceIds: [verifyEvs[0]!.evidenceId, reviewEvs[0]!.evidenceId],
+        };
+      }
+      return deny(
+        "candidate_not_authorized",
+        `Candidate ${candidateId} has no matching completed verify attempt and completed fresh-session review attempt for the same plan.`,
+      );
+    }
+
     const upstreamIntegrity = this.verifyCandidateUpstreamEvidenceIntegrity(taskId, candidateId);
     if (!upstreamIntegrity.ok) {
       return {
@@ -3635,6 +5208,8 @@ export class TaskOrchestrator {
       };
     }
 
+    const requireBoth =
+      options?.requireVerificationAndReview === true || task.workflowMode === "four_role_v02b";
     const frozenReq = this.store.getRequirementVersion(taskId, targetReqVersion);
     const allEvidences = this.store.listEvidences(taskId);
     const candidateAuthEvidences = allEvidences.filter((ev) => {
@@ -3656,7 +5231,7 @@ export class TaskOrchestrator {
       ) {
         return false;
       }
-      if (options?.requireReviewPass === true) {
+      if (!requireBoth && options?.requireReviewPass === true) {
         return ev.evidenceType === "review_report";
       }
       return ev.evidenceType === "review_report" || ev.evidenceType === "verification_report";
@@ -3664,6 +5239,8 @@ export class TaskOrchestrator {
 
     const taskEvidenceDir = this.resolveTaskEvidenceDir(task);
     const verifiedAuthEvidenceIds: string[] = [];
+    const verifiedVerificationPlanVersions = new Map<string, string>();
+    const verifiedReviewPlanVersions = new Map<string, string>();
     let verifiedPlanVersion: string | null = null;
     let lastContentFailure: { readonly code: string; readonly reason: string } | null = null;
 
@@ -3699,10 +5276,14 @@ export class TaskOrchestrator {
           frozenReq,
           expectedPlanVersion: options?.expectedVerificationPlanVersion ?? ev.verificationPlanVersion,
           claimedDeliveryEligible: true,
+          requirePlanVersionMatch: requireBoth,
         });
         if (revCheck.ok && revCheck.deliveryEligible === true) {
           verifiedAuthEvidenceIds.push(ev.evidenceId);
           verifiedPlanVersion ??= ev.verificationPlanVersion;
+          if (ev.verificationPlanVersion !== null) {
+            verifiedReviewPlanVersions.set(ev.verificationPlanVersion, ev.evidenceId);
+          }
         } else if (!revCheck.ok) {
           lastContentFailure = { code: revCheck.failureCode, reason: revCheck.reason };
         }
@@ -3712,14 +5293,57 @@ export class TaskOrchestrator {
           expectedPlanVersion: options?.expectedVerificationPlanVersion ?? ev.verificationPlanVersion,
           expectedReqVersion: targetReqVersion,
           claimedPassed: true,
+          requireNonZeroTests: requireBoth,
         });
         if (verCheck.ok && verCheck.passed === true) {
           verifiedAuthEvidenceIds.push(ev.evidenceId);
           verifiedPlanVersion ??= ev.verificationPlanVersion;
+          if (ev.verificationPlanVersion !== null) {
+            verifiedVerificationPlanVersions.set(ev.verificationPlanVersion, ev.evidenceId);
+          }
         } else if (!verCheck.ok) {
           lastContentFailure = { code: verCheck.failureCode, reason: verCheck.reason };
         }
       }
+    }
+
+    if (requireBoth) {
+      let matchedPlan: string | null = null;
+      let matchedIds: string[] = [];
+      for (const [planVer, verId] of verifiedVerificationPlanVersions.entries()) {
+        const revId = verifiedReviewPlanVersions.get(planVer);
+        if (revId !== undefined) {
+          matchedPlan = planVer;
+          matchedIds = [verId, revId];
+          break;
+        }
+      }
+      if (matchedPlan === null) {
+        return {
+          authorized: false,
+          taskId,
+          candidateId,
+          candidateDigest: candidate.candidateDigest,
+          requirementVersion: candidate.requirementVersion,
+          verificationPlanVersion: options?.expectedVerificationPlanVersion ?? verifiedPlanVersion,
+          failureCode: lastContentFailure?.code ?? "candidate_not_authorized",
+          reason:
+            lastContentFailure?.reason ??
+            `Candidate ${candidateId} requires BOTH a passing verification_report and an independent passing review_report bound to the same requirementVersion (v${String(targetReqVersion)}), candidateDigest (${candidate.candidateDigest.slice(0, 12)}), round (${String(candidate.round)}), and verificationPlanVersion.`,
+          matchedEvidenceIds: [],
+        };
+      }
+      return {
+        authorized: true,
+        taskId,
+        candidateId,
+        candidateDigest: candidate.candidateDigest,
+        requirementVersion: candidate.requirementVersion,
+        verificationPlanVersion: matchedPlan,
+        failureCode: null,
+        reason: `Candidate ${candidateId} (digest=${candidate.candidateDigest.slice(0, 12)}, plan=${matchedPlan}) is authorized by paired verification_report + review_report evidence.`,
+        matchedEvidenceIds: matchedIds,
+      };
     }
 
     if (verifiedAuthEvidenceIds.length === 0) {
@@ -3816,28 +5440,66 @@ export class TaskOrchestrator {
           );
           if (!check.valid) {
             evidenceFailures.push(check);
+            failureCodes.push(check.exists ? "evidence_digest_mismatch" : "evidence_missing");
           }
         }
-        if (evidenceFailures.length > 0) {
+        if (isFourRoleV02BWorkflow(task.workflowMode)) {
+          const terminalAudit = this.auditV02BEvidenceIntegrity(taskId);
+          if (!terminalAudit.ok) {
+            blockers.push(terminalAudit.reason);
+            failureCodes.push(terminalAudit.failureCode ?? "candidate_evidence_mismatch");
+            for (const failure of terminalAudit.failures) {
+              if (!evidenceFailures.some((item) => item.evidenceId === failure.evidenceId)) {
+                evidenceFailures.push(failure);
+              }
+            }
+          }
+        }
+        if (evidenceFailures.length > 0 || blockers.length > 0) {
+          const terminalBlockers = blockers.length > 0
+            ? blockers
+            : [`Terminal task ${taskId} has ${String(evidenceFailures.length)} missing or tampered evidence file(s).`];
+          let inspectedTask = task;
+          if (canTransitionTask(task.status, "needs_inspection")) {
+            inspectedTask = this.store.updateTask({
+              taskId,
+              expectedStateVersion: task.stateVersion,
+              status: "needs_inspection",
+              statusReason: terminalBlockers.join(" "),
+              failureCode: failureCodes[0] ?? "candidate_evidence_mismatch",
+              updatedAt: now,
+            });
+            this.store.appendEvent({
+              taskId,
+              requirementVersion: inspectedTask.currentRequirementVersion,
+              eventType: "task_status_changed",
+              processingResult: "applied",
+              payload: {
+                from: task.status,
+                to: "needs_inspection",
+                reason: inspectedTask.statusReason,
+              },
+              createdAt: now,
+            });
+          }
           blockers.push(
-            `Terminal task ${taskId} has ${String(evidenceFailures.length)} missing or tampered evidence file(s).`,
+            `Terminal task ${taskId} evidence/integrity re-validation failed; delivery authorization is blocked.`,
           );
-          failureCodes.push("evidence_digest_mismatch");
           return {
             taskId,
             verdict: "needs_inspection",
             canResume: false,
-            taskStatus: task.status,
+            taskStatus: inspectedTask.status,
             requiresExplicitPaidAuthorization,
             nextReadyNodeIds: [],
             blockers,
-            failureCodes,
+            failureCodes: [...new Set(failureCodes)],
             workspaceLease,
             writerLockPresent: writerLock !== null,
             writerLockStatus: writerLock?.status ?? null,
             unsealedAttemptIds: [],
             evidenceFailures,
-            summary: blockers.join(" "),
+            summary: `Recovery blocked (needs_inspection): ${blockers.join(" ")}`,
           };
         }
         return {
@@ -3984,6 +5646,18 @@ export class TaskOrchestrator {
           evidenceFailures.push(check);
           blockers.push(check.reason);
           failureCodes.push(check.exists ? "evidence_digest_mismatch" : "evidence_missing");
+        }
+      }
+      if (isFourRoleV02BWorkflow(task.workflowMode)) {
+        const v02bAudit = this.auditV02BEvidenceIntegrity(taskId);
+        if (!v02bAudit.ok) {
+          blockers.push(v02bAudit.reason);
+          failureCodes.push(v02bAudit.failureCode ?? "candidate_evidence_mismatch");
+          for (const failure of v02bAudit.failures) {
+            if (!evidenceFailures.some((item) => item.evidenceId === failure.evidenceId)) {
+              evidenceFailures.push(failure);
+            }
+          }
         }
       }
 

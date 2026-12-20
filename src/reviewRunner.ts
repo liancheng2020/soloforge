@@ -2795,5 +2795,12 @@ export async function listReviewIds(evidenceBaseDir: string): Promise<readonly s
   } catch {
     return [];
   }
-  return entries.filter((name) => name.startsWith("review-") && SAFE_RUN_ID_PATTERN.test(name)).sort();
+  return entries
+    .filter(
+      (name) =>
+        name.startsWith("review-") &&
+        !name.startsWith("review-v02b-") &&
+        SAFE_RUN_ID_PATTERN.test(name),
+    )
+    .sort();
 }

@@ -2126,7 +2126,7 @@ function isRoleParticipantSummary(value: unknown): value is RoleParticipantSumma
   return true;
 }
 
-function isCrossModelIndependenceReport(value: unknown): value is CrossModelIndependenceReport {
+export function isCrossModelIndependenceReport(value: unknown): value is CrossModelIndependenceReport {
   if (!isRecord(value)) {
     return false;
   }

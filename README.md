@@ -32,7 +32,7 @@ npm ci
 # 2. TypeScript 严格类型检查（完全离线）
 npm run typecheck
 
-# 3. 编译并运行全量离线回归测试（V02-A 验收时 150 项，不调用真实模型）
+# 3. 编译并运行全量离线回归测试（179 项，含原有 176 项 + V02-B 最后一轮验收返工 3 项，不调用真实模型）
 npm test
 
 # 4. 运行 v0.1 固定样例离线演示（完全离线，在临时目录执行）
@@ -40,6 +40,9 @@ npm run demo
 
 # 5. 运行 V02-A 持久化编排、暂停重启恢复与幂等交接离线演示（完全离线，在临时目录执行）
 npm run demo:v02a
+
+# 6. 运行 V02-B 离线四角色闭环演示（设计冻结 → 独立出题 → 候选 A 失败 → 受控返工 B → 全量重测 → 新会话独立验收；完全离线、临时目录执行）
+npm run demo:v02b
 ```
 
 演示预期：基线 1/4、候选 4/4，只有 `src/tags.mjs` 发生变化。可用以下命令查看本地运行和仓库内的脱敏示例：
@@ -197,13 +200,60 @@ node dist/src/cli.js task show demo-1 --evidence-dir "$TMP_DIR/runs" --state-db 
 node dist/src/cli.js task events demo-1 --after-seq 0 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
 ```
 
+## 离线四角色闭环（V02-B）
+
+V02-B 复用 V02-A 的 SQLite 状态机、多依赖汇合（`test_plan` + `develop` → `verify` → `review`）、事务化交接、单写入者租约与磁盘证据绑定，在新增的最小虚构投递记录样例（`src/deliveryFilter.mjs` + 受保护模块 `src/sender.mjs`；保留原有 `removeEmptyTags` 样例不变）上跑通完整离线四角色闭环（**全部为离线模拟替身 `mock`，程序验证器 `verifierIsAgent=false` 不是第五个 Agent，不调用真实模型，不接入真实 FeedRelay/远端 Git，软件版本仍为 `0.1.0`**）：
+
+1. **Designer 冻结需求**：冻结编号验收项 `AC-1`（只显示结果不确定记录）、`AC-2`（刷新后通过 URL 保留筛选）、`AC-3`（清除筛选后刷新显示全部）、`AC-4`（不触发发送或重发，`src/sender.mjs` 未改动）。
+2. **Tester 独立出题**：仅读取冻结需求和同一基线，在开发前封存独立用例脚本（`independent-cases.mjs`）、预期结果与 `verificationPlanVersion`（`plan.json`）；不修改业务代码。
+3. **Developer 交付候选 A**：不读测试源码、预期答案或测试会话，交付含真实可复现缺陷的候选 A（清除筛选后刷新，旧筛选条件因未清理缓存而复现）。
+4. **程序化验证失败并受控返工**：程序在干净副本重放候选 A 补丁并实际运行独立用例，测出 `AC-3` 失败（3/4 通过），持久化证据并将候选 A 置为 `rejected`；仅传递失败项、最小复现、预期、实际与证据引用（`includesTestSourceCode=false`），在同一需求版本下派发唯一一次受控返工（第 2 轮）。
+5. **候选 B 全量重测与新会话独立验收**：Developer 交付候选 B；程序使用同一份封存方案重跑全部 4 项必测（4/4 通过，确认 `src/sender.mjs` 未修改）；全新独立会话的 Reviewer 核对候选 B 差异、干净副本与验证报告，逐项给出 `AC-1`..`AC-4` 结论；程序联合校验候选 B 的验证与审查双报告均绑定同一需求版本、候选摘要、轮次、差异/快照哈希与验证方案版本后，才授予本地交付资格（`ready_for_delivery`，不执行远端推送）。
+6. **失败边界与策略不降级**：零断言（`zero_tests`）、验证异常（`verifier_error`）、Reviewer 证据不足（`insufficient_evidence`）、复用开发会话、篡改独立用例、跨候选挪用真实通过报告或仅篡改外部标签均会拒绝；候选 B 若再次失败直接停止，无第三轮；显式 `--independence-policy strict_cross_model` 绝不为 Mock 降级（阻塞 `cross_model_unverified`）。
+
+返工后的安全边界进一步收紧：
+
+- `plan.json` 与 `independent-cases.mjs` 分别进入证据账本并做磁盘摘要、恢复、验证前、审查前和最终授权复核；验证输出必须与封存 `expectedCases` 逐项一致，缺失、重复、额外、统计矛盾或零断言均不能通过。
+- Developer 第 1 轮在编排器中依赖 Tester 的 `test_plan` 完成，固定样例模式拒绝与 `deliveryFilter` 明显不匹配的自定义需求。
+- 返工单只从返工节点的 `verification` 实际依赖、对应已完成 attempt 与封存验证报告重算；后来附加的其他任务报告不能污染 Developer 接收内容或最终汇总。
+- `four_role_v02b` 的本地交付授权只接受当前候选已完成的 `verify` + `review` attempt 及绑定报告；普通 `recordTaskEvidence` 旁证、旧版宽松报告或未完成节点不能替代实际执行。
+- Reviewer 独立性以持久化任务的 `independencePolicy`、角色执行模式、会话和模型核验字段重新推导；`strict_cross_model` 拒绝仅满足 `independent_session` 的报告，Mock 不得获得严格跨模型认证。
+- 成功汇总报告必须包含最终候选、完整通过的 `AC-1`..`AC-4`、非空且策略一致的独立性结果，以及与候选证据匹配的授权记录；失败/取消报告允许合理缺失。损坏证据在恢复追踪中转换为 `needs_inspection` 与结构化 `diagnostics`，不抛出二次异常。
+- 恢复时对 Developer 的 `receivedReworkHandoff` 复用完整报告合同校验，损坏对象不会进入汇总；普通输出与 `--json` 都会返回可读的失败诊断。成功汇总还要求最终候选具有非空验证报告、空失败项，以及最终授权和候选授权中至少两个不同且集合一致的有效证据 ID。
+- Reviewer clean replay 区分 `cancelled`、已确认执行失败与退出未确认；最后一种进入 `needs_inspection` 并保留阻塞租约，不伪造 `exitConfirmed=true` 或 AC-4 失败结论。
+
+```bash
+# 一键运行 V02-B 离线四角色闭环演示（临时 SQLite 与证据目录，含重开库完整性/候选隔离/失败事件幂等复核）
+npm run demo:v02b
+node dist/src/cli.js task demo-v02b --json
+
+# 使用 task run / inspect / resume 分步复现（如在候选 A 失败、返工已入队后暂停并重开库续跑）
+TMP_DIR=$(mktemp -d)
+node dist/src/cli.js task run --task-id v02b-1 --workflow-mode four_role_v02b --max-stages 4 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task inspect v02b-1 --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task resume v02b-1 --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task show v02b-1 --state-db "$TMP_DIR/state.sqlite"
+```
+
+统一 `report` 命令支持 V02-B 汇总报告的 `v02b-*` ID、相对 `<v02b-*>/report.json` 和绝对路径，并在读取时做运行时结构校验；已有 V01/V02-A 历史报告仍按原兼容路径读取：
+
+```bash
+node dist/src/cli.js report <v02b-collab-id> --evidence-dir "$TMP_DIR/runs" --json
+node dist/src/cli.js report "$TMP_DIR/runs/<v02b-collab-id>/report.json" --json
+```
+
 ## 目录结构
 
 - `src/cli.ts`：CLI 入口（`demo` / `preflight` / `design` / `run` / `review` / `collab` / `task` / `report` / `list`）
 - `src/stateTypes.ts`：V02-A 任务/需求版本/节点/依赖/尝试/候选/证据/事件/租约严格类型与四层合法状态转移表
 - `src/stateStore.ts`：基于 `node:sqlite` 的本地持久化存储、Schema 版本与迁移管理、WAL + 并发忙重试、`BEGIN IMMEDIATE` 事务及数据库级单写入者工作区租约
 - `src/taskOrchestrator.ts`：V02-A 状态机与依赖调度编排器（事务化事件交接、事件 ID 与业务指纹双重幂等、版本/轮次/租约/磁盘证据哈希核验、多依赖汇合、候选授权边界、取消保留证据与重启恢复核查）
-- `src/taskCli.ts`：V02-A `task` 子命令实现（`demo`/`create`/`run`/`list`/`show`/`events`/`inspect`/`resume`/`cancel`）与离线演示路径
+- `src/taskCli.ts`：V02-A / V02-B `task` 子命令实现（`demo`/`demo-v02b`/`create`/`run`/`list`/`show`/`events`/`inspect`/`resume`/`cancel`）与离线演示路径
+- `src/v02bFixture.ts`：V02-B 最小虚构投递记录样例（`src/deliveryFilter.mjs` + 受保护 `src/sender.mjs`、AC-1..AC-4 冻结验收单、含 AC-3 可复现缺陷的候选 A 与修复后的候选 B）
+- `src/v02bContracts.ts`：V02-B 严格报告/计划/用例/返工单合同校验（验证器、编排器、Reviewer 与最终授权共用）
+- `src/v02bVerifier.ts`：V02-B Tester 独立出题封存器（仅基于冻结需求与基线生成 `plan.json` + `independent-cases.mjs`）与非 Agent 程序化干净副本验证器及最小失败返工单生成器
+- `src/v02bRunner.ts`：V02-B 离线四角色闭环编排执行器（复用 V02-A SQLite 状态机、租约、事务交接与双证据授权校验，支持最多一次受控返工与断库重开续跑）
+- `src/v02bReport.ts`：V02-B 汇总报告 ID/路径解析与运行时结构校验（兼容既有历史报告读取链路）
 - `src/rolePermissions.ts`：工具无关的角色权限矩阵（Designer 只读、Developer 候选工作区、Tester 独立验证区未实现拒绝、Reviewer 只读）
 - `src/executionConfig.ts`：工具 / 认证方式 / 服务商 / 模型 / 执行策略解耦配置模型与严格校验（含独立 `account_session_home_env` 边界检查、第三方 Responses API `providerConfig` 与 `billingMode` 计费口径区分）
 - `src/adapter.ts`：最小执行适配器抽象接口（`ExecutionAdapter`、离线预检与统一输入输出模型）
@@ -229,3 +279,8 @@ node dist/src/cli.js task events demo-1 --after-seq 0 --evidence-dir "$TMP_DIR/r
 - `test/v01c2.test.ts`：多角色协作、冻结验收依据、认证和计费分离、Claude 流式解析、Codex 事件归属与模型核验、失败阻断和取消回收。
 - `test/v02a.test.ts`：V02-A 全部 12 项离线自动化测试（覆盖 A1–A12：真实 SQLite 持久化、事件 ID/业务指纹去重、迟到事件拒绝、多依赖汇合、候选 A/B 隔离、事务提交前故障注入回滚、双独立 OS 进程竞争、崩溃重启与未封存核查、取消保现场、证据篡改/非法转移拦截及 CLI 观测）。
 - `test/v02a_rework.test.ts`：V02-A 独立评审返工 7 项离线回归测试（覆盖 P1-1..P1-5 与 P2-1..P2-2：统一 `candidateDigest` 与报告正文核验、跨进程真实取消与未确认退出阻断、创建/续跑严格分离、续跑意图与配置快照校验、完成事件封存与退出确认拦截、多次暂停续跑 `collabId` 关联及 `fan_in_verify` 未实现阻断）。
+- `test/v02a_rework2.test.ts`：V02-A 二次复验与收尾 8 项离线回归测试（覆盖取消确认归属、连接身份校验、取消撤销授权、恢复执行限制与证据目录解析等）。
+- `test/v02b.test.ts`：V02-B 离线四角色闭环 6 项自动化回归测试（覆盖完整四角色闭环与角色隔离、跨候选真实通过报告/篡改外部标签反例、失败事件重放与断库重开续跑、零断言/验证异常/Reviewer 证据不足/B 再次失败无第三轮、严格跨模型策略不降级与测试计划防篡改）。
+- `test/v02b_rework.test.ts`：V02-B 独立验收返工 15 项反例回归（覆盖 5 个 P1 与 3 个 P2：授权与节点/attempt 绑定、全量用例合同、依赖绑定返工单、封存证据与异常收尾、Reviewer clean replay、编排依赖、固定样例需求校验、跨进程恢复及 `report` 命令）。
+- `test/v02b_rework2.test.ts`：V02-B 第二轮独立验收返工 5 项反例回归（覆盖持久化独立性策略与重开库授权复核、损坏证据结构化诊断、成功汇总一致性及 `list/report` ID 一致性）。
+- `test/v02b_rework3.test.ts`：V02-B 最后一轮验收返工 3 项反例回归（覆盖损坏 `receivedReworkHandoff` 的普通/JSON 输出与失败报告重读，以及成功汇总的最终验证证据、失败项和授权证据 ID 集合一致性）。
