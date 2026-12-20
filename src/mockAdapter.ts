@@ -427,7 +427,76 @@ export class MockAdapter implements ExecutionAdapter {
 
     const sanitizedClaim = sanitizeActorClaim(parsedClaim);
     const trimmedSummary = sanitizedClaim.summary.trim();
-    const validTextResponse = trimmedSummary.length > 0 ? trimmedSummary : null;
+    let validTextResponse = trimmedSummary.length > 0 ? trimmedSummary : null;
+    if (
+      sanitizedClaim.claimedStatus === "completed" &&
+      scenario === "no_change" &&
+      input.outputSchema !== undefined
+    ) {
+      if (input.profile.role === "designer") {
+        validTextResponse = JSON.stringify({
+          status: "ready",
+          requirementSummary:
+            "Fix removeEmptyTags(tags) in src/tags.mjs to remove empty or whitespace-only tags while preserving original order and duplicates, and throw TypeError for non-array inputs.",
+          technicalPlan:
+            "Validate Array.isArray(tags) and filter tags with typeof tag === 'string' && tag.trim().length > 0 without deduplication (deterministic offline mock designer).",
+          modificationScope: [FIXTURE_ALLOWED_FILE],
+          nonGoals: ["Do not add external dependencies", "Do not modify files outside src/tags.mjs"],
+          risks: ["Deduplicating tags or altering element order would break specification"],
+          openQuestions: [],
+          acceptanceCriteria: [
+            {
+              id: "AC-1",
+              description: "Input ['A', '', 'B', 'A'] returns ['A', 'B', 'A'] preserving order and duplicates.",
+              verificationMethod: "Independent fixture assertion removeEmptyTags(['A', '', 'B', 'A']).",
+            },
+            {
+              id: "AC-2",
+              description: "Empty array [] returns [] without throwing.",
+              verificationMethod: "Independent fixture assertion removeEmptyTags([]).",
+            },
+            {
+              id: "AC-3",
+              description: "Array containing only empty or whitespace strings returns [].",
+              verificationMethod: "Independent fixture assertion removeEmptyTags(['', '   ', '\t']).",
+            },
+            {
+              id: "AC-4",
+              description: "Only approved file src/tags.mjs is modified and non-array input throws TypeError.",
+              verificationMethod: "Workspace diff boundary check and non-array TypeError assertion.",
+            },
+          ],
+        });
+      } else if (input.profile.role === "reviewer") {
+        const extractedIds: string[] = [];
+        const seenIds = new Set<string>();
+        const criterionPattern = /^- \[([A-Z][A-Z0-9_-]*-\d+)\]/gm;
+        let match: RegExpExecArray | null = criterionPattern.exec(input.taskPrompt);
+        while (match !== null) {
+          const id = match[1];
+          if (id !== undefined && !seenIds.has(id.toUpperCase())) {
+            seenIds.add(id.toUpperCase());
+            extractedIds.push(id);
+          }
+          match = criterionPattern.exec(input.taskPrompt);
+        }
+        const criterionIds =
+          extractedIds.length > 0 ? extractedIds : ["AC-1", "AC-2", "AC-3", "AC-4"];
+        validTextResponse = JSON.stringify({
+          verdict: "approve",
+          summary:
+            "Offline deterministic mock reviewer verified candidate diff and programmatic verifier evidence against all frozen acceptance criteria (not AI).",
+          findings: [],
+          unverifiedItems: [],
+          checkedCriteria: criterionIds,
+          criteriaResults: criterionIds.map((criterionId) => ({
+            criterionId,
+            status: "pass",
+            evidence: `Deterministic offline mock review confirmed candidate diff and programmatic assertions for ${criterionId}.`,
+          })),
+        });
+      }
+    }
     if (sanitizedClaim.claimedStatus !== "completed") {
       return {
         ...baseMetadata,

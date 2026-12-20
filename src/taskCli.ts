@@ -1,0 +1,928 @@
+import { existsSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import {
+  buildSanitizedConfigSnapshot,
+  resumePersistentCollabTask,
+  runPersistentCollabTask,
+  type PersistentCollabResult,
+} from "./collabRunner.js";
+import {
+  applyExecutionProfileOverrides,
+  createDefaultMockRoleProfile,
+  loadExecutionProfileFromFile,
+  type ExecutionProfile,
+} from "./executionConfig.js";
+import { rejectRealRepositoryPath } from "./fixture.js";
+import { isPidAlive } from "./processExecutor.js";
+import { redactText } from "./redaction.js";
+import { getDefaultStateDbPath, SqliteStateStore } from "./stateStore.js";
+import {
+  isTaskStatus,
+  isWorkflowMode,
+  type CandidateAuthorizationResult,
+  type OrchestrationEventRecord,
+  type RecoveryInspectionResult,
+  type TaskDetailSnapshot,
+  type TaskRecord,
+  type TaskStatus,
+  type WorkflowMode,
+} from "./stateTypes.js";
+import {
+  DEFAULT_WORKSPACE_KEY,
+  TaskOrchestrator,
+} from "./taskOrchestrator.js";
+import { isRecord, type IndependencePolicy, type MockScenario } from "./types.js";
+
+export interface TaskCliFlags {
+  readonly subcommand?: string;
+  readonly positional: readonly string[];
+  readonly stateDbPath?: string;
+  readonly evidenceBaseDir: string;
+  readonly evidenceBaseDirExplicit?: boolean;
+  readonly taskId?: string;
+  readonly workspaceKey?: string;
+  readonly workspaceKeyExplicit?: boolean;
+  readonly workflowMode?: WorkflowMode;
+  readonly requirement?: string;
+  readonly guidelines?: string;
+  readonly designerConfigPath?: string;
+  readonly developerConfigPath?: string;
+  readonly reviewerConfigPath?: string;
+  readonly independencePolicy: IndependencePolicy;
+  readonly independencePolicyExplicit?: boolean;
+  readonly allowRealExecution: boolean;
+  readonly scenario: MockScenario;
+  readonly timeoutMs?: number;
+  readonly maxStages?: number;
+  readonly afterSeq?: number;
+  readonly statusFilter?: TaskStatus;
+  readonly reason?: string;
+  readonly repoPath?: string;
+  readonly json: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface V02ADemoSummary {
+  readonly demoMode: "v02a_offline_persistence";
+  readonly evidenceDir: string;
+  readonly stateDbPath: string;
+  readonly schemaVersion: number;
+  readonly taskId: string;
+  readonly phase1PausedAfterDesign: {
+    readonly paused: boolean;
+    readonly taskStatus: TaskStatus;
+    readonly frozenRequirementVersion: number;
+    readonly readyNextNodeKeys: readonly string[];
+  };
+  readonly phase2RestartRecovery: {
+    readonly verdict: RecoveryInspectionResult["verdict"];
+    readonly canResume: boolean;
+    readonly nextReadyNodeIds: readonly string[];
+  };
+  readonly phase3ResumedCompletion: {
+    readonly taskStatus: TaskStatus;
+    readonly collabStatus: string;
+    readonly deliveryEligible: boolean;
+    readonly totalAttempts: number;
+    readonly totalCandidates: number;
+    readonly totalEvidences: number;
+    readonly totalEvents: number;
+  };
+  readonly phase4ReopenedVerification: {
+    readonly allEvidenceIntegrityValid: boolean;
+    readonly duplicateEventRejectedCode: string | null;
+    readonly candidateAuthorization: CandidateAuthorizationResult | null;
+  };
+}
+
+function resolveDbPath(flags: TaskCliFlags): string {
+  return path.resolve(flags.stateDbPath ?? getDefaultStateDbPath(flags.evidenceBaseDir));
+}
+
+function readPersistedTaskIfExists(dbPath: string, taskId: string): TaskRecord | null {
+  if (!existsSync(dbPath)) {
+    return null;
+  }
+  const store = new SqliteStateStore({ dbPath });
+  try {
+    return store.getTask(taskId);
+  } finally {
+    store.close();
+  }
+}
+
+function inheritSavedMockProfilePolicy(
+  baseProfile: ExecutionProfile,
+  persistedTask: TaskRecord | null,
+  roleName: "designer" | "developer" | "reviewer",
+  explicitTimeoutMs: number | undefined,
+): ExecutionProfile {
+  if (persistedTask === null) {
+    return baseProfile;
+  }
+  const rawRoles = persistedTask.configSnapshot["roles"];
+  if (!isRecord(rawRoles)) {
+    return baseProfile;
+  }
+  const saved = rawRoles[roleName];
+  if (!isRecord(saved) || saved["toolKind"] !== "mock") {
+    return baseProfile;
+  }
+  const savedTimeoutMs =
+    explicitTimeoutMs === undefined &&
+    typeof saved["timeoutMs"] === "number" &&
+    Number.isFinite(saved["timeoutMs"]) &&
+    saved["timeoutMs"] > 0
+      ? saved["timeoutMs"]
+      : baseProfile.policy.timeoutMs;
+  const savedKillGraceMs =
+    typeof saved["killGraceMs"] === "number" &&
+    Number.isFinite(saved["killGraceMs"]) &&
+    saved["killGraceMs"] > 0
+      ? saved["killGraceMs"]
+      : baseProfile.policy.killGraceMs;
+  const savedConfirmExitTimeoutMs =
+    typeof saved["confirmExitTimeoutMs"] === "number" &&
+    Number.isFinite(saved["confirmExitTimeoutMs"]) &&
+    saved["confirmExitTimeoutMs"] > 0
+      ? saved["confirmExitTimeoutMs"]
+      : baseProfile.policy.confirmExitTimeoutMs;
+  const savedMaxOutputBytes =
+    typeof saved["maxOutputBytes"] === "number" &&
+    Number.isFinite(saved["maxOutputBytes"]) &&
+    saved["maxOutputBytes"] > 0
+      ? saved["maxOutputBytes"]
+      : baseProfile.policy.maxOutputBytes;
+  const savedMaxCliLaunches =
+    typeof saved["maxCliLaunches"] === "number" &&
+    Number.isFinite(saved["maxCliLaunches"]) &&
+    saved["maxCliLaunches"] > 0
+      ? saved["maxCliLaunches"]
+      : baseProfile.policy.maxCliLaunches;
+  const savedMaxBudgetUsd =
+    saved["maxBudgetUsd"] === null ||
+    (typeof saved["maxBudgetUsd"] === "number" &&
+      Number.isFinite(saved["maxBudgetUsd"]) &&
+      saved["maxBudgetUsd"] >= 0)
+      ? saved["maxBudgetUsd"]
+      : baseProfile.policy.maxBudgetUsd;
+  const savedAllowedTools =
+    Array.isArray(saved["allowedTools"]) &&
+    saved["allowedTools"].every((item): item is string => typeof item === "string")
+      ? [...saved["allowedTools"]]
+      : baseProfile.policy.allowedTools;
+  const savedDisallowedTools =
+    Array.isArray(saved["disallowedTools"]) &&
+    saved["disallowedTools"].every((item): item is string => typeof item === "string")
+      ? [...saved["disallowedTools"]]
+      : baseProfile.policy.disallowedTools;
+  const savedPermissionMode =
+    saved["permissionMode"] === "plan" ||
+    saved["permissionMode"] === "acceptEdits" ||
+    saved["permissionMode"] === "dontAsk"
+      ? saved["permissionMode"]
+      : baseProfile.policy.permissionMode;
+  const savedIsolationMode =
+    saved["isolationMode"] === "strict_isolated" ||
+    saved["isolationMode"] === "supervised_degraded"
+      ? saved["isolationMode"]
+      : baseProfile.policy.isolationMode;
+
+  return {
+    ...baseProfile,
+    policy: {
+      ...baseProfile.policy,
+      timeoutMs: savedTimeoutMs,
+      killGraceMs: savedKillGraceMs,
+      confirmExitTimeoutMs: savedConfirmExitTimeoutMs,
+      maxOutputBytes: savedMaxOutputBytes,
+      maxCliLaunches: savedMaxCliLaunches,
+      maxBudgetUsd: savedMaxBudgetUsd,
+      allowedTools: savedAllowedTools,
+      disallowedTools: savedDisallowedTools,
+      permissionMode: savedPermissionMode,
+      isolationMode: savedIsolationMode,
+    },
+  };
+}
+
+async function resolveTaskRoleProfiles(
+  flags: TaskCliFlags,
+  persistedTask: TaskRecord | null = null,
+): Promise<{
+  readonly designerProfile: ExecutionProfile;
+  readonly developerProfile: ExecutionProfile;
+  readonly reviewerProfile: ExecutionProfile;
+  readonly effectiveIndependencePolicy: IndependencePolicy;
+}> {
+  const anyCustomConfig =
+    flags.designerConfigPath !== undefined ||
+    flags.developerConfigPath !== undefined ||
+    flags.reviewerConfigPath !== undefined;
+  const overrides = {
+    ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs } : {}),
+  };
+  // P1-4: NEVER auto-downgrade an explicitly specified --independence-policy (e.g., strict_cross_model on Mock).
+  const effectiveIndependencePolicy: IndependencePolicy =
+    flags.independencePolicyExplicit === true
+      ? flags.independencePolicy
+      : anyCustomConfig
+        ? flags.independencePolicy
+        : "independent_session";
+  const buildDefaultMock = (roleName: "designer" | "developer" | "reviewer"): ExecutionProfile =>
+    inheritSavedMockProfilePolicy(
+      createDefaultMockRoleProfile(roleName, overrides),
+      persistedTask,
+      roleName,
+      flags.timeoutMs,
+    );
+  if (!anyCustomConfig) {
+    return {
+      designerProfile: buildDefaultMock("designer"),
+      developerProfile: buildDefaultMock("developer"),
+      reviewerProfile: buildDefaultMock("reviewer"),
+      effectiveIndependencePolicy,
+    };
+  }
+  const designerProfile =
+    flags.designerConfigPath !== undefined
+      ? applyExecutionProfileOverrides(
+          await loadExecutionProfileFromFile(flags.designerConfigPath),
+          overrides,
+        )
+      : buildDefaultMock("designer");
+  const developerProfile =
+    flags.developerConfigPath !== undefined
+      ? applyExecutionProfileOverrides(
+          await loadExecutionProfileFromFile(flags.developerConfigPath),
+          overrides,
+        )
+      : buildDefaultMock("developer");
+  const reviewerProfile =
+    flags.reviewerConfigPath !== undefined
+      ? applyExecutionProfileOverrides(
+          await loadExecutionProfileFromFile(flags.reviewerConfigPath),
+          overrides,
+        )
+      : buildDefaultMock("reviewer");
+  return {
+    designerProfile,
+    developerProfile,
+    reviewerProfile,
+    effectiveIndependencePolicy,
+  };
+}
+
+export function formatTaskListHuman(tasks: readonly TaskRecord[]): string {
+  if (tasks.length === 0) {
+    return "No persisted tasks recorded.\n";
+  }
+  const lines: string[] = [];
+  for (const task of tasks) {
+    lines.push(
+      `${task.taskId}  status=${task.status}  req=v${String(task.currentRequirementVersion)}  stateVer=${String(task.stateVersion)}  mode=${task.workflowMode}  updated=${task.updatedAt}${task.failureCode !== null ? `  failure=${task.failureCode}` : ""}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatTaskDetailHuman(detail: TaskDetailSnapshot): string {
+  const t = detail.task;
+  const lines: string[] = [
+    `Task ID:       ${t.taskId}`,
+    `Collab ID:     ${t.collabId ?? "(none)"}`,
+    `Workflow:      ${t.workflowMode}`,
+    `Workspace:     ${t.workspaceKey}`,
+    `Baseline:      ${t.baselineRef}`,
+    `Status:        ${t.status} (stateVersion=${String(t.stateVersion)}, reqVersion=v${String(t.currentRequirementVersion)})`,
+    ...(t.failureCode !== null ? [`Failure Code:  ${t.failureCode}`] : []),
+    ...(t.statusReason !== null ? [`Status Reason: ${redactText(t.statusReason)}`] : []),
+    `Evidence Dir:  ${t.evidenceDir}`,
+    `Updated At:    ${t.updatedAt}`,
+    `Lease:         ${detail.workspaceLease !== null ? `${detail.workspaceLease.status} (pid=${String(detail.workspaceLease.holderPid)}, task=${detail.workspaceLease.taskId})` : "(none)"}`,
+    "",
+    `--- Requirement Versions (${String(detail.requirementVersions.length)}) ---`,
+  ];
+  for (const rv of detail.requirementVersions) {
+    lines.push(
+      `- v${String(rv.version)} [${rv.status}] criteria=${String(rv.acceptanceCriteria.length)} designId=${rv.sourceDesignId ?? "(none)"} digest=${rv.requirementDigest?.slice(0, 12) ?? "(none)"}`,
+    );
+  }
+  lines.push("", `--- Execution Nodes (${String(detail.nodes.length)}) ---`);
+  for (const node of detail.nodes) {
+    const deps = detail.dependencies
+      .filter((d) => d.nodeId === node.nodeId)
+      .map((d) => `${d.dependencyType}:${d.dependsOnNodeId}`)
+      .join(", ");
+    lines.push(
+      `- ${node.nodeId} [${node.nodeKey}] type=${node.nodeType} role=${node.role} req=v${String(node.requirementVersion)} r${String(node.round)} status=${node.status} attempts=${String(node.latestAttemptNo)}${node.candidateId !== null ? ` cand=${node.candidateId}` : ""}${node.verificationPlanVersion !== null ? ` plan=${node.verificationPlanVersion}` : ""}${deps.length > 0 ? ` deps=[${deps}]` : ""}`,
+    );
+  }
+  lines.push("", `--- Execution Attempts (${String(detail.attempts.length)}) ---`);
+  for (const att of detail.attempts) {
+    lines.push(
+      `- ${att.attemptId} node=${att.nodeId} #${String(att.attemptNo)} role=${att.role} mode=${att.executionMode} status=${att.status} lease=${att.leaseStatus} sealed=${String(att.artifactSealed)} exitConfirmed=${String(att.exitConfirmed)} modelVerify=${att.modelVerificationStatus ?? "n/a"} usage=${att.usageSource ?? "n/a"}${att.failureCode !== null ? ` fail=${att.failureCode}` : ""}`,
+    );
+  }
+  lines.push("", `--- Candidates (${String(detail.candidates.length)}) ---`);
+  for (const cand of detail.candidates) {
+    lines.push(
+      `- ${cand.candidateId} req=v${String(cand.requirementVersion)} r${String(cand.round)} status=${cand.status} digest=${cand.candidateDigest.slice(0, 16)} (${cand.candidateDigestVersion}) run=${cand.sourceRunId} diff=${cand.diffPath}`,
+    );
+  }
+  lines.push("", `--- Evidences (${String(detail.evidences.length)}) ---`);
+  const integrityMap = new Map(detail.evidenceIntegrity.map((c) => [c.evidenceId, c]));
+  for (const ev of detail.evidences) {
+    const check = integrityMap.get(ev.evidenceId);
+    lines.push(
+      `- ${ev.evidenceId} type=${ev.evidenceType} req=v${String(ev.requirementVersion)} valid=${String(ev.valid)} diskOk=${String(check?.valid ?? false)} sha256=${ev.contentSha256.slice(0, 12)} path=${ev.filePath}${ev.candidateId !== null ? ` cand=${ev.candidateId}` : ""}`,
+    );
+  }
+  lines.push("", `--- Events (${String(detail.events.length)}) ---`);
+  for (const evt of detail.events) {
+    lines.push(
+      `- #${String(evt.seq)} ${evt.eventType} [${evt.processingResult}] id=${evt.eventId}${evt.nodeId !== null ? ` node=${evt.nodeId}` : ""}${evt.rejectionReason !== null ? ` reason=${redactText(evt.rejectionReason)}` : ""}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function formatEventsHuman(events: readonly OrchestrationEventRecord[]): string {
+  if (events.length === 0) {
+    return "No events recorded.\n";
+  }
+  return (
+    events
+      .map(
+        (evt) =>
+          `#${String(evt.seq)} ${evt.createdAt} ${evt.eventType} [${evt.processingResult}] eventId=${evt.eventId} req=v${String(evt.requirementVersion)}${evt.nodeId !== null ? ` node=${evt.nodeId}` : ""}${evt.attemptId !== null ? ` attempt=${evt.attemptId}` : ""}${evt.rejectionReason !== null ? ` reason=${redactText(evt.rejectionReason)}` : ""}`,
+      )
+      .join("\n") + "\n"
+  );
+}
+
+export function formatRecoveryHuman(inspection: RecoveryInspectionResult): string {
+  const lines: string[] = [
+    `Task ID:            ${inspection.taskId}`,
+    `Recovery Verdict:   ${inspection.verdict}`,
+    `Can Resume:         ${String(inspection.canResume)}`,
+    `Task Status:        ${inspection.taskStatus}`,
+    `Needs Paid Auth:    ${String(inspection.requiresExplicitPaidAuthorization)}`,
+    `Ready Nodes:        [${inspection.nextReadyNodeIds.join(", ")}]`,
+    `Writer Lock:        ${inspection.writerLockPresent ? (inspection.writerLockStatus ?? "present") : "none"}`,
+    `Summary:            ${redactText(inspection.summary)}`,
+  ];
+  for (const blocker of inspection.blockers) {
+    lines.push(`Blocker:            ${redactText(blocker)}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export async function runV02AOfflineDemo(options?: {
+  readonly evidenceDir?: string;
+  readonly stateDbPath?: string;
+}): Promise<V02ADemoSummary> {
+  const evidenceDir =
+    options?.evidenceDir !== undefined
+      ? path.resolve(options.evidenceDir)
+      : await mkdtemp(path.join(os.tmpdir(), "soloforge-v02a-demo-"));
+  const stateDbPath = path.resolve(options?.stateDbPath ?? getDefaultStateDbPath(evidenceDir));
+  const designerProfile = createDefaultMockRoleProfile("designer");
+  const developerProfile = createDefaultMockRoleProfile("developer");
+  const reviewerProfile = createDefaultMockRoleProfile("reviewer");
+
+  // Phase 1: Start persisted offline task and stop after Designer freezes Requirement v1.
+  const phase1 = await runPersistentCollabTask({
+    designerProfile,
+    developerProfile,
+    reviewerProfile,
+    independencePolicy: "independent_session",
+    evidenceBaseDir: evidenceDir,
+    stateDbPath,
+    maxStagesToExecute: 1,
+  });
+
+  const phase1TaskStatus = phase1.detail?.task.status ?? "failed";
+  const phase1ReadyNodes = (phase1.detail?.nodes ?? [])
+    .filter((n) => n.status === "ready")
+    .map((n) => n.nodeKey);
+
+  // Phase 2: Simulate process restart — reopen fresh SQLite connection & inspect recovery.
+  const inspectStore = new SqliteStateStore({ dbPath: stateDbPath });
+  let recovery: RecoveryInspectionResult;
+  try {
+    const inspectOrch = new TaskOrchestrator(inspectStore, evidenceDir);
+    recovery = await inspectOrch.inspectTaskRecovery(phase1.taskId);
+  } finally {
+    inspectStore.close();
+  }
+
+  // Phase 3: Resume task from persisted SQLite state (runs Developer -> Reviewer without re-running Designer).
+  const phase3 = await runPersistentCollabTask({
+    taskId: phase1.taskId,
+    designerProfile,
+    developerProfile,
+    reviewerProfile,
+    independencePolicy: "independent_session",
+    evidenceBaseDir: evidenceDir,
+    stateDbPath,
+  });
+
+  // Phase 4: Reopen SQLite again after completion to verify persistence, disk SHA-256 integrity, idempotency, and candidate auth.
+  const verifyStore = new SqliteStateStore({ dbPath: stateDbPath });
+  try {
+    const schemaVersion = verifyStore.getSchemaVersion();
+    const verifyOrch = new TaskOrchestrator(verifyStore, evidenceDir);
+    const finalDetail = verifyOrch.getTaskDetail(phase1.taskId);
+    if (finalDetail === null) {
+      throw new Error(`Demo task ${phase1.taskId} missing after reopening SQLite.`);
+    }
+    const allIntegrityValid =
+      finalDetail.evidenceIntegrity.length > 0 &&
+      finalDetail.evidenceIntegrity.every((check) => check.valid);
+
+    // Replay an already-applied completion event ID to prove persistent deduplication across restarts.
+    const appliedAttemptEvent = finalDetail.events.find(
+      (e) => e.eventType === "attempt_completed" && e.processingResult === "applied",
+    );
+    let dupCode: string | null = null;
+    if (appliedAttemptEvent !== undefined && appliedAttemptEvent.nodeId !== null && appliedAttemptEvent.attemptId !== null) {
+      const dupRes = verifyOrch.submitAttemptCompletion({
+        eventId: appliedAttemptEvent.eventId,
+        taskId: phase1.taskId,
+        requirementVersion: appliedAttemptEvent.requirementVersion,
+        nodeId: appliedAttemptEvent.nodeId,
+        round: appliedAttemptEvent.round ?? 1,
+        attemptId: appliedAttemptEvent.attemptId,
+        attemptNo: appliedAttemptEvent.attemptNo ?? 1,
+        leaseToken: appliedAttemptEvent.leaseToken ?? "replayed",
+        outcome: "completed",
+      });
+      dupCode = dupRes.failureCode;
+    }
+
+    const latestCandidate = finalDetail.candidates[finalDetail.candidates.length - 1];
+    const candAuth =
+      latestCandidate !== undefined
+        ? verifyOrch.verifyCandidateAuthorization(phase1.taskId, latestCandidate.candidateId, {
+            requireReviewPass: true,
+          })
+        : null;
+
+    return {
+      demoMode: "v02a_offline_persistence",
+      evidenceDir,
+      stateDbPath,
+      schemaVersion,
+      taskId: phase1.taskId,
+      phase1PausedAfterDesign: {
+        paused: phase1.paused,
+        taskStatus: phase1TaskStatus,
+        frozenRequirementVersion: finalDetail.task.currentRequirementVersion,
+        readyNextNodeKeys: phase1ReadyNodes,
+      },
+      phase2RestartRecovery: {
+        verdict: recovery.verdict,
+        canResume: recovery.canResume,
+        nextReadyNodeIds: recovery.nextReadyNodeIds,
+      },
+      phase3ResumedCompletion: {
+        taskStatus: finalDetail.task.status,
+        collabStatus: phase3.report?.status ?? "paused",
+        deliveryEligible: phase3.report?.deliveryEligible ?? false,
+        totalAttempts: finalDetail.attempts.length,
+        totalCandidates: finalDetail.candidates.length,
+        totalEvidences: finalDetail.evidences.length,
+        totalEvents: finalDetail.events.length,
+      },
+      phase4ReopenedVerification: {
+        allEvidenceIntegrityValid: allIntegrityValid,
+        duplicateEventRejectedCode: dupCode,
+        candidateAuthorization: candAuth,
+      },
+    };
+  } finally {
+    verifyStore.close();
+  }
+}
+
+export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number> {
+  const sub = flags.subcommand;
+  if (sub === undefined || sub === "--help" || sub === "-h") {
+    process.stdout.write(
+      [
+        "SoloForge V02-A Persistent Task Orchestration CLI",
+        "",
+        "Usage:",
+        "  node dist/src/cli.js task demo [--evidence-dir <dir>] [--state-db <file>] [--json]",
+        "  node dist/src/cli.js task create [--requirement <text>] [--workflow-mode collab_v01|fan_in_verify] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task run [--task-id <id>] [--max-stages <n>] [--scenario <name>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task list [--status <status>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task show <taskId> [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task events <taskId> [--after-seq <n>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task inspect <taskId> [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task resume <taskId> [--max-stages <n>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task cancel <taskId> [--reason <text>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+      ].join("\n") + "\n",
+    );
+    return 0;
+  }
+
+  if (sub === "demo") {
+    const summary = await runV02AOfflineDemo({
+      ...(flags.evidenceBaseDir !== path.resolve(process.cwd(), ".soloforge", "runs")
+        ? { evidenceDir: flags.evidenceBaseDir }
+        : {}),
+      ...(flags.stateDbPath !== undefined ? { stateDbPath: flags.stateDbPath } : {}),
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    } else {
+      const lines = [
+        "=== SoloForge V02-A Offline Persistence & Reliable Handoff Demo ===",
+        `Task ID:              ${summary.taskId}`,
+        `SQLite DB:            ${summary.stateDbPath} (schema v${String(summary.schemaVersion)})`,
+        `Evidence Dir:         ${summary.evidenceDir}`,
+        `Phase 1 (Design):     paused=${String(summary.phase1PausedAfterDesign.paused)} taskStatus=${summary.phase1PausedAfterDesign.taskStatus} nextReady=[${summary.phase1PausedAfterDesign.readyNextNodeKeys.join(", ")}]`,
+        `Phase 2 (Restart):    verdict=${summary.phase2RestartRecovery.verdict} canResume=${String(summary.phase2RestartRecovery.canResume)} readyNodes=${String(summary.phase2RestartRecovery.nextReadyNodeIds.length)}`,
+        `Phase 3 (Resume):     taskStatus=${summary.phase3ResumedCompletion.taskStatus} collab=${summary.phase3ResumedCompletion.collabStatus} deliveryEligible=${String(summary.phase3ResumedCompletion.deliveryEligible)}`,
+        `Persisted Counts:     attempts=${String(summary.phase3ResumedCompletion.totalAttempts)} candidates=${String(summary.phase3ResumedCompletion.totalCandidates)} evidences=${String(summary.phase3ResumedCompletion.totalEvidences)} events=${String(summary.phase3ResumedCompletion.totalEvents)}`,
+        `Phase 4 (Re-verify):  diskIntegrityOk=${String(summary.phase4ReopenedVerification.allEvidenceIntegrityValid)} dupEventCode=${String(summary.phase4ReopenedVerification.duplicateEventRejectedCode)} candidateAuthorized=${String(summary.phase4ReopenedVerification.candidateAuthorization?.authorized ?? false)}`,
+      ];
+      process.stdout.write(`${lines.join("\n")}\n`);
+    }
+    const ok =
+      summary.phase1PausedAfterDesign.paused &&
+      summary.phase2RestartRecovery.canResume &&
+      summary.phase3ResumedCompletion.taskStatus === "ready_for_delivery" &&
+      summary.phase3ResumedCompletion.deliveryEligible &&
+      summary.phase4ReopenedVerification.allEvidenceIntegrityValid &&
+      summary.phase4ReopenedVerification.duplicateEventRejectedCode === "duplicate_event_id" &&
+      summary.phase4ReopenedVerification.candidateAuthorization?.authorized === true;
+    return ok ? 0 : 1;
+  }
+
+  const dbPath = resolveDbPath(flags);
+
+  if (sub === "create") {
+    const { designerProfile, developerProfile, reviewerProfile, effectiveIndependencePolicy } =
+      await resolveTaskRoleProfiles(flags);
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const orchestrator = new TaskOrchestrator(store, flags.evidenceBaseDir);
+      const workflowMode = flags.workflowMode ?? "collab_v01";
+      if (!isWorkflowMode(workflowMode)) {
+        throw new Error(`Invalid --workflow-mode: ${String(workflowMode)}`);
+      }
+      const workspaceKey = flags.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
+      const resolvedEvidenceDir = path.resolve(flags.evidenceBaseDir);
+      const configSnapshot = buildSanitizedConfigSnapshot({
+        designerProfile,
+        developerProfile,
+        reviewerProfile,
+        independencePolicy: effectiveIndependencePolicy,
+        workflowMode,
+        workspaceKey,
+        evidenceDir: resolvedEvidenceDir,
+        ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
+      });
+      const created = orchestrator.createTask({
+        ...(flags.taskId !== undefined ? { taskId: flags.taskId } : {}),
+        collabId: null,
+        workflowMode,
+        workspaceKey,
+        rawRequirement:
+          flags.requirement ??
+          "Fix removeEmptyTags(tags) in src/tags.mjs so empty/whitespace tags are removed while preserving order and duplicates.",
+        configSnapshot,
+        evidenceDir: resolvedEvidenceDir,
+      });
+      const payload = { stateDbPath: dbPath, ...created };
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Created task ${created.task.taskId} (status=${created.task.status}, db=${dbPath}, initialNodes=${created.initialNodes.map((n) => n.nodeKey).join(", ")})\n`,
+        );
+      }
+      return 0;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (sub === "resume") {
+    const targetTaskId = flags.positional[0] ?? flags.taskId;
+    if (targetTaskId === undefined || targetTaskId.trim().length === 0) {
+      throw new Error("Missing <taskId> argument for task resume command.");
+    }
+    const persistedTask = readPersistedTaskIfExists(dbPath, targetTaskId);
+    const effectiveEvidenceDir =
+      flags.evidenceBaseDirExplicit === true
+        ? flags.evidenceBaseDir
+        : (persistedTask?.evidenceDir ?? flags.evidenceBaseDir);
+    const { designerProfile, developerProfile, reviewerProfile, effectiveIndependencePolicy } =
+      await resolveTaskRoleProfiles(flags, persistedTask);
+    const result: PersistentCollabResult = await resumePersistentCollabTask({
+      taskId: targetTaskId,
+      designerProfile,
+      developerProfile,
+      reviewerProfile,
+      independencePolicy: effectiveIndependencePolicy,
+      independencePolicyExplicit: flags.independencePolicyExplicit === true,
+      evidenceBaseDir: effectiveEvidenceDir,
+      evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,
+      stateDbPath: dbPath,
+      ...(flags.workflowMode !== undefined ? { workflowMode: flags.workflowMode } : {}),
+      ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+      workspaceKeyExplicit: flags.workspaceKeyExplicit === true,
+      ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+      ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
+      ...(flags.maxStages !== undefined ? { maxStagesToExecute: flags.maxStages } : {}),
+      developerMockScenario: flags.scenario,
+      ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+      explicitRealExecutionAuthorized: flags.allowRealExecution,
+      ...(flags.signal !== undefined ? { signal: flags.signal } : {}),
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (result.detail !== null) {
+      process.stdout.write(formatTaskDetailHuman(result.detail));
+    } else {
+      process.stdout.write(`Task ${result.taskId}: status=${result.report?.status ?? "paused"}\n`);
+    }
+    if (result.paused) {
+      return 0;
+    }
+    return result.report !== null && result.report.status === "passed" && result.report.deliveryEligible ? 0 : 1;
+  }
+
+  if (sub === "run") {
+    if (flags.workflowMode !== undefined) {
+      if (!isWorkflowMode(flags.workflowMode)) {
+        throw new Error(`Invalid --workflow-mode: ${String(flags.workflowMode)}`);
+      }
+      if (flags.workflowMode !== "collab_v01") {
+        throw new Error(
+          `Workflow mode "${flags.workflowMode}" is not executable by "task run" (role_not_implemented; test_plan/verify executors are not yet implemented). Refusing to silently switch to "collab_v01".`,
+        );
+      }
+    }
+    const persistedTask =
+      flags.taskId !== undefined ? readPersistedTaskIfExists(dbPath, flags.taskId) : null;
+    const effectiveEvidenceDir =
+      flags.evidenceBaseDirExplicit === true
+        ? flags.evidenceBaseDir
+        : (persistedTask?.evidenceDir ?? flags.evidenceBaseDir);
+    const { designerProfile, developerProfile, reviewerProfile, effectiveIndependencePolicy } =
+      await resolveTaskRoleProfiles(flags, persistedTask);
+    const result: PersistentCollabResult = await runPersistentCollabTask({
+      ...(flags.taskId !== undefined ? { taskId: flags.taskId } : {}),
+      designerProfile,
+      developerProfile,
+      reviewerProfile,
+      independencePolicy: effectiveIndependencePolicy,
+      independencePolicyExplicit: flags.independencePolicyExplicit === true,
+      evidenceBaseDir: effectiveEvidenceDir,
+      evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,
+      stateDbPath: dbPath,
+      ...(flags.workflowMode !== undefined ? { workflowMode: flags.workflowMode } : {}),
+      ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+      workspaceKeyExplicit: flags.workspaceKeyExplicit === true,
+      ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+      ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
+      ...(flags.maxStages !== undefined ? { maxStagesToExecute: flags.maxStages } : {}),
+      developerMockScenario: flags.scenario,
+      ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+      explicitRealExecutionAuthorized: flags.allowRealExecution,
+      ...(flags.signal !== undefined ? { signal: flags.signal } : {}),
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else if (result.detail !== null) {
+      process.stdout.write(formatTaskDetailHuman(result.detail));
+    } else {
+      process.stdout.write(`Task ${result.taskId}: status=${result.report?.status ?? "paused"}\n`);
+    }
+    if (result.paused) {
+      return 0;
+    }
+    return result.report !== null && result.report.status === "passed" && result.report.deliveryEligible ? 0 : 1;
+  }
+
+  if (sub === "list") {
+    if (!existsSync(dbPath)) {
+      if (flags.json) {
+        process.stdout.write("[]\n");
+      } else {
+        process.stdout.write(formatTaskListHuman([]));
+      }
+      return 0;
+    }
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const orchestrator = new TaskOrchestrator(store, flags.evidenceBaseDir);
+      if (flags.statusFilter !== undefined && !isTaskStatus(flags.statusFilter)) {
+        throw new Error(`Invalid --status value: ${String(flags.statusFilter)}`);
+      }
+      const tasks = orchestrator.listTasks({
+        ...(flags.statusFilter !== undefined ? { status: flags.statusFilter } : {}),
+        ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+      });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(tasks, null, 2)}\n`);
+      } else {
+        process.stdout.write(formatTaskListHuman(tasks));
+      }
+      return 0;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (sub === "show") {
+    const taskId = flags.positional[0] ?? flags.taskId;
+    if (taskId === undefined) {
+      throw new Error("Missing <taskId> argument for task show command.");
+    }
+    if (!existsSync(dbPath)) {
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const task = store.getTask(taskId);
+      if (task === null) {
+        throw new Error(`Task not found: ${taskId}`);
+      }
+      if (
+        flags.evidenceBaseDirExplicit === true &&
+        path.resolve(flags.evidenceBaseDir) !== path.resolve(task.evidenceDir)
+      ) {
+        throw new Error(
+          `Show --evidence-dir (${path.resolve(flags.evidenceBaseDir)}) conflicts with persisted task evidenceDir (${path.resolve(task.evidenceDir)}).`,
+        );
+      }
+      const orchestrator = new TaskOrchestrator(store, path.resolve(task.evidenceDir));
+      const detail = orchestrator.getTaskDetail(taskId);
+      if (detail === null) {
+        throw new Error(`Task not found: ${taskId}`);
+      }
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(detail, null, 2)}\n`);
+      } else {
+        process.stdout.write(formatTaskDetailHuman(detail));
+      }
+      return 0;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (sub === "events") {
+    const taskId = flags.positional[0] ?? flags.taskId;
+    if (taskId === undefined) {
+      throw new Error("Missing <taskId> argument for task events command.");
+    }
+    if (!existsSync(dbPath)) {
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const orchestrator = new TaskOrchestrator(store, flags.evidenceBaseDir);
+      if (store.getTask(taskId) === null) {
+        throw new Error(`Task not found: ${taskId}`);
+      }
+      const events = orchestrator.listEvents(taskId, flags.afterSeq ?? 0);
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(events, null, 2)}\n`);
+      } else {
+        process.stdout.write(formatEventsHuman(events));
+      }
+      return 0;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (sub === "inspect") {
+    const taskId = flags.positional[0] ?? flags.taskId;
+    if (taskId === undefined) {
+      throw new Error("Missing <taskId> argument for task inspect command.");
+    }
+    rejectRealRepositoryPath(flags.repoPath);
+    if (!existsSync(dbPath)) {
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const task = store.getTask(taskId);
+      if (task === null) {
+        throw new Error(`Task not found: ${taskId}`);
+      }
+      if (
+        flags.evidenceBaseDirExplicit === true &&
+        path.resolve(flags.evidenceBaseDir) !== path.resolve(task.evidenceDir)
+      ) {
+        throw new Error(
+          `Inspect --evidence-dir (${path.resolve(flags.evidenceBaseDir)}) conflicts with persisted task evidenceDir (${path.resolve(task.evidenceDir)}); refusing to inspect with mismatched directory.`,
+        );
+      }
+      if (
+        flags.workspaceKeyExplicit === true &&
+        flags.workspaceKey !== undefined &&
+        flags.workspaceKey !== task.workspaceKey
+      ) {
+        throw new Error(
+          `Inspect --workspace-key (${flags.workspaceKey}) conflicts with persisted task workspaceKey (${task.workspaceKey}); refusing to inspect with mismatched workspace.`,
+        );
+      }
+      const orchestrator = new TaskOrchestrator(store, path.resolve(task.evidenceDir));
+      const inspection = await orchestrator.inspectTaskRecovery(taskId);
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(inspection, null, 2)}\n`);
+      } else {
+        process.stdout.write(formatRecoveryHuman(inspection));
+      }
+      return inspection.canResume || inspection.verdict === "already_terminal" ? 0 : 1;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (sub === "cancel") {
+    const taskId = flags.positional[0] ?? flags.taskId;
+    if (taskId === undefined) {
+      throw new Error("Missing <taskId> argument for task cancel command.");
+    }
+    if (!existsSync(dbPath)) {
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const orchestrator = new TaskOrchestrator(store, flags.evidenceBaseDir);
+      const cancelReason = flags.reason ?? "Cancelled via CLI.";
+      let result = orchestrator.cancelTask(taskId, cancelReason);
+
+      // P1-2: Wait for remote executor process to reap child group, confirm exit, and finalize cancellation.
+      if (result.cancellationState === "cancelling") {
+        const waitTimeoutMs = flags.timeoutMs ?? 15_000;
+        const deadline = Date.now() + waitTimeoutMs;
+        while (Date.now() < deadline && !flags.signal?.aborted) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+          const latestTask = store.getTask(taskId);
+          if (latestTask === null) {
+            break;
+          }
+          const preservedEvidenceCount = store.listEvidences(taskId).length;
+          if (latestTask.status === "cancelled") {
+            result = {
+              cancelled: true,
+              alreadyCancelled: false,
+              cancellationRequested: true,
+              cancellationState: "cancelled",
+              activeHolderPid: null,
+              task: latestTask,
+              preservedEvidenceCount,
+              reason: latestTask.statusReason ?? cancelReason,
+            };
+            break;
+          }
+          if (latestTask.status === "needs_inspection") {
+            result = {
+              cancelled: false,
+              alreadyCancelled: false,
+              cancellationRequested: true,
+              cancellationState: "needs_inspection",
+              activeHolderPid: result.activeHolderPid,
+              task: latestTask,
+              preservedEvidenceCount,
+              reason:
+                latestTask.statusReason ??
+                "Cancellation ended with unconfirmed process exit; manual inspection required.",
+            };
+            break;
+          }
+          if (result.activeHolderPid !== null && !isPidAlive(result.activeHolderPid)) {
+            // Re-read the persisted lease and attempts before changing recovery state.
+            await orchestrator.inspectTaskRecovery(taskId);
+          }
+        }
+      }
+
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `Cancel task ${result.task.taskId} (state=${result.cancellationState}, preservedEvidences=${String(result.preservedEvidenceCount)}): ${result.reason}\n`,
+        );
+      }
+      return result.cancellationState === "cancelled" ? 0 : 1;
+    } finally {
+      store.close();
+    }
+  }
+
+  throw new Error(`Unknown task subcommand: ${sub}`);
+}

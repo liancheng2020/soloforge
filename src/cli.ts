@@ -42,6 +42,15 @@ import {
   type RealExecutionDisclosure,
 } from "./runner.js";
 import {
+  isTaskStatus,
+  isWorkflowMode,
+  TASK_STATUSES,
+  WORKFLOW_MODES,
+  type TaskStatus,
+  type WorkflowMode,
+} from "./stateTypes.js";
+import { handleTaskCliCommand } from "./taskCli.js";
+import {
   INDEPENDENCE_POLICIES,
   isIndependencePolicy,
   isMockScenario,
@@ -57,7 +66,7 @@ import {
 
 let activeRuntimeSecrets: readonly string[] = [];
 
-const USAGE = `SoloForge V01-C2 Multi-Role Collaboration, Offline Preflight, Designer & Independent Review CLI
+const USAGE = `SoloForge CLI (V01-C2 Multi-Role Collaboration + V02-A Persistent Task Orchestration)
 
 Usage:
   node dist/src/cli.js demo [--evidence-dir <dir>] [--json]
@@ -66,17 +75,18 @@ Usage:
   node dist/src/cli.js run [--config <profile.json>] [--design-report <designId|path>] [options]
   node dist/src/cli.js review --developer-report <runId|path> --config <reviewer.json> [--design-report <designId|path>] [options]
   node dist/src/cli.js collab --designer-config <designer.json> --developer-config <developer.json> --reviewer-config <reviewer.json> [--preflight] [--disclosure] [options]
+  node dist/src/cli.js task <demo|create|run|list|show|events|inspect|resume|cancel> [args] [options]
   node dist/src/cli.js report <runId|designId|reviewId|collabId|path.json> [--check-freshness] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js list [--evidence-dir <dir>]
 
-Run / Preflight / Design / Review / Collab options:
+Run / Preflight / Design / Review / Collab / Task options:
   --config <file>                Execution profile JSON (real CLI disabled by default)
-  --designer-config <file>       Designer execution profile JSON for collab command
-  --developer-config <file>      Developer execution profile JSON for collab command
-  --reviewer-config <file>       Reviewer execution profile JSON for collab command
+  --designer-config <file>       Designer execution profile JSON for collab / task command
+  --developer-config <file>      Developer execution profile JSON for collab / task command
+  --reviewer-config <file>       Reviewer execution profile JSON for collab / task command
   --preflight                    With collab: run offline preflight across all 3 roles without launching models
-  --requirement <text>           Raw product requirement for design / collab analysis
-  --guidelines <text>            Project guidelines text for design / collab analysis
+  --requirement <text>           Raw product requirement for design / collab / task analysis
+  --guidelines <text>            Project guidelines text for design / collab / task analysis
   --developer-report <id|path>   Developer runId or report.json path for independent review
   --design-report <id|path>      Ready designId or report.json path supplying frozen requirement & AC-N criteria
   --independence-policy <mode>   Cross-model policy (${INDEPENDENCE_POLICIES.join(", ")}; default: strict_cross_model)
@@ -85,8 +95,16 @@ Run / Preflight / Design / Review / Collab options:
   --allow-real-execution         Explicitly authorize real AI CLI execution (must also be enabled in profile)
   --scenario <name>              Mock scenario (${MOCK_SCENARIOS.join(", ")})
   --evidence-dir <dir>           Directory for per-run/design/review/collab reports/logs (default: .soloforge/runs)
+  --state-db <file>              SQLite state DB path for V02-A task persistence (default: .soloforge/soloforge.sqlite)
+  --task-id <id>                 Optional explicit task ID for collab / task commands
+  --workspace-key <key>          Logical workspace key for single-writer lease isolation
+  --workflow-mode <mode>         Workflow graph mode (${WORKFLOW_MODES.join(", ")})
+  --max-stages <n>               Limit stages executed per invocation (enables pause & restart demo)
+  --after-seq <n>                With task events: return only events with seq > n
+  --status <status>              With task list: filter by status (${TASK_STATUSES.join(", ")})
+  --reason <text>                With task cancel: cancellation reason
   --timeout-ms <ms>              Execution timeout in milliseconds (default: 15000 for mock)
-  --repo <path>                  Rejected in V01-A/B/C1/C2 (demonstrates real-repo boundary)
+  --repo <path>                  Rejected in V01-A/B/C1/C2/V02-A (demonstrates real-repo boundary)
   --simulate-zero-tests          Simulate verifier exiting 0 with 0 assertions
   --json                         Output structured JSON
 `;
@@ -102,11 +120,22 @@ interface ParsedFlags {
   readonly developerReportPath?: string;
   readonly designReportPath?: string;
   readonly independencePolicy: IndependencePolicy;
+  readonly independencePolicyExplicit: boolean;
   readonly checkFreshness: boolean;
   readonly allowRealExecution: boolean;
   readonly disclosure: boolean;
   readonly scenario: MockScenario;
   readonly evidenceBaseDir: string;
+  readonly evidenceBaseDirExplicit: boolean;
+  readonly stateDbPath?: string;
+  readonly taskId?: string;
+  readonly workspaceKey?: string;
+  readonly workspaceKeyExplicit: boolean;
+  readonly workflowMode?: WorkflowMode;
+  readonly maxStages?: number;
+  readonly afterSeq?: number;
+  readonly statusFilter?: TaskStatus;
+  readonly reason?: string;
   readonly timeoutMs?: number;
   readonly repoPath?: string;
   readonly simulateZeroTests: boolean;
@@ -125,11 +154,22 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
   let developerReportPath: string | undefined;
   let designReportPath: string | undefined;
   let independencePolicy: IndependencePolicy = "strict_cross_model";
+  let independencePolicyExplicit = false;
   let checkFreshness = false;
   let allowRealExecution = false;
   let disclosure = false;
   let scenario: MockScenario = "fix_valid";
   let evidenceBaseDir = getDefaultEvidenceBaseDir();
+  let evidenceBaseDirExplicit = false;
+  let stateDbPath: string | undefined;
+  let taskId: string | undefined;
+  let workspaceKey: string | undefined;
+  let workspaceKeyExplicit = false;
+  let workflowMode: WorkflowMode | undefined;
+  let maxStages: number | undefined;
+  let afterSeq: number | undefined;
+  let statusFilter: TaskStatus | undefined;
+  let reason: string | undefined;
   let timeoutMs: number | undefined;
   let repoPath: string | undefined;
   let simulateZeroTests = false;
@@ -199,6 +239,7 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
         );
       }
       independencePolicy = next;
+      independencePolicyExplicit = true;
       i += 1;
     } else if (token === "--check-freshness") {
       checkFreshness = true;
@@ -219,6 +260,62 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
         throw new Error("Missing value for --evidence-dir.");
       }
       evidenceBaseDir = next;
+      evidenceBaseDirExplicit = true;
+      i += 1;
+    } else if (token === "--state-db") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --state-db.");
+      }
+      stateDbPath = next;
+      i += 1;
+    } else if (token === "--task-id") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --task-id.");
+      }
+      taskId = next;
+      i += 1;
+    } else if (token === "--workspace-key") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --workspace-key.");
+      }
+      workspaceKey = next;
+      workspaceKeyExplicit = true;
+      i += 1;
+    } else if (token === "--workflow-mode") {
+      if (next === undefined || !isWorkflowMode(next)) {
+        throw new Error(
+          `Invalid --workflow-mode value "${String(next)}". Allowed: ${WORKFLOW_MODES.join(", ")}`,
+        );
+      }
+      workflowMode = next;
+      i += 1;
+    } else if (token === "--max-stages") {
+      const parsed = next === undefined ? Number.NaN : Number.parseInt(next, 10);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --max-stages value: ${String(next)}`);
+      }
+      maxStages = parsed;
+      i += 1;
+    } else if (token === "--after-seq") {
+      const parsed = next === undefined ? Number.NaN : Number.parseInt(next, 10);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        throw new Error(`Invalid --after-seq value: ${String(next)}`);
+      }
+      afterSeq = parsed;
+      i += 1;
+    } else if (token === "--status") {
+      if (next === undefined || !isTaskStatus(next)) {
+        throw new Error(
+          `Invalid --status value "${String(next)}". Allowed: ${TASK_STATUSES.join(", ")}`,
+        );
+      }
+      statusFilter = next;
+      i += 1;
+    } else if (token === "--reason") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --reason.");
+      }
+      reason = next;
       i += 1;
     } else if (token === "--timeout-ms") {
       const parsed = next === undefined ? Number.NaN : Number.parseInt(next, 10);
@@ -255,11 +352,22 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
     ...(developerReportPath !== undefined ? { developerReportPath } : {}),
     ...(designReportPath !== undefined ? { designReportPath } : {}),
     independencePolicy,
+    independencePolicyExplicit,
     checkFreshness,
     allowRealExecution,
     disclosure,
     scenario,
     evidenceBaseDir,
+    evidenceBaseDirExplicit,
+    ...(stateDbPath !== undefined ? { stateDbPath } : {}),
+    ...(taskId !== undefined ? { taskId } : {}),
+    ...(workspaceKey !== undefined ? { workspaceKey } : {}),
+    workspaceKeyExplicit,
+    ...(workflowMode !== undefined ? { workflowMode } : {}),
+    ...(maxStages !== undefined ? { maxStages } : {}),
+    ...(afterSeq !== undefined ? { afterSeq } : {}),
+    ...(statusFilter !== undefined ? { statusFilter } : {}),
+    ...(reason !== undefined ? { reason } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     ...(repoPath !== undefined ? { repoPath } : {}),
     simulateZeroTests,
@@ -779,6 +887,71 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "task") {
+    const rawSub = argv[1];
+    if (rawSub === undefined || rawSub === "--help" || rawSub === "-h") {
+      process.exitCode = await handleTaskCliCommand({
+        subcommand: "--help",
+        positional: [],
+        evidenceBaseDir: getDefaultEvidenceBaseDir(),
+        independencePolicy: "strict_cross_model",
+        allowRealExecution: false,
+        scenario: "fix_valid",
+        json: false,
+      });
+      return;
+    }
+    const hasExplicitSub = !rawSub.startsWith("-");
+    const taskFlags = parseFlags(hasExplicitSub ? argv.slice(2) : argv.slice(1));
+    const subcommand = hasExplicitSub ? rawSub : undefined;
+    const controller = new AbortController();
+    const onSignal = (): void => {
+      controller.abort();
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    try {
+      process.exitCode = await handleTaskCliCommand({
+        ...(subcommand !== undefined ? { subcommand } : {}),
+        positional: taskFlags.positional,
+        ...(taskFlags.stateDbPath !== undefined ? { stateDbPath: taskFlags.stateDbPath } : {}),
+        evidenceBaseDir: taskFlags.evidenceBaseDir,
+        evidenceBaseDirExplicit: taskFlags.evidenceBaseDirExplicit,
+        ...(taskFlags.taskId !== undefined ? { taskId: taskFlags.taskId } : {}),
+        ...(taskFlags.workspaceKey !== undefined ? { workspaceKey: taskFlags.workspaceKey } : {}),
+        workspaceKeyExplicit: taskFlags.workspaceKeyExplicit,
+        ...(taskFlags.workflowMode !== undefined ? { workflowMode: taskFlags.workflowMode } : {}),
+        ...(taskFlags.requirement !== undefined ? { requirement: taskFlags.requirement } : {}),
+        ...(taskFlags.guidelines !== undefined ? { guidelines: taskFlags.guidelines } : {}),
+        ...(taskFlags.designerConfigPath !== undefined
+          ? { designerConfigPath: taskFlags.designerConfigPath }
+          : {}),
+        ...(taskFlags.developerConfigPath !== undefined
+          ? { developerConfigPath: taskFlags.developerConfigPath }
+          : {}),
+        ...(taskFlags.reviewerConfigPath !== undefined
+          ? { reviewerConfigPath: taskFlags.reviewerConfigPath }
+          : {}),
+        independencePolicy: taskFlags.independencePolicy,
+        independencePolicyExplicit: taskFlags.independencePolicyExplicit,
+        allowRealExecution: taskFlags.allowRealExecution,
+        scenario: taskFlags.scenario,
+        ...(taskFlags.timeoutMs !== undefined ? { timeoutMs: taskFlags.timeoutMs } : {}),
+        ...(taskFlags.maxStages !== undefined ? { maxStages: taskFlags.maxStages } : {}),
+        ...(taskFlags.afterSeq !== undefined ? { afterSeq: taskFlags.afterSeq } : {}),
+        ...(taskFlags.statusFilter !== undefined ? { statusFilter: taskFlags.statusFilter } : {}),
+        ...(taskFlags.reason !== undefined ? { reason: taskFlags.reason } : {}),
+        ...(taskFlags.repoPath !== undefined ? { repoPath: taskFlags.repoPath } : {}),
+        json: taskFlags.json,
+        signal: controller.signal,
+      });
+    } finally {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    }
+    return;
+  }
+
   const flags = parseFlags(argv.slice(1));
 
   if (command === "preflight") {
@@ -980,6 +1153,10 @@ async function main(): Promise<void> {
           ...(flags.guidelines !== undefined ? { projectGuidelines: flags.guidelines } : {}),
           independencePolicy: flags.independencePolicy,
           evidenceBaseDir: flags.evidenceBaseDir,
+          ...(flags.stateDbPath !== undefined ? { stateDbPath: flags.stateDbPath } : {}),
+          ...(flags.taskId !== undefined ? { taskId: flags.taskId } : {}),
+          ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+          ...(flags.maxStages !== undefined ? { maxStagesToExecute: flags.maxStages } : {}),
           ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
           explicitRealExecutionAuthorized: flags.allowRealExecution,
           signal: controller.signal,

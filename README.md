@@ -8,20 +8,20 @@ SoloForge 是一个本地命令行工具，用一次性虚构项目验证 AI 改
 2. Developer 修改样例，外部验证器检查差异、运行断言并在干净副本重放补丁。
 3. Reviewer 在新会话中只读审查同一候选，逐条给出结论。编排器复核证据后才决定是否通过。
 
-**边界：** 只支持固定的 `removeEmptyTags` 样例，拒绝真实仓库路径。验证器是程序，不是独立的 Tester Agent。`deliveryEligible=true` 只表示该候选满足本次本地策略，不会提交或推送代码。当前不含 Web 工作台、持久化任务调度或自动返工。
+**边界：** 只支持固定的 `removeEmptyTags` 样例，拒绝真实仓库路径。验证器是程序，不是独立的 Tester Agent。`deliveryEligible=true` 只表示该候选满足本次本地策略，不会提交或推送代码。V02-A 的 SQLite 任务持久化、依赖调度与可靠交接已通过[离线验收](docs/v02a-acceptance.md)，软件版本仍为 `0.1.0`；当前不含 Web 工作台、飞书通知、Git 推送或自动返工。
 
 **模式：** 本次实测为 `independent_session` + `supervised_degraded`，证明会话分离，不证明上游模型不同，也不提供操作系统级沙箱。默认 `strict_cross_model` 不会自动降级。示例配置关闭真实调用；离线演示无需账号或密钥。
 
 ## 运行环境与工具链
 
-- **Node.js：** `>=22.12.0`（本轮实测环境为 macOS / Node.js `v24.14.1`；其他平台未经实测，不列为已支持）
+- **Node.js：** `>=22.12.0`（本轮实测环境为 macOS / Node.js `v24.14.1`；其他平台未经实测，不列为已支持。V02-A 使用内置 `node:sqlite`，在 Node `>=22.13.0` 与 `24.x` 默认可用；若在 `22.12.x` 运行需额外传入 `--experimental-sqlite`）
 - **本机 Claude Code CLI 离线预检实测版本：** `2.1.351 (Claude Code)`（最低兼容要求 `>=2.0.0`）
 - **本机 Codex CLI 离线预检实测版本：** `codex-cli 0.179.0`（Homebrew Cask，最低兼容要求 `>=0.100.0`）
 - **包管理器与锁文件：** `npm` + `package-lock.json`
-- **运行时依赖：** 无（全部使用 Node.js 标准库与 `node:test`）
+- **运行时依赖：** 无（全部使用 Node.js 标准库、`node:sqlite` 与 `node:test`）
 - **开发依赖（仅用于编译与严格类型检查，安装与运行时联网分离）：**
   - `typescript`（`^5.8.0`，Apache-2.0）：严格模式 TypeScript 编译与类型检查
-  - `@types/node`（`^22.15.0`，MIT）：Node.js 标准库类型声明
+  - `@types/node`（`^22.15.0`，MIT）：Node.js 标准库类型声明（含 `node:sqlite` 类型定义）
 
 ## 快速开始（从干净目录复现）
 
@@ -32,12 +32,14 @@ npm ci
 # 2. TypeScript 严格类型检查（完全离线）
 npm run typecheck
 
-# 3. 编译并运行离线回归测试（v0.1 验收时 123 项，不调用真实模型）
+# 3. 编译并运行全量离线回归测试（V02-A 验收时 150 项，不调用真实模型）
 npm test
 
-# 4. 运行固定样例离线演示（完全离线，在临时目录执行）
+# 4. 运行 v0.1 固定样例离线演示（完全离线，在临时目录执行）
 npm run demo
 
+# 5. 运行 V02-A 持久化编排、暂停重启恢复与幂等交接离线演示（完全离线，在临时目录执行）
+npm run demo:v02a
 ```
 
 演示预期：基线 1/4、候选 4/4，只有 `src/tags.mjs` 发生变化。可用以下命令查看本地运行和仓库内的脱敏示例：
@@ -140,9 +142,68 @@ node dist/src/cli.js report "$REVIEW_ID" --check-freshness \
 - V01-B1 脱敏报告示例：[docs/examples/v01b1-sanitized-report.example.json](docs/examples/v01b1-sanitized-report.example.json)
 - V01-A 脱敏报告示例：[docs/examples/v01a-sanitized-report.example.json](docs/examples/v01a-sanitized-report.example.json)
 
+## 任务状态持久化与可靠交接（V02-A）
+
+V02-A 使用 Node.js 内置 `node:sqlite` 将多角色协作升级为本地持久化、事务一致、幂等交接的程序化状态机，默认数据库落盘在 `.soloforge/soloforge.sqlite`（自定义 `--evidence-dir` 时落盘于该目录内，均被 `.gitignore` 忽略，绝不修改或迁移既有 `.soloforge/runs/` 历史报告）。
+
+### 数据模型（SQLite Schema v1 + `schema_migrations`）
+
+大文件、补丁（`workspace.diff`）、原始日志与完整角色报告继续保存在任务证据目录，SQLite 仅保存结构化状态、摘要哈希与相对路径索引，启用 `PRAGMA foreign_keys = ON`、`WAL`、`synchronous = FULL`、`busy_timeout` 及冷启动并发 `SQLITE_BUSY` 重试保护：
+
+| 表 | 核心字段 | 作用 |
+| --- | --- | --- |
+| `schema_migrations` | `version`, `name`, `applied_at` + `PRAGMA user_version` | Schema 版本校验与增量迁移；拒绝高于当前支持版本的数据库 |
+| `tasks` | `task_id`, `collab_id`, `workflow_mode`, `workspace_key`, `baseline_ref`, `current_requirement_version`, `status`, `state_version`, `config_snapshot_json` | 任务级状态、脱敏配置快照与乐观并发版本号 |
+| `requirement_versions` | `task_id`, `version`, `status`, `raw_requirement`, `frozen_requirement_summary`, `acceptance_criteria_json`, `requirement_digest`, `source_design_id`, `parent_version` | 需求冻结、版本升级与旧版本作废追溯 |
+| `execution_nodes` / `node_dependencies` | `node_id`, `node_key`, `node_type`, `role`, `requirement_version`, `round`, `status`, `input_version`, `candidate_id`, `candidate_digest`, `verification_plan_version`, `dispatch_dedup_key` | 执行节点状态、多前置依赖边及库级 `UNIQUE(task_id, dispatch_dedup_key)` 防重复分派 |
+| `execution_attempts` | `attempt_id`, `attempt_no`, `lease_token`, `holder_pid`, `child_pid`, `lease_expires_at`, `lease_status`, `status`, `completion_fingerprint`, `model_verification_status`, `usage_source`, `billing_mode`, `exit_confirmed`, `artifact_sealed`, `artifact_refs_json` | 角色尝试、租约控制、模型核验/用量来源及退出/封存状态 |
+| `candidates` | `candidate_id`, `requirement_version`, `round`, `attempt_id`, `source_run_id`, `candidate_digest` (`v2-canonical-json`), `diff_sha256`, `snapshot_sha256`, `status` | 同需求多轮候选（A/B）独立建档，防跨候选复用通过结论 |
+| `evidences` | `evidence_id`, `node_id`, `attempt_id`, `candidate_id`, `candidate_digest`, `requirement_version`, `verification_plan_version`, `evidence_type`, `content_sha256`, `file_path`, `valid` | 磁盘产物 SHA-256 绑定与按版本/候选的完整性核验 |
+| `events` | `seq`, `event_id` (`UNIQUE`), `task_id`, `requirement_version`, `node_id`, `round`, `attempt_id`, `lease_token`, `event_type`, `business_dedup_key`, `processing_result`, `rejection_reason` | 严格递增事件序号、幂等去重（含 `applied` 部分唯一索引）与拒绝审计 |
+| `workspace_leases` | `workspace_key` (`PK`), `task_id`, `lease_token`, `holder_pid`, `child_pid`, `status`, `expires_at` | 数据库级单写入者互斥锁，与文件级 `.writer-lock.json` 协同保障 |
+
+### 分层状态机与事件交接规则
+
+- **四层状态严格分离**：
+  - 任务状态：`queued` / `running` / `waiting_decision` / `ready_for_delivery` / `needs_inspection` / `completed` / `failed` / `blocked` / `cancelled`；
+  - 执行节点状态：`pending` / `ready` / `running` / `completed` / `failed` / `blocked` / `needs_inspection` / `cancelled` / `superseded`；
+  - 执行尝试状态：`running` / `completed` / `failed` / `blocked` / `timed_out` / `cancelled` / `unconfirmed_exit` / `unknown_outcome` / `superseded`；
+  - 候选状态：`sealing` / `sealed` / `verified` / `rejected` / `superseded` / `invalidated`。
+- **原子事务与幂等交接**：`TaskOrchestrator.submitAttemptCompletion` 在单个 `BEGIN IMMEDIATE ... COMMIT` 事务内依次校验：`event_id` 唯一性 → 任务/节点未取消 → 业务完成指纹（`business_dedup_key`）唯一性 → 当前需求版本/轮次/尝试号/有效未过期租约 → 合法状态转移 → 磁盘证据存在且 SHA-256 匹配且候选/计划版本一致 → 更新尝试/候选/证据/节点/任务并按前置依赖汇合条件创建后继节点 → 追加审计事件。提交前异常或中断全部回滚，不存在半完成或后继丢失。
+- **多依赖汇合与验证唯一性**：支持 `collab_v01`（Designer → Developer → Reviewer，已直接接入 `collabRunner`）与 `fan_in_verify`（`develop` 封存候选与 `test_plan` 计划就绪两路汇合后创建 `verify`），验证/审查后继节点的唯一键绑定 `(requirementVersion, candidateDigest, verificationPlanVersion)`。
+- **单写入者与重启恢复策略**：
+  - 全局串行单写入者：同时受 DB `workspace_leases`（防多进程竞争与冷启动并发冲突）与既有 `.writer-lock.json` 保护。
+  - 重启后执行 `task inspect <taskId>`（以及 `task resume` 前置检查）：核对 DB 租约、文件锁、进程存活、尝试的 `exit_confirmed` 与 `artifact_sealed`、磁盘证据 SHA-256 及报告正文绑定（含基于重放 `workspaceSnapshot` 统一计算的 `candidateDigest`）。若旧进程存活返回 `blocked_active_writer`；若进程已退出但未释放租约、尝试未封存、退出未确认或证据遭篡改，则转入 `needs_inspection`，禁止自动启动第二写入者。
+  - 严格创建/续跑分离与意图保持：`task resume <taskId>` 对不存在任务直接报错并非零退出，不产生任何副作用；续跑继承并校验原始需求、`projectGuidelines`、`configSnapshot`、`workspaceKey`、`evidenceDir` 与 `independencePolicy`（显式 `--independence-policy strict_cross_model` 绝不静默降级，配置缺失或冲突时明确阻断，不回落到 Mock）；含非 `mock` 角色配置的任务重启后需显式 `--allow-real-execution`，绝不自动触发付费调用。
+  - 恢复会比较原执行限制和脱敏连接标识（含解析后的接入地址、凭据变量名和会话来源）。更换连接须新建任务；在原来源内轮换密钥不改变标识。旧快照缺少连接标识的非 Mock 任务只能查看记录，不能直接续跑。
+  - 跨进程取消（`task cancel`）：区分取消请求（`cancelling`）与完成（`cancelled`）。只有租约持有者可确认正在执行的尝试结束，或在没有未确认尝试时完成阶段之间的取消；中止另一条续跑命令不会释放原进程的租约。执行端经 `AbortSignal` 回收子进程组；退出未确认时转入 `needs_inspection` 并保留阻塞。既有证据保留，当前候选授权撤销。
+  - `fan_in_verify` 模式仅用于编排器核心依赖汇合能力验证，CLI 端因 `test_plan`/`verify` 执行器尚未实现会明确阻断（`role_not_implemented`，非零退出），不会伪装为 `paused=true` 退出码 `0`。
+
+### V02-A 命令行入口与离线复现
+
+```bash
+# 一键运行 V02-A 离线演示（设计后暂停 → 关闭重开 SQLite 核查恢复 → 续跑完成 → 重开验磁盘完整性/幂等去重/候选授权）
+npm run demo:v02a
+node dist/src/cli.js task demo --json
+
+# 分步创建、受控暂停、查看状态/事件、重启核查与续跑（完全离线）
+TMP_DIR=$(mktemp -d)
+node dist/src/cli.js task create --task-id demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task run --task-id demo-1 --max-stages 1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task inspect demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task resume demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task list --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite" --json
+node dist/src/cli.js task show demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task events demo-1 --after-seq 0 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+```
+
 ## 目录结构
 
-- `src/cli.ts`：CLI 入口（`demo` / `preflight` / `design` / `run` / `review` / `collab` / `report` / `list`）
+- `src/cli.ts`：CLI 入口（`demo` / `preflight` / `design` / `run` / `review` / `collab` / `task` / `report` / `list`）
+- `src/stateTypes.ts`：V02-A 任务/需求版本/节点/依赖/尝试/候选/证据/事件/租约严格类型与四层合法状态转移表
+- `src/stateStore.ts`：基于 `node:sqlite` 的本地持久化存储、Schema 版本与迁移管理、WAL + 并发忙重试、`BEGIN IMMEDIATE` 事务及数据库级单写入者工作区租约
+- `src/taskOrchestrator.ts`：V02-A 状态机与依赖调度编排器（事务化事件交接、事件 ID 与业务指纹双重幂等、版本/轮次/租约/磁盘证据哈希核验、多依赖汇合、候选授权边界、取消保留证据与重启恢复核查）
+- `src/taskCli.ts`：V02-A `task` 子命令实现（`demo`/`create`/`run`/`list`/`show`/`events`/`inspect`/`resume`/`cancel`）与离线演示路径
 - `src/rolePermissions.ts`：工具无关的角色权限矩阵（Designer 只读、Developer 候选工作区、Tester 独立验证区未实现拒绝、Reviewer 只读）
 - `src/executionConfig.ts`：工具 / 认证方式 / 服务商 / 模型 / 执行策略解耦配置模型与严格校验（含独立 `account_session_home_env` 边界检查、第三方 Responses API `providerConfig` 与 `billingMode` 计费口径区分）
 - `src/adapter.ts`：最小执行适配器抽象接口（`ExecutionAdapter`、离线预检与统一输入输出模型）
@@ -166,3 +227,5 @@ node dist/src/cli.js report "$REVIEW_ID" --check-freshness \
 - `test/fakeClaudeCli.ts` / `test/v01b1.test.ts` / `test/v01b2.test.ts`：本地 Fake Claude CLI 替身与 V01-B1/B2 全部离线自动化测试
 - `test/fakeCodexCli.ts` / `test/v01c1.test.ts`：本地 Fake Codex CLI 替身与 V01-C1 全部 23 项离线自动化测试（含角色权限矩阵、产品设计、独立只读审查、9 类反例及独立评审回归测试）
 - `test/v01c2.test.ts`：多角色协作、冻结验收依据、认证和计费分离、Claude 流式解析、Codex 事件归属与模型核验、失败阻断和取消回收。
+- `test/v02a.test.ts`：V02-A 全部 12 项离线自动化测试（覆盖 A1–A12：真实 SQLite 持久化、事件 ID/业务指纹去重、迟到事件拒绝、多依赖汇合、候选 A/B 隔离、事务提交前故障注入回滚、双独立 OS 进程竞争、崩溃重启与未封存核查、取消保现场、证据篡改/非法转移拦截及 CLI 观测）。
+- `test/v02a_rework.test.ts`：V02-A 独立评审返工 7 项离线回归测试（覆盖 P1-1..P1-5 与 P2-1..P2-2：统一 `candidateDigest` 与报告正文核验、跨进程真实取消与未确认退出阻断、创建/续跑严格分离、续跑意图与配置快照校验、完成事件封存与退出确认拦截、多次暂停续跑 `collabId` 关联及 `fan_in_verify` 未实现阻断）。

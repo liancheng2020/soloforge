@@ -12,6 +12,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js",
     "demo": "npm run build && node dist/src/cli.js demo",
+    "demo:v02a": "npm run build && node dist/src/cli.js task demo",
     "preflight": "npm run build && node dist/src/cli.js preflight",
     "soloforge": "node dist/src/cli.js"
   },

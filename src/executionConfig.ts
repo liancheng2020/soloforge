@@ -1000,6 +1000,35 @@ export function createDefaultMockProfile(overrides?: {
   };
 }
 
+export function createDefaultMockRoleProfile(
+  role: "designer" | "developer" | "reviewer",
+  overrides?: {
+    readonly timeoutMs?: number;
+    readonly killGraceMs?: number;
+    readonly confirmExitTimeoutMs?: number;
+    readonly maxOutputBytes?: number;
+  },
+): ExecutionProfile {
+  const base = createDefaultMockProfile(overrides);
+  if (role === "developer") {
+    return base;
+  }
+  return {
+    ...base,
+    role,
+    connection: {
+      ...base.connection,
+      name: `offline-mock-${role}`,
+    },
+    policy: {
+      ...base.policy,
+      permissionMode: "plan",
+      allowedTools: DEFAULT_REVIEWER_ALLOWED_TOOLS,
+      disallowedTools: DEFAULT_REVIEWER_DISALLOWED_TOOLS,
+    },
+  };
+}
+
 export function resolveEffectiveBillingMode(connection: ConnectionConfig): BillingMode {
   if (connection.billingMode !== undefined) {
     return connection.billingMode;
