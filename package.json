@@ -2,7 +2,7 @@
   "name": "soloforge",
   "version": "0.1.0",
   "private": true,
-  "description": "SoloForge V01-A offline executor and reproducible fixture",
+  "description": "Local CLI for supervised coding, reproducible fixture verification and independent review",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
