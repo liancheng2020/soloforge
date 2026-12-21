@@ -916,6 +916,11 @@ export async function listDesignIds(
     return [];
   }
   return entries
-    .filter((name) => name.startsWith("design-") && !name.startsWith("design-v02b-"))
+    .filter(
+      (name) =>
+        name.startsWith("design-") &&
+        !name.startsWith("design-v02b-") &&
+        !name.startsWith("design-v02c-"),
+    )
     .sort();
 }

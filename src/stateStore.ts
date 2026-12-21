@@ -37,6 +37,17 @@ import {
   type WorkspaceLeaseRecord,
   type WorkspaceLeaseStatus,
 } from "./stateTypes.js";
+import type {
+  V02CDecisionOption,
+  V02CDecisionRecord,
+  V02CDecisionStatus,
+  V02CDisagreementCategory,
+  V02CDisagreementRecord,
+  V02CFailureObservation,
+  V02CPlanRevisionRecord,
+  V02CTaskPolicy,
+  V02CUsageLedgerEntry,
+} from "./v02cTypes.js";
 import {
   isBillingMode,
   isExecutionMode,
@@ -57,6 +68,12 @@ type SqlRow = Record<string, SQLOutputValue>;
 export interface MigrationRecord {
   readonly version: number;
   readonly name: string;
+  readonly appliedAt: string;
+}
+
+export interface AddonMigrationRecord {
+  readonly name: string;
+  readonly version: number;
   readonly appliedAt: string;
 }
 
@@ -296,6 +313,134 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
           updated_at TEXT NOT NULL,
           reason TEXT NOT NULL
         );
+      `);
+    },
+  },
+  {
+    version: 2,
+    name: "v02c_disagreements_decisions_and_limits",
+    up: (db: DatabaseSync): void => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS v02c_task_policies (
+          task_id TEXT PRIMARY KEY REFERENCES tasks(task_id) ON DELETE RESTRICT,
+          max_stage_ms INTEGER NOT NULL,
+          max_task_ms INTEGER NOT NULL,
+          max_rework_rounds INTEGER NOT NULL,
+          max_role_starts INTEGER NOT NULL,
+          max_safe_retries INTEGER NOT NULL,
+          decision_ttl_ms INTEGER NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS v02c_usage_ledger (
+          quota_key TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+          node_id TEXT,
+          attempt_id TEXT,
+          role TEXT,
+          category TEXT NOT NULL,
+          units INTEGER NOT NULL DEFAULT 1,
+          model_api_requests INTEGER NOT NULL DEFAULT 0,
+          safe_retry INTEGER NOT NULL DEFAULT 0,
+          logical_round INTEGER,
+          started_at TEXT NOT NULL,
+          finished_at TEXT,
+          elapsed_ms INTEGER NOT NULL DEFAULT 0,
+          unknown_cost INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_v02c_usage_task
+          ON v02c_usage_ledger(task_id, created_at, quota_key);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_v02c_usage_attempt
+          ON v02c_usage_ledger(attempt_id)
+          WHERE attempt_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS v02c_decisions (
+          decision_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+          issue_key TEXT NOT NULL,
+          node_id TEXT,
+          attempt_id TEXT,
+          requirement_version INTEGER NOT NULL,
+          candidate_id TEXT,
+          status TEXT NOT NULL,
+          question TEXT NOT NULL,
+          description TEXT NOT NULL,
+          options_json TEXT NOT NULL,
+          recommended_option TEXT NOT NULL,
+          evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL,
+          resolved_at TEXT,
+          chosen_option TEXT,
+          final_decision_summary TEXT,
+          resulting_requirement_version INTEGER,
+          status_reason TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_v02c_decisions_task
+          ON v02c_decisions(task_id, created_at, decision_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_v02c_one_pending_issue
+          ON v02c_decisions(task_id, issue_key)
+          WHERE status = 'pending';
+
+        CREATE TABLE IF NOT EXISTS v02c_disagreements (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+          requirement_version INTEGER NOT NULL,
+          round INTEGER,
+          node_id TEXT,
+          attempt_id TEXT,
+          candidate_id TEXT,
+          candidate_digest TEXT,
+          category TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          criterion_ids_json TEXT NOT NULL DEFAULT '[]',
+          evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+          failure_signature TEXT,
+          next_action TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_v02c_disagreements_task
+          ON v02c_disagreements(task_id, id);
+
+        CREATE TABLE IF NOT EXISTS v02c_plan_revisions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+          requirement_version INTEGER NOT NULL,
+          revision INTEGER NOT NULL,
+          verification_plan_version TEXT NOT NULL,
+          previous_plan_version TEXT,
+          plan_evidence_id TEXT NOT NULL,
+          tester_session_id TEXT NOT NULL,
+          case_ids_json TEXT NOT NULL,
+          added_case_ids_json TEXT NOT NULL,
+          corrected_case_ids_json TEXT NOT NULL DEFAULT '[]',
+          change_reason TEXT NOT NULL,
+          requested_by_decision_id TEXT,
+          created_at TEXT NOT NULL,
+          UNIQUE(task_id, verification_plan_version)
+        );
+        CREATE INDEX IF NOT EXISTS idx_v02c_plan_revisions_task
+          ON v02c_plan_revisions(task_id, requirement_version, revision);
+
+        CREATE TABLE IF NOT EXISTS v02c_failure_observations (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
+          requirement_version INTEGER NOT NULL,
+          developer_round INTEGER NOT NULL,
+          candidate_id TEXT NOT NULL,
+          verification_plan_version TEXT NOT NULL,
+          verification_node_id TEXT NOT NULL,
+          verification_attempt_id TEXT NOT NULL,
+          failure_category TEXT NOT NULL,
+          criteria_ids_json TEXT NOT NULL,
+          actual_results_json TEXT NOT NULL,
+          signature TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_v02c_failures_task
+          ON v02c_failure_observations(task_id, requirement_version, id);
       `);
     },
   },
@@ -703,7 +848,11 @@ function parseEventRow(row: SqlRow): OrchestrationEventRecord {
 
 function parseWorkspaceLeaseRow(row: SqlRow): WorkspaceLeaseRecord {
   const statusRaw = asString(row, "status");
-  if (statusRaw !== "active" && statusRaw !== "blocked_unconfirmed_exit") {
+  if (
+    statusRaw !== "active" &&
+    statusRaw !== "blocked_unconfirmed_exit" &&
+    statusRaw !== "waiting_decision"
+  ) {
     throw new Error(`StateStore invalid workspace_lease status: ${statusRaw}`);
   }
   return {
@@ -719,6 +868,233 @@ function parseWorkspaceLeaseRow(row: SqlRow): WorkspaceLeaseRecord {
     expiresAt: asString(row, "expires_at"),
     updatedAt: asString(row, "updated_at"),
     reason: asString(row, "reason"),
+  };
+}
+
+function parseJsonUnknown(raw: string, column: string): unknown {
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error(`StateStore schema mismatch: invalid JSON in column "${column}".`);
+  }
+}
+
+function parseJsonStringList(raw: string, column: string): readonly string[] {
+  const value = parseJsonUnknown(raw, column);
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) {
+    throw new Error(`StateStore schema mismatch: expected string array in column "${column}".`);
+  }
+  return value;
+}
+
+function parseDecisionOptions(raw: string): readonly V02CDecisionOption[] {
+  const value = parseJsonUnknown(raw, "options_json");
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error("StateStore schema mismatch: v02c decision options_json must be a non-empty array.");
+  }
+  const options: V02CDecisionOption[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) {
+      throw new Error("StateStore schema mismatch: invalid v02c decision option.");
+    }
+    const option = item["option"];
+    const label = item["label"];
+    const impact = item["impact"];
+    const recommended = item["recommended"];
+    if (
+      typeof option !== "string" ||
+      option.length === 0 ||
+      typeof label !== "string" ||
+      typeof impact !== "string" ||
+      typeof recommended !== "boolean"
+    ) {
+      throw new Error("StateStore schema mismatch: v02c decision option is missing required fields.");
+    }
+    const rawChange = item["requirementChange"];
+    if (rawChange === undefined) {
+      options.push({ option, label, impact, recommended });
+      continue;
+    }
+    if (!isRecord(rawChange)) {
+      throw new Error("StateStore schema mismatch: invalid v02c requirementChange.");
+    }
+    const reason = rawChange["reason"];
+    const rawRequirementSuffix = rawChange["rawRequirementSuffix"];
+    const frozenRequirementSummary = rawChange["frozenRequirementSummary"];
+    const rawCriteria = rawChange["acceptanceCriteria"];
+    if (
+      typeof reason !== "string" ||
+      typeof rawRequirementSuffix !== "string" ||
+      typeof frozenRequirementSummary !== "string" ||
+      !Array.isArray(rawCriteria) ||
+      !rawCriteria.every((criterion) => isNumberedAcceptanceCriterion(criterion))
+    ) {
+      throw new Error("StateStore schema mismatch: invalid v02c requirementChange fields.");
+    }
+    options.push({
+      option,
+      label,
+      impact,
+      recommended,
+      requirementChange: {
+        reason,
+        rawRequirementSuffix,
+        frozenRequirementSummary,
+        acceptanceCriteria: rawCriteria,
+      },
+    });
+  }
+  return options;
+}
+
+function parseV02CDecisionRow(row: SqlRow): V02CDecisionRecord {
+  const status = asString(row, "status");
+  if (status !== "pending" && status !== "resolved" && status !== "expired" && status !== "cancelled") {
+    throw new Error(`StateStore invalid v02c decision status: ${status}`);
+  }
+  return {
+    decisionId: asString(row, "decision_id"),
+    taskId: asString(row, "task_id"),
+    issueKey: asString(row, "issue_key"),
+    nodeId: asNullableString(row, "node_id"),
+    attemptId: asNullableString(row, "attempt_id"),
+    requirementVersion: asNumber(row, "requirement_version"),
+    candidateId: asNullableString(row, "candidate_id"),
+    status: status as V02CDecisionStatus,
+    question: asString(row, "question"),
+    description: asString(row, "description"),
+    options: parseDecisionOptions(asString(row, "options_json")),
+    recommendedOption: asString(row, "recommended_option"),
+    evidenceRefs: parseJsonStringList(asString(row, "evidence_refs_json"), "evidence_refs_json"),
+    createdAt: asString(row, "created_at"),
+    expiresAt: asString(row, "expires_at"),
+    resolvedAt: asNullableString(row, "resolved_at"),
+    chosenOption: asNullableString(row, "chosen_option"),
+    finalDecisionSummary: asNullableString(row, "final_decision_summary"),
+    resultingRequirementVersion: asNullableNumber(row, "resulting_requirement_version"),
+    statusReason: asNullableString(row, "status_reason"),
+  };
+}
+
+function parseV02CUsageRow(row: SqlRow): V02CUsageLedgerEntry {
+  const category = asString(row, "category");
+  if (category !== "role_start" && category !== "programmatic_verify") {
+    throw new Error(`StateStore invalid v02c usage category: ${category}`);
+  }
+  const roleRaw = asNullableString(row, "role");
+  if (roleRaw !== null && !isNodeRole(roleRaw)) {
+    throw new Error(`StateStore invalid v02c usage role: ${roleRaw}`);
+  }
+  return {
+    quotaKey: asString(row, "quota_key"),
+    taskId: asString(row, "task_id"),
+    nodeId: asNullableString(row, "node_id"),
+    attemptId: asNullableString(row, "attempt_id"),
+    role: roleRaw,
+    category,
+    units: asNumber(row, "units"),
+    modelApiRequests: asNumber(row, "model_api_requests"),
+    safeRetry: asBooleanInt(row, "safe_retry"),
+    logicalRound: asNullableNumber(row, "logical_round"),
+    startedAt: asString(row, "started_at"),
+    finishedAt: asNullableString(row, "finished_at"),
+    elapsedMs: asNumber(row, "elapsed_ms"),
+    unknownCost: true,
+    createdAt: asString(row, "created_at"),
+  };
+}
+
+function parseV02CDisagreementRow(row: SqlRow): V02CDisagreementRecord {
+  const category = asString(row, "category") as V02CDisagreementCategory;
+  const allowed = new Set([
+    "hard_check_violation",
+    "implementation_defect",
+    "evidence_insufficient",
+    "acceptance_ambiguity",
+    "environment_error",
+    "tool_missing",
+    "permission_denied",
+    "no_progress",
+    "execution_limit",
+    "independence_blocked",
+    "candidate_passed",
+  ]);
+  if (!allowed.has(category)) {
+    throw new Error(`StateStore invalid v02c disagreement category: ${category}`);
+  }
+  return {
+    decisionRecordId: asNumber(row, "id"),
+    taskId: asString(row, "task_id"),
+    requirementVersion: asNumber(row, "requirement_version"),
+    round: asNullableNumber(row, "round"),
+    nodeId: asNullableString(row, "node_id"),
+    attemptId: asNullableString(row, "attempt_id"),
+    candidateId: asNullableString(row, "candidate_id"),
+    candidateDigest: asNullableString(row, "candidate_digest"),
+    category,
+    reason: asString(row, "reason"),
+    criterionIds: parseJsonStringList(asString(row, "criterion_ids_json"), "criterion_ids_json"),
+    evidenceRefs: parseJsonStringList(asString(row, "evidence_refs_json"), "evidence_refs_json"),
+    failureSignature: asNullableString(row, "failure_signature"),
+    nextAction: asString(row, "next_action"),
+    createdAt: asString(row, "created_at"),
+  };
+}
+
+function parseV02CPlanRevisionRow(row: SqlRow): V02CPlanRevisionRecord {
+  return {
+    id: asNumber(row, "id"),
+    taskId: asString(row, "task_id"),
+    requirementVersion: asNumber(row, "requirement_version"),
+    revision: asNumber(row, "revision"),
+    verificationPlanVersion: asString(row, "verification_plan_version"),
+    previousPlanVersion: asNullableString(row, "previous_plan_version"),
+    planEvidenceId: asString(row, "plan_evidence_id"),
+    testerSessionId: asString(row, "tester_session_id"),
+    caseIds: parseJsonStringList(asString(row, "case_ids_json"), "case_ids_json"),
+    addedCaseIds: parseJsonStringList(asString(row, "added_case_ids_json"), "added_case_ids_json"),
+    correctedCaseIds: parseJsonStringList(asString(row, "corrected_case_ids_json"), "corrected_case_ids_json"),
+    changeReason: asString(row, "change_reason"),
+    requestedByDecisionId: asNullableString(row, "requested_by_decision_id"),
+    createdAt: asString(row, "created_at"),
+  };
+}
+
+function parseV02CFailureObservationRow(row: SqlRow): V02CFailureObservation {
+  const rawActuals = parseJsonUnknown(asString(row, "actual_results_json"), "actual_results_json");
+  if (!Array.isArray(rawActuals)) {
+    throw new Error("StateStore schema mismatch: actual_results_json must be an array.");
+  }
+  const actualResults: { caseId: string; criterionId: string; actual: string }[] = [];
+  for (const item of rawActuals) {
+    if (
+      !isRecord(item) ||
+      typeof item["caseId"] !== "string" ||
+      typeof item["criterionId"] !== "string" ||
+      typeof item["actual"] !== "string"
+    ) {
+      throw new Error("StateStore schema mismatch: invalid v02c failure actual result.");
+    }
+    actualResults.push({
+      caseId: item["caseId"],
+      criterionId: item["criterionId"],
+      actual: item["actual"],
+    });
+  }
+  return {
+    id: asNumber(row, "id"),
+    taskId: asString(row, "task_id"),
+    requirementVersion: asNumber(row, "requirement_version"),
+    developerRound: asNumber(row, "developer_round"),
+    candidateId: asString(row, "candidate_id"),
+    verificationPlanVersion: asString(row, "verification_plan_version"),
+    verificationNodeId: asString(row, "verification_node_id"),
+    verificationAttemptId: asString(row, "verification_attempt_id"),
+    failureCategory: asString(row, "failure_category"),
+    criteriaIds: parseJsonStringList(asString(row, "criteria_ids_json"), "criteria_ids_json"),
+    actualResults,
+    signature: asString(row, "signature"),
+    createdAt: asString(row, "created_at"),
   };
 }
 
@@ -847,13 +1223,36 @@ export class SqliteStateStore {
       const insertMigration = this.db.prepare(
         "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
       );
-      for (const migration of MIGRATIONS) {
+      for (const migration of MIGRATIONS.filter(
+        (item) => item.version <= CURRENT_STATE_SCHEMA_VERSION,
+      )) {
         if (appliedSet.has(migration.version)) {
           continue;
         }
         migration.up(this.db);
         insertMigration.run(migration.version, migration.name, new Date().toISOString());
       }
+      // V02-C is an additive compatibility add-on. It is idempotent, audited separately,
+      // and deliberately does not raise the historical V02-A schema version exposed to V01/V02-A callers.
+      const v02cAddon = MIGRATIONS.find(
+        (item) => item.version === 2 && item.name === "v02c_disagreements_decisions_and_limits",
+      );
+      if (v02cAddon === undefined) {
+        throw new Error("Missing V02-C additive schema definition.");
+      }
+      v02cAddon.up(this.db);
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS addon_migrations (
+          name TEXT PRIMARY KEY,
+          version INTEGER NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+      `);
+      this.db
+        .prepare(
+          "INSERT OR IGNORE INTO addon_migrations (name, version, applied_at) VALUES (?, ?, ?)",
+        )
+        .run("v02c_disagreements_decisions_and_limits", 2, new Date().toISOString());
       this.db.exec(`PRAGMA user_version = ${String(CURRENT_STATE_SCHEMA_VERSION)};`);
     });
   }
@@ -872,6 +1271,18 @@ export class SqliteStateStore {
     return rows.map((row) => ({
       version: asNumber(row, "version"),
       name: asString(row, "name"),
+      appliedAt: asString(row, "applied_at"),
+    }));
+  }
+
+  listAppliedAddonMigrations(): readonly AddonMigrationRecord[] {
+    this.ensureOpen();
+    const rows = this.db
+      .prepare("SELECT name, version, applied_at FROM addon_migrations ORDER BY version ASC, name ASC")
+      .all() as SqlRow[];
+    return rows.map((row) => ({
+      name: asString(row, "name"),
+      version: asNumber(row, "version"),
       appliedAt: asString(row, "applied_at"),
     }));
   }
@@ -1848,6 +2259,46 @@ export class SqliteStateStore {
     return this.runInTransaction<AcquireWorkspaceLeaseResult>(() => {
       const existing = this.getWorkspaceLease(input.workspaceKey);
       if (existing !== null) {
+        if (existing.status === "waiting_decision") {
+          if (existing.taskId !== input.taskId) {
+            return {
+              acquired: false,
+              failureCode: "writer_lease_busy",
+              reason: `Workspace "${input.workspaceKey}" is reserved by waiting task ${existing.taskId}; the repository mutex remains held while its compute slot is released.`,
+              existingLease: existing,
+            };
+          }
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const expiresIso = new Date(nowMs + leaseTtlMs).toISOString();
+          const leaseToken = `wlease-${randomUUID()}`;
+          this.db
+            .prepare(
+              `UPDATE workspace_leases
+               SET node_id = ?, attempt_id = ?, lease_token = ?, holder_pid = ?, child_pid = NULL,
+                   status = 'active', acquired_at = ?, expires_at = ?, updated_at = ?, reason = ?
+               WHERE workspace_key = ? AND task_id = ? AND status = 'waiting_decision'`,
+            )
+            .run(
+              input.nodeId ?? null,
+              input.attemptId ?? null,
+              leaseToken,
+              holderPid,
+              nowIso,
+              expiresIso,
+              nowIso,
+              this.sanitizeText(
+                input.reason ?? `Task ${input.taskId} reclaimed its waiting workspace reservation.`,
+              ),
+              input.workspaceKey,
+              input.taskId,
+            );
+          const reclaimed = this.getWorkspaceLease(input.workspaceKey);
+          if (reclaimed === null || reclaimed.status !== "active") {
+            throw new Error(`Failed to reclaim waiting workspace lease for ${input.workspaceKey}.`);
+          }
+          return { acquired: true, lease: reclaimed };
+        }
         if (existing.status === "blocked_unconfirmed_exit") {
           return {
             acquired: false,
@@ -1982,5 +2433,425 @@ export class SqliteStateStore {
         .run(new Date().toISOString(), this.sanitizeText(reason), workspaceKey);
       return this.getWorkspaceLease(workspaceKey);
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // V02-C policies, usage ledger, decisions, plan revisions and failure traces
+  // ---------------------------------------------------------------------------
+
+  upsertV02CTaskPolicy(input: {
+    readonly taskId: string;
+    readonly maxStageMs: number;
+    readonly maxTaskMs: number;
+    readonly maxReworkRounds: number;
+    readonly maxRoleStarts: number;
+    readonly maxSafeRetries: number;
+    readonly decisionTtlMs: number;
+    readonly createdAt?: string;
+  }): V02CTaskPolicy {
+    this.ensureOpen();
+    const existing = this.getV02CTaskPolicy(input.taskId);
+    const now = new Date().toISOString();
+    const createdAt = input.createdAt ?? existing?.createdAt ?? now;
+    this.db
+      .prepare(
+        `INSERT INTO v02c_task_policies (
+          task_id, max_stage_ms, max_task_ms, max_rework_rounds, max_role_starts,
+          max_safe_retries, decision_ttl_ms, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET
+          max_stage_ms = excluded.max_stage_ms,
+          max_task_ms = excluded.max_task_ms,
+          max_rework_rounds = excluded.max_rework_rounds,
+          max_role_starts = excluded.max_role_starts,
+          max_safe_retries = excluded.max_safe_retries,
+          decision_ttl_ms = excluded.decision_ttl_ms,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.taskId,
+        input.maxStageMs,
+        input.maxTaskMs,
+        input.maxReworkRounds,
+        input.maxRoleStarts,
+        input.maxSafeRetries,
+        input.decisionTtlMs,
+        createdAt,
+        now,
+      );
+    const stored = this.getV02CTaskPolicy(input.taskId);
+    if (stored === null) {
+      throw new Error(`Failed to reload V02-C task policy for ${input.taskId}.`);
+    }
+    return stored;
+  }
+
+  getV02CTaskPolicy(taskId: string): V02CTaskPolicy | null {
+    this.ensureOpen();
+    const row = this.db
+      .prepare("SELECT * FROM v02c_task_policies WHERE task_id = ?")
+      .get(taskId) as SqlRow | undefined;
+    if (row === undefined) return null;
+    return {
+      taskId: asString(row, "task_id"),
+      maxStageMs: asNumber(row, "max_stage_ms"),
+      maxTaskMs: asNumber(row, "max_task_ms"),
+      maxReworkRounds: asNumber(row, "max_rework_rounds"),
+      maxRoleStarts: asNumber(row, "max_role_starts"),
+      maxSafeRetries: asNumber(row, "max_safe_retries"),
+      decisionTtlMs: asNumber(row, "decision_ttl_ms"),
+      createdAt: asString(row, "created_at"),
+      updatedAt: asString(row, "updated_at"),
+    };
+  }
+
+  insertV02CUsageLedger(input: {
+    readonly quotaKey: string;
+    readonly taskId: string;
+    readonly nodeId?: string | null;
+    readonly attemptId?: string | null;
+    readonly role?: NodeRole | null;
+    readonly category: V02CUsageLedgerEntry["category"];
+    readonly units?: number;
+    readonly modelApiRequests?: number;
+    readonly safeRetry?: boolean;
+    readonly logicalRound?: number | null;
+    readonly startedAt: string;
+    readonly createdAt?: string;
+  }): V02CUsageLedgerEntry {
+    this.ensureOpen();
+    const createdAt = input.createdAt ?? new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO v02c_usage_ledger (
+          quota_key, task_id, node_id, attempt_id, role, category, units,
+          model_api_requests, safe_retry, logical_round, started_at,
+          finished_at, elapsed_ms, unknown_cost, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 1, ?)
+        ON CONFLICT(quota_key) DO NOTHING`,
+      )
+      .run(
+        input.quotaKey,
+        input.taskId,
+        input.nodeId ?? null,
+        input.attemptId ?? null,
+        input.role ?? null,
+        input.category,
+        input.units ?? 1,
+        input.modelApiRequests ?? 0,
+        input.safeRetry === true ? 1 : 0,
+        input.logicalRound ?? null,
+        input.startedAt,
+        createdAt,
+      );
+    const stored = this.getV02CUsageEntry(input.quotaKey);
+    if (stored === null) {
+      throw new Error(`Failed to reload V02-C usage entry ${input.quotaKey}.`);
+    }
+    return stored;
+  }
+
+  getV02CUsageEntry(quotaKey: string): V02CUsageLedgerEntry | null {
+    this.ensureOpen();
+    const row = this.db
+      .prepare("SELECT * FROM v02c_usage_ledger WHERE quota_key = ?")
+      .get(quotaKey) as SqlRow | undefined;
+    return row !== undefined ? parseV02CUsageRow(row) : null;
+  }
+
+  listV02CUsage(taskId: string): readonly V02CUsageLedgerEntry[] {
+    this.ensureOpen();
+    const rows = this.db
+      .prepare("SELECT * FROM v02c_usage_ledger WHERE task_id = ? ORDER BY created_at ASC, quota_key ASC")
+      .all(taskId) as SqlRow[];
+    return rows.map(parseV02CUsageRow);
+  }
+
+  completeV02CUsage(attemptId: string, elapsedMs: number, finishedAt: string): V02CUsageLedgerEntry | null {
+    this.ensureOpen();
+    this.db
+      .prepare(
+        `UPDATE v02c_usage_ledger
+         SET elapsed_ms = ?, finished_at = ?
+         WHERE attempt_id = ? AND finished_at IS NULL`,
+      )
+      .run(Math.max(0, Math.floor(elapsedMs)), finishedAt, attemptId);
+    const row = this.db
+      .prepare("SELECT * FROM v02c_usage_ledger WHERE attempt_id = ?")
+      .get(attemptId) as SqlRow | undefined;
+    return row !== undefined ? parseV02CUsageRow(row) : null;
+  }
+
+  insertV02CDecision(input: {
+    readonly decisionId: string;
+    readonly taskId: string;
+    readonly issueKey: string;
+    readonly nodeId?: string | null;
+    readonly attemptId?: string | null;
+    readonly requirementVersion: number;
+    readonly candidateId?: string | null;
+    readonly question: string;
+    readonly description: string;
+    readonly options: readonly V02CDecisionOption[];
+    readonly recommendedOption: string;
+    readonly evidenceRefs: readonly string[];
+    readonly createdAt: string;
+    readonly expiresAt: string;
+  }): V02CDecisionRecord {
+    this.ensureOpen();
+    this.db
+      .prepare(
+        `INSERT INTO v02c_decisions (
+          decision_id, task_id, issue_key, node_id, attempt_id, requirement_version,
+          candidate_id, status, question, description, options_json, recommended_option,
+          evidence_refs_json, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.decisionId,
+        input.taskId,
+        input.issueKey,
+        input.nodeId ?? null,
+        input.attemptId ?? null,
+        input.requirementVersion,
+        input.candidateId ?? null,
+        this.sanitizeText(input.question),
+        this.sanitizeText(input.description),
+        this.sanitizeJson(input.options),
+        input.recommendedOption,
+        this.sanitizeJson(input.evidenceRefs),
+        input.createdAt,
+        input.expiresAt,
+      );
+    const stored = this.getV02CDecision(input.decisionId);
+    if (stored === null) {
+      throw new Error(`Failed to reload V02-C decision ${input.decisionId}.`);
+    }
+    return stored;
+  }
+
+  getV02CDecision(decisionId: string): V02CDecisionRecord | null {
+    this.ensureOpen();
+    const row = this.db
+      .prepare("SELECT * FROM v02c_decisions WHERE decision_id = ?")
+      .get(decisionId) as SqlRow | undefined;
+    return row !== undefined ? parseV02CDecisionRow(row) : null;
+  }
+
+  getV02CPendingDecision(taskId: string, issueKey: string): V02CDecisionRecord | null {
+    this.ensureOpen();
+    const row = this.db
+      .prepare(
+        `SELECT * FROM v02c_decisions
+         WHERE task_id = ? AND issue_key = ? AND status = 'pending'
+         ORDER BY created_at DESC, decision_id DESC LIMIT 1`,
+      )
+      .get(taskId, issueKey) as SqlRow | undefined;
+    return row !== undefined ? parseV02CDecisionRow(row) : null;
+  }
+
+  listV02CDecisions(taskId: string): readonly V02CDecisionRecord[] {
+    this.ensureOpen();
+    const rows = this.db
+      .prepare("SELECT * FROM v02c_decisions WHERE task_id = ? ORDER BY created_at ASC, decision_id ASC")
+      .all(taskId) as SqlRow[];
+    return rows.map(parseV02CDecisionRow);
+  }
+
+  updateV02CDecision(input: {
+    readonly decisionId: string;
+    readonly status: V02CDecisionStatus;
+    readonly resolvedAt?: string | null;
+    readonly chosenOption?: string | null;
+    readonly finalDecisionSummary?: string | null;
+    readonly resultingRequirementVersion?: number | null;
+    readonly statusReason?: string | null;
+  }): V02CDecisionRecord {
+    this.ensureOpen();
+    const current = this.getV02CDecision(input.decisionId);
+    if (current === null) {
+      throw new Error(`V02-C decision not found: ${input.decisionId}`);
+    }
+    this.db
+      .prepare(
+        `UPDATE v02c_decisions
+         SET status = ?, resolved_at = ?, chosen_option = ?, final_decision_summary = ?,
+             resulting_requirement_version = ?, status_reason = ?
+         WHERE decision_id = ?`,
+      )
+      .run(
+        input.status,
+        input.resolvedAt !== undefined ? input.resolvedAt : current.resolvedAt,
+        input.chosenOption !== undefined ? input.chosenOption : current.chosenOption,
+        input.finalDecisionSummary !== undefined
+          ? this.sanitizeNullableText(input.finalDecisionSummary)
+          : current.finalDecisionSummary,
+        input.resultingRequirementVersion !== undefined
+          ? input.resultingRequirementVersion
+          : current.resultingRequirementVersion,
+        input.statusReason !== undefined
+          ? this.sanitizeNullableText(input.statusReason)
+          : current.statusReason,
+        input.decisionId,
+      );
+    const updated = this.getV02CDecision(input.decisionId);
+    if (updated === null) throw new Error(`Failed to reload V02-C decision ${input.decisionId}.`);
+    return updated;
+  }
+
+  expirePendingV02CDecisions(nowIso: string, reason: string): readonly V02CDecisionRecord[] {
+    this.ensureOpen();
+    return this.runInTransaction(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT decision_id FROM v02c_decisions
+           WHERE status = 'pending' AND expires_at <= ?`,
+        )
+        .all(nowIso) as SqlRow[];
+      return rows.map((row) =>
+        this.updateV02CDecision({
+          decisionId: asString(row, "decision_id"),
+          status: "expired",
+          statusReason: reason,
+        }),
+      );
+    });
+  }
+
+  insertV02CDisagreement(input: Omit<V02CDisagreementRecord, "decisionRecordId">): V02CDisagreementRecord {
+    this.ensureOpen();
+    const res = this.db
+      .prepare(
+        `INSERT INTO v02c_disagreements (
+          task_id, requirement_version, round, node_id, attempt_id, candidate_id,
+          candidate_digest, category, reason, criterion_ids_json, evidence_refs_json,
+          failure_signature, next_action, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.taskId,
+        input.requirementVersion,
+        input.round,
+        input.nodeId,
+        input.attemptId,
+        input.candidateId,
+        input.candidateDigest,
+        input.category,
+        this.sanitizeText(input.reason),
+        this.sanitizeJson(input.criterionIds),
+        this.sanitizeJson(input.evidenceRefs),
+        input.failureSignature,
+        input.nextAction,
+        input.createdAt,
+      );
+    const row = this.db
+      .prepare("SELECT * FROM v02c_disagreements WHERE id = ?")
+      .get(Number(res.lastInsertRowid)) as SqlRow | undefined;
+    if (row === undefined) throw new Error("Failed to reload inserted V02-C disagreement.");
+    return parseV02CDisagreementRow(row);
+  }
+
+  listV02CDisagreements(taskId: string): readonly V02CDisagreementRecord[] {
+    this.ensureOpen();
+    const rows = this.db
+      .prepare("SELECT * FROM v02c_disagreements WHERE task_id = ? ORDER BY id ASC")
+      .all(taskId) as SqlRow[];
+    return rows.map(parseV02CDisagreementRow);
+  }
+
+  insertV02CPlanRevision(input: Omit<V02CPlanRevisionRecord, "id">): V02CPlanRevisionRecord {
+    this.ensureOpen();
+    const res = this.db
+      .prepare(
+        `INSERT INTO v02c_plan_revisions (
+          task_id, requirement_version, revision, verification_plan_version,
+          previous_plan_version, plan_evidence_id, tester_session_id, case_ids_json,
+          added_case_ids_json, corrected_case_ids_json, change_reason, requested_by_decision_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.taskId,
+        input.requirementVersion,
+        input.revision,
+        input.verificationPlanVersion,
+        input.previousPlanVersion,
+        input.planEvidenceId,
+        input.testerSessionId,
+        this.sanitizeJson(input.caseIds),
+        this.sanitizeJson(input.addedCaseIds),
+        this.sanitizeJson(input.correctedCaseIds),
+        this.sanitizeText(input.changeReason),
+        input.requestedByDecisionId,
+        input.createdAt,
+      );
+    const row = this.db
+      .prepare("SELECT * FROM v02c_plan_revisions WHERE id = ?")
+      .get(Number(res.lastInsertRowid)) as SqlRow | undefined;
+    if (row === undefined) throw new Error("Failed to reload inserted V02-C plan revision.");
+    return parseV02CPlanRevisionRow(row);
+  }
+
+  listV02CPlanRevisions(taskId: string): readonly V02CPlanRevisionRecord[] {
+    this.ensureOpen();
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM v02c_plan_revisions
+         WHERE task_id = ? ORDER BY requirement_version ASC, revision ASC, id ASC`,
+      )
+      .all(taskId) as SqlRow[];
+    return rows.map(parseV02CPlanRevisionRow);
+  }
+
+  insertV02CFailureObservation(
+    input: Omit<V02CFailureObservation, "id">,
+  ): V02CFailureObservation {
+    this.ensureOpen();
+    const res = this.db
+      .prepare(
+        `INSERT INTO v02c_failure_observations (
+          task_id, requirement_version, developer_round, candidate_id,
+          verification_plan_version, verification_node_id, verification_attempt_id,
+          failure_category, criteria_ids_json, actual_results_json, signature, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.taskId,
+        input.requirementVersion,
+        input.developerRound,
+        input.candidateId,
+        input.verificationPlanVersion,
+        input.verificationNodeId,
+        input.verificationAttemptId,
+        input.failureCategory,
+        this.sanitizeJson(input.criteriaIds),
+        this.sanitizeJson(input.actualResults),
+        input.signature,
+        input.createdAt,
+      );
+    const row = this.db
+      .prepare("SELECT * FROM v02c_failure_observations WHERE id = ?")
+      .get(Number(res.lastInsertRowid)) as SqlRow | undefined;
+    if (row === undefined) throw new Error("Failed to reload inserted V02-C failure observation.");
+    return parseV02CFailureObservationRow(row);
+  }
+
+  listV02CFailureObservations(
+    taskId: string,
+    requirementVersion?: number,
+  ): readonly V02CFailureObservation[] {
+    this.ensureOpen();
+    const rows = (
+      requirementVersion === undefined
+        ? this.db
+            .prepare("SELECT * FROM v02c_failure_observations WHERE task_id = ? ORDER BY id ASC")
+            .all(taskId)
+        : this.db
+            .prepare(
+              `SELECT * FROM v02c_failure_observations
+               WHERE task_id = ? AND requirement_version = ? ORDER BY id ASC`,
+            )
+            .all(taskId, requirementVersion)
+    ) as SqlRow[];
+    return rows.map(parseV02CFailureObservationRow);
   }
 }

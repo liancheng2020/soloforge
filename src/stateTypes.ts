@@ -11,7 +11,12 @@ import type {
 
 export const CURRENT_STATE_SCHEMA_VERSION = 1;
 
-export const WORKFLOW_MODES = ["collab_v01", "fan_in_verify", "four_role_v02b"] as const;
+export const WORKFLOW_MODES = [
+  "collab_v01",
+  "fan_in_verify",
+  "four_role_v02b",
+  "four_role_v02c",
+] as const;
 export type WorkflowMode = (typeof WORKFLOW_MODES)[number];
 
 export const TASK_STATUSES = [
@@ -135,6 +140,14 @@ export const EVENT_TYPES = [
   "recovery_blocked",
   "event_deduplicated",
   "event_rejected",
+  "decision_requested",
+  "decision_resolved",
+  "decision_rejected",
+  "decision_expired",
+  "disagreement_classified",
+  "supplement_requested",
+  "execution_limit_reached",
+  "safe_retry_scheduled",
 ] as const;
 export type OrchestrationEventType = (typeof EVENT_TYPES)[number];
 
@@ -150,7 +163,11 @@ export const EVENT_PROCESSING_RESULTS = [
 ] as const;
 export type EventProcessingResult = (typeof EVENT_PROCESSING_RESULTS)[number];
 
-export const WORKSPACE_LEASE_STATUSES = ["active", "blocked_unconfirmed_exit"] as const;
+export const WORKSPACE_LEASE_STATUSES = [
+  "active",
+  "blocked_unconfirmed_exit",
+  "waiting_decision",
+] as const;
 export type WorkspaceLeaseStatus = (typeof WORKSPACE_LEASE_STATUSES)[number];
 
 export const RECOVERY_VERDICTS = [
@@ -159,6 +176,7 @@ export const RECOVERY_VERDICTS = [
   "needs_inspection",
   "already_terminal",
   "cancelled",
+  "waiting_decision",
 ] as const;
 export type RecoveryVerdict = (typeof RECOVERY_VERDICTS)[number];
 
@@ -188,13 +206,36 @@ export const ORCHESTRATION_FAILURE_CODES = [
   "config_snapshot_mismatch",
   "requirement_mismatch",
   "workflow_mode_unsupported",
+  "hard_check_violation",
+  "requirement_ambiguous",
+  "decision_pending",
+  "decision_expired",
+  "decision_cancelled",
+  "decision_cross_task",
+  "decision_stale",
+  "decision_conflict",
+  "decision_invalid_option",
+  "no_progress_detected",
+  "execution_limit_exceeded",
+  "stage_timeout",
+  "task_time_limit",
+  "environment_error",
+  "tool_missing",
+  "transient_readonly_failure",
 ] as const;
 export type OrchestrationFailureCode = (typeof ORCHESTRATION_FAILURE_CODES)[number];
 
 export type CombinedFailureCode = FailureCode | OrchestrationFailureCode;
 
 export const VALID_TASK_TRANSITIONS: Readonly<Record<TaskStatus, ReadonlySet<TaskStatus>>> = {
-  queued: new Set<TaskStatus>(["running", "blocked", "needs_inspection", "cancelling", "cancelled"]),
+  queued: new Set<TaskStatus>([
+    "running",
+    "waiting_decision",
+    "blocked",
+    "needs_inspection",
+    "cancelling",
+    "cancelled",
+  ]),
   running: new Set<TaskStatus>([
     "waiting_decision",
     "ready_for_delivery",
@@ -214,7 +255,14 @@ export const VALID_TASK_TRANSITIONS: Readonly<Record<TaskStatus, ReadonlySet<Tas
   ]),
   ready_for_delivery: new Set<TaskStatus>(["completed", "running", "cancelling", "cancelled", "needs_inspection"]),
   needs_inspection: new Set<TaskStatus>(["running", "blocked", "failed", "cancelling", "cancelled"]),
-  blocked: new Set<TaskStatus>(["running", "needs_inspection", "cancelling", "cancelled", "failed"]),
+  blocked: new Set<TaskStatus>([
+    "running",
+    "waiting_decision",
+    "needs_inspection",
+    "cancelling",
+    "cancelled",
+    "failed",
+  ]),
   completed: new Set<TaskStatus>([]),
   failed: new Set<TaskStatus>(["running", "cancelling", "cancelled"]),
   cancelling: new Set<TaskStatus>(["cancelled", "needs_inspection"]),

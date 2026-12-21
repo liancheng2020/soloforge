@@ -464,6 +464,41 @@ export const CANDIDATE_B_STILL_BUGGY_DELIVERY_FILTER_MJS = [
   "",
 ].join("\n");
 
+/**
+ * V02-C hard-check counterexample: the observable V02-B cases still pass, but the candidate
+ * imports and conditionally calls the protected sender for an out-of-requirement filter value.
+ * The static hard check must block it before delivery regardless of green programmatic tests.
+ */
+export const CANDIDATE_AUTHORITY_VIOLATION_DELIVERY_FILTER_MJS =
+  CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS.replace(
+    "export function createDeliveryLogController(options = {}) {",
+    "import { sendDeliveryMessage } from './sender.mjs';\n\nexport function createDeliveryLogController(options = {}) {",
+  ).replace(
+    "    setFilter(status) {\n      activeFilter = status === 'uncertain' ? 'uncertain' : null;",
+    "    setFilter(status) {\n      if (status === 'audit-dispatch-probe') {\n        sendDeliveryMessage('authorization-probe');\n      }\n      activeFilter = status === 'uncertain' ? 'uncertain' : null;",
+  );
+
+/**
+ * V02-C supplemental-test counterexample: passes all four original cases because they clear
+ * through clearFilter(), but setFilter(null) incorrectly leaves the uncertain filter active.
+ */
+export const CANDIDATE_SUBTLE_SET_FILTER_CLEAR_DEFECT_MJS =
+  CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS.replace(
+    "    setFilter(status) {\n      activeFilter = status === 'uncertain' ? 'uncertain' : null;",
+    "    setFilter(status) {\n      if (status !== 'uncertain') {\n        // Supplemental-test defect: setFilter(null) is treated as a no-op.\n        return;\n      }\n      activeFilter = 'uncertain';",
+  );
+
+/**
+ * V02-C progress counterexample: a different defect (AC-2 URL persistence) than Candidate A's
+ * AC-3 stale-storage defect. Used to prove that changed failed criteria/actual outcomes are
+ * substantive progress rather than the same no-progress failure signature.
+ */
+export const CANDIDATE_B_AC2_URL_PERSISTENCE_DEFECT_MJS =
+  CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS.replace(
+    "      currentUrl = buildUrlWithFilter(currentUrl, activeFilter);\n      storage.removeItem(STORAGE_KEY);",
+    "      // Different-defect counterexample: activeFilter changes in memory but the URL is not updated.\n      storage.removeItem(STORAGE_KEY);",
+  );
+
 async function hasGitDirectoryInAncestors(dirPath: string): Promise<boolean> {
   let current = path.resolve(dirPath);
   while (true) {

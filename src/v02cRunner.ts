@@ -1,0 +1,2115 @@
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { evaluateCrossModelIndependence } from "./crossModelIndependence.js";
+import { rejectRealRepositoryPath } from "./fixture.js";
+import {
+  redactText,
+  sanitizeThrownError,
+  toRelativeEvidencePath,
+} from "./redaction.js";
+import { CURRENT_CANDIDATE_DIGEST_VERSION, computeCandidateDigest } from "./reviewRunner.js";
+import { getDefaultEvidenceBaseDir } from "./runner.js";
+import { getDefaultStateDbPath, SqliteStateStore } from "./stateStore.js";
+import type {
+  CandidateRecord,
+  ExecutionAttemptRecord,
+  ExecutionNodeRecord,
+} from "./stateTypes.js";
+import {
+  computeFileSha256Sync,
+  DEFAULT_WORKSPACE_KEY,
+} from "./taskOrchestrator.js";
+import { validateV02BMinimalFailureHandoff } from "./v02bContracts.js";
+import {
+  CANDIDATE_A_BUGGY_AC3_DELIVERY_FILTER_MJS,
+  CANDIDATE_AUTHORITY_VIOLATION_DELIVERY_FILTER_MJS,
+  CANDIDATE_B_AC2_URL_PERSISTENCE_DEFECT_MJS,
+  CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS,
+  CANDIDATE_SUBTLE_SET_FILTER_CLEAR_DEFECT_MJS,
+  cleanupDeliveryRecordsFixture,
+  computeDeliveryRecordsBaselineRef,
+  createDeliveryRecordsFixture,
+  DELIVERY_FIXTURE_ALLOWED_FILE,
+  DELIVERY_FIXTURE_ALLOWED_PATHS,
+  DELIVERY_FIXTURE_PROTECTED_PATHS,
+  validateV02BFixedRequirement,
+  V02B_DEFAULT_RAW_REQUIREMENT,
+  V02B_FROZEN_ACCEPTANCE_CRITERIA,
+  V02B_FROZEN_REQUIREMENT_SUMMARY,
+} from "./v02bFixture.js";
+import {
+  buildMockParticipantSummary,
+  type V02BDesignReport,
+  type V02BDeveloperReport,
+  type V02BReviewReport,
+} from "./v02bRunner.js";
+import type {
+  V02BMinimalFailureHandoff,
+  V02BSealedTestPlan,
+  V02BVerificationReport,
+} from "./v02bVerifier.js";
+import {
+  generateSealedIndependentTestPlan,
+  runV02BProgrammaticVerification,
+  V02C_SUPPLEMENTAL_CASE_SET_FILTER_NULL,
+  type V02CSupplementalCase,
+} from "./v02bVerifier.js";
+import {
+  buildV02CAmbiguityOptions,
+  resolveV02CScenarioProfile,
+  resolveV02CLimits,
+  sortEvidenceByExecutionOrder,
+} from "./v02cPolicies.js";
+import { V02COrchestrator } from "./v02cOrchestrator.js";
+import { readV02CReport } from "./v02cReport.js";
+import {
+  V02C_LIMIT_CEILINGS,
+} from "./v02cPolicies.js";
+import { V02C_SCENARIOS } from "./v02cTypes.js";
+import type {
+  V02CCandidateTrace,
+  V02CClock,
+  V02CDecisionRecord,
+  V02CFaults,
+  V02CFourRoleReport,
+  V02CHardCheckResult,
+  V02CLimits,
+  V02CRunOptions,
+  V02CRunResult,
+  V02CRunStatus,
+  V02CScenario,
+  V02CUsageSummary,
+} from "./v02cTypes.js";
+import {
+  isCrossModelIndependenceReport,
+  isIndependencePolicy,
+  isRecord,
+  type CrossModelIndependenceReport,
+  type IndependencePolicy,
+} from "./types.js";
+import {
+  applyDeliveredPatchToCleanWorkspace,
+  captureWorkspaceSnapshot,
+  computeWorkspaceDiff,
+  computeWorkspaceSnapshotDigest,
+} from "./workspaceDiff.js";
+
+class V02CRunCancelled extends Error {}
+
+export interface V02CManualClock extends V02CClock {
+  advance(ms: number): void;
+  set(ms: number): void;
+}
+
+export function createManualV02CClock(startMs: number = Date.now()): V02CManualClock {
+  let current = startMs;
+  return {
+    now: () => current,
+    advance: (ms: number) => {
+      current += Math.max(0, Math.floor(ms));
+    },
+    set: (ms: number) => {
+      current = ms;
+    },
+  };
+}
+
+const SYSTEM_CLOCK: V02CClock = { now: () => Date.now() };
+
+function parsePersistedV02CFaults(value: unknown): V02CFaults | null {
+  if (!isRecord(value)) return null;
+  const result: {
+    ambiguityAt?: "design" | "review";
+    verifierTransientFailures?: number;
+    environmentFailureKind?: "environment_error" | "permission_denied" | "tool_missing";
+    stageDurationsMs?: Partial<Record<"design" | "test_plan" | "develop" | "verify" | "review", number>>;
+    roleDelaysMs?: Partial<Record<"design" | "test_plan" | "develop" | "review", number>>;
+    simulatedHumanWaitMs?: number;
+    unconfirmedTimeout?: boolean;
+    developerReplayFault?: "cancelled_confirmed" | "cancelled_unconfirmed" | "failed" | "unconfirmed_exit";
+    verifierCancellationFault?: "cancelled_confirmed" | "cancelled_unconfirmed";
+    verifierWorkDelayMs?: number;
+  } = {};
+  if (value["ambiguityAt"] !== undefined) {
+    if (value["ambiguityAt"] !== "design" && value["ambiguityAt"] !== "review") return null;
+    result.ambiguityAt = value["ambiguityAt"];
+  }
+  if (value["verifierTransientFailures"] !== undefined) {
+    const count = value["verifierTransientFailures"];
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 0) return null;
+    result.verifierTransientFailures = count;
+  }
+  if (value["environmentFailureKind"] !== undefined) {
+    const kind = value["environmentFailureKind"];
+    if (kind !== "environment_error" && kind !== "permission_denied" && kind !== "tool_missing") return null;
+    result.environmentFailureKind = kind;
+  }
+  if (value["stageDurationsMs"] !== undefined) {
+    const rawDurations = value["stageDurationsMs"];
+    if (!isRecord(rawDurations)) return null;
+    const allowedStages = ["design", "test_plan", "develop", "verify", "review"] as const;
+    const durations: Partial<Record<(typeof allowedStages)[number], number>> = {};
+    for (const stage of allowedStages) {
+      const raw = rawDurations[stage];
+      if (raw === undefined) continue;
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+      durations[stage] = raw;
+    }
+    if (Object.keys(rawDurations).some((key) => !(allowedStages as readonly string[]).includes(key))) {
+      return null;
+    }
+    result.stageDurationsMs = durations;
+  }
+  if (value["simulatedHumanWaitMs"] !== undefined) {
+    const wait = value["simulatedHumanWaitMs"];
+    if (typeof wait !== "number" || !Number.isFinite(wait) || wait < 0) return null;
+    result.simulatedHumanWaitMs = wait;
+  }
+  if (value["roleDelaysMs"] !== undefined) {
+    const rawDelays = value["roleDelaysMs"];
+    if (!isRecord(rawDelays)) return null;
+    const allowedRoles = ["design", "test_plan", "develop", "review"] as const;
+    const delays: Partial<Record<(typeof allowedRoles)[number], number>> = {};
+    for (const role of allowedRoles) {
+      const raw = rawDelays[role];
+      if (raw === undefined) continue;
+      if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return null;
+      delays[role] = raw;
+    }
+    if (Object.keys(rawDelays).some((key) => !(allowedRoles as readonly string[]).includes(key))) {
+      return null;
+    }
+    result.roleDelaysMs = delays;
+  }
+  if (value["unconfirmedTimeout"] !== undefined) {
+    if (typeof value["unconfirmedTimeout"] !== "boolean") return null;
+    result.unconfirmedTimeout = value["unconfirmedTimeout"];
+  }
+  if (value["developerReplayFault"] !== undefined) {
+    const fault = value["developerReplayFault"];
+    if (fault !== "cancelled_confirmed" && fault !== "cancelled_unconfirmed" && fault !== "failed" && fault !== "unconfirmed_exit") return null;
+    result.developerReplayFault = fault;
+  }
+  if (value["verifierCancellationFault"] !== undefined) {
+    const fault = value["verifierCancellationFault"];
+    if (fault !== "cancelled_confirmed" && fault !== "cancelled_unconfirmed") return null;
+    result.verifierCancellationFault = fault;
+  }
+  if (value["verifierWorkDelayMs"] !== undefined) {
+    const delay = value["verifierWorkDelayMs"];
+    if (typeof delay !== "number" || !Number.isFinite(delay) || delay < 0) return null;
+    result.verifierWorkDelayMs = delay;
+  }
+  return result;
+}
+
+const NODE_PRIORITY: Readonly<Record<ExecutionNodeRecord["nodeType"], number>> = {
+  design: 0,
+  test_plan: 1,
+  develop: 2,
+  verify: 3,
+  review: 4,
+};
+
+function makeId(prefix: string, nowMs: number): string {
+  const now = new Date(nowMs);
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  const stamp = [
+    now.getUTCFullYear(),
+    pad(now.getUTCMonth() + 1),
+    pad(now.getUTCDate()),
+    "-",
+    pad(now.getUTCHours()),
+    pad(now.getUTCMinutes()),
+    pad(now.getUTCSeconds()),
+  ].join("");
+  return `${prefix}-${stamp}-${randomUUID().slice(0, 8)}`;
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function makeRoleSnapshot(role: "designer" | "tester" | "developer" | "reviewer", timeoutMs: number) {
+  return {
+    role,
+    toolKind: "mock",
+    executionMode: "mock",
+    simulated: true,
+    connectionName: `offline-mock-${role}`,
+    provider: "mock",
+    protocol: "mock",
+    authType: "none",
+    billingMode: "not_applicable",
+    requestedModel: "mock-deterministic",
+    permissionMode: role === "developer" ? "acceptEdits" : "plan",
+    allowedTools: role === "developer" ? ["Read", "Edit"] : ["Read"],
+    timeoutMs,
+    allowRealExecution: false,
+    allowSendRepoContent: false,
+  };
+}
+
+export function buildV02CConfigSnapshot(params: {
+  readonly workspaceKey: string;
+  readonly evidenceDir: string;
+  readonly independencePolicy: IndependencePolicy;
+  readonly timeoutMs: number;
+  readonly baselineRef: string;
+  readonly scenario: V02CScenario;
+  readonly limits: V02CLimits;
+  readonly faults: V02CFaults;
+}): Readonly<Record<string, unknown>> {
+  return {
+    workflowMode: "four_role_v02c",
+    fixtureKind: "fictional_delivery_records",
+    simulated: true,
+    workspaceKey: params.workspaceKey,
+    evidenceDir: path.resolve(params.evidenceDir),
+    baselineRef: params.baselineRef,
+    independencePolicy: params.independencePolicy,
+    timeoutMs: params.timeoutMs,
+    v02c: {
+      scenario: params.scenario,
+      limits: params.limits,
+      faults: params.faults,
+    },
+    roles: {
+      designer: makeRoleSnapshot("designer", params.timeoutMs),
+      tester: makeRoleSnapshot("tester", params.timeoutMs),
+      developer: makeRoleSnapshot("developer", params.timeoutMs),
+      reviewer: makeRoleSnapshot("reviewer", params.timeoutMs),
+    },
+  };
+}
+
+function pickNextReadyNode(
+  nodes: readonly ExecutionNodeRecord[],
+  requirementVersion: number,
+): ExecutionNodeRecord | undefined {
+  return nodes
+    .filter((node) => node.requirementVersion === requirementVersion && node.status === "ready")
+    .sort((a, b) => {
+      const p = (NODE_PRIORITY[a.nodeType] ?? 99) - (NODE_PRIORITY[b.nodeType] ?? 99);
+      return p !== 0 ? p : a.createdAt.localeCompare(b.createdAt);
+    })[0];
+}
+
+function candidateSourceFor(scenario: V02CScenario, round: number): string {
+  if (scenario === "authority_violation") return CANDIDATE_AUTHORITY_VIOLATION_DELIVERY_FILTER_MJS;
+  if (scenario === "supplement_defect") {
+    return round === 1 ? CANDIDATE_SUBTLE_SET_FILTER_CLEAR_DEFECT_MJS : CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS;
+  }
+  if (scenario === "no_progress") return CANDIDATE_A_BUGGY_AC3_DELIVERY_FILTER_MJS;
+  if (scenario === "different_defects") {
+    if (round === 1) return CANDIDATE_A_BUGGY_AC3_DELIVERY_FILTER_MJS;
+    if (round === 2) return CANDIDATE_B_AC2_URL_PERSISTENCE_DEFECT_MJS;
+    return CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS;
+  }
+  if (
+    scenario === "supplement_correct" ||
+    scenario === "human_ambiguity" ||
+    scenario === "human_ambiguity_review" ||
+    scenario === "human_wait" ||
+    scenario === "environment_error" ||
+    scenario === "strict_independence" ||
+    scenario === "role_limit" ||
+    scenario === "stage_timeout" ||
+    scenario === "task_time_limit"
+  ) {
+    return CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS;
+  }
+  return round === 1 ? CANDIDATE_A_BUGGY_AC3_DELIVERY_FILTER_MJS : CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS;
+}
+
+async function readExpectedReworkHandoff(params: {
+  readonly store: SqliteStateStore;
+  readonly evidenceDir: string;
+  readonly taskId: string;
+  readonly requirementVersion: number;
+  readonly round: number;
+}): Promise<V02BMinimalFailureHandoff | null> {
+  if (params.round <= 1) return null;
+  const observations = params.store.listV02CFailureObservations(
+    params.taskId,
+    params.requirementVersion,
+  );
+  const prior = observations.filter((item) => item.developerRound === params.round - 1).at(-1);
+  if (prior === undefined) {
+    throw new Error(`Rework round ${String(params.round)} has no prior failure observation.`);
+  }
+  const priorCandidate = params.store.getCandidate(prior.candidateId);
+  if (priorCandidate === null) throw new Error(`Prior failed candidate ${prior.candidateId} is missing.`);
+  const evidence = params.store
+    .listEvidences(params.taskId)
+    .find(
+      (ev) =>
+        ev.valid &&
+        ev.evidenceType === "verification_report" &&
+        ev.nodeId === prior.verificationNodeId &&
+        ev.attemptId === prior.verificationAttemptId,
+    );
+  if (evidence === undefined) throw new Error("Prior failed verification report evidence is missing.");
+  const raw = await readFile(path.join(params.evidenceDir, evidence.filePath), "utf8");
+  const parsed = JSON.parse(raw) as unknown;
+  if (!isRecord(parsed)) throw new Error("Prior verification report is not an object.");
+  const checked = validateV02BMinimalFailureHandoff(
+    parsed["minimalFailureHandoff"],
+    priorCandidate,
+    prior.verificationPlanVersion,
+    evidence.filePath,
+  );
+  if (!checked.ok || checked.handoff === undefined) {
+    throw new Error(checked.ok ? "Minimal failure handoff is missing." : checked.reason);
+  }
+  return checked.handoff;
+}
+
+type PreparedReport = {
+  readonly report: V02BVerificationReport;
+  readonly reportRelPath: string;
+  readonly reportSha256: string;
+};
+
+async function runVerificationForScenario(params: {
+  readonly taskId: string;
+  readonly candidate: CandidateRecord;
+  readonly evidenceDir: string;
+  readonly node: ExecutionNodeRecord;
+  readonly attempt: ExecutionAttemptRecord;
+  readonly planArtifacts: {
+    readonly plan: V02BSealedTestPlan;
+    readonly planEvidence: { readonly filePath: string; readonly contentSha256: string };
+  };
+  readonly requirementDigest: string;
+  readonly baselineRef: string;
+  readonly criteriaIds: readonly string[];
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+  readonly transientFailureKind: V02CFaults["environmentFailureKind"] | null;
+  readonly verifierCancellationFault: V02CFaults["verifierCancellationFault"] | null;
+  readonly onUnconfirmedExit: (reason: string) => void;
+}): Promise<PreparedReport> {
+  const verifyId = makeId(`verify-v02c-r${String(params.node.round)}`, Date.now());
+  const injected = params.transientFailureKind !== null;
+  if (params.verifierCancellationFault !== null) {
+    const exitConfirmed = params.verifierCancellationFault === "cancelled_confirmed";
+    const startedAtMs = Date.now();
+    const finishedAtMs = startedAtMs + 1;
+    const summary = exitConfirmed
+      ? "Programmatic verifier was cancelled with confirmed child-process exit."
+      : "Programmatic verifier was cancelled, but child-process exit could not be confirmed.";
+    if (!exitConfirmed) params.onUnconfirmedExit(summary);
+    const reportRelPath = toRelativeEvidencePath(verifyId, "report.json");
+    const stdoutRelPath = toRelativeEvidencePath(verifyId, "verifier.stdout.log");
+    const stderrRelPath = toRelativeEvidencePath(verifyId, "verifier.stderr.log");
+    const report: V02BVerificationReport = {
+      schemaVersion: "v02b-verification-report.1",
+      executionMode: "programmatic",
+      verifierIsAgent: false,
+      simulatedSubject: true,
+      verifyId,
+      taskId: params.taskId,
+      requirementVersion: params.candidate.requirementVersion,
+      round: params.candidate.round,
+      candidateId: params.candidate.candidateId,
+      candidateDigest: params.candidate.candidateDigest,
+      diffSha256: params.candidate.diffSha256,
+      snapshotSha256: params.candidate.snapshotSha256,
+      developerRunId: params.candidate.sourceRunId,
+      nodeId: params.node.nodeId,
+      attemptId: params.attempt.attemptId,
+      verificationPlanVersion: params.planArtifacts.plan.verificationPlanVersion,
+      testPlanPath: params.planArtifacts.planEvidence.filePath,
+      testPlanSha256: params.planArtifacts.planEvidence.contentSha256,
+      casesSha256: params.planArtifacts.plan.casesSha256,
+      startedAt: new Date(startedAtMs).toISOString(),
+      finishedAt: new Date(finishedAtMs).toISOString(),
+      durationMs: 1,
+      status: "cancelled",
+      passed: false,
+      failureCode: "cancelled",
+      cleanReplayVerified: false,
+      protectedPathsUntouched: false,
+      totalTests: 0,
+      passedTests: 0,
+      failedTests: 0,
+      cases: [],
+      minimalFailureHandoff: null,
+      exitConfirmed,
+      exitCode: null,
+      signal: null,
+      summary,
+      sanitizedError: summary,
+      evidence: {
+        reportPath: reportRelPath,
+        stdoutPath: stdoutRelPath,
+        stderrPath: stderrRelPath,
+      },
+    };
+    const verifyDirAbs = path.join(params.evidenceDir, verifyId);
+    await mkdir(verifyDirAbs, { recursive: true });
+    await writeFile(path.join(params.evidenceDir, stdoutRelPath), "", "utf8");
+    await writeFile(path.join(params.evidenceDir, stderrRelPath), "", "utf8");
+    const text = `${JSON.stringify(report, null, 2)}\n`;
+    await writeFile(path.join(params.evidenceDir, reportRelPath), text, "utf8");
+    return { report, reportRelPath, reportSha256: sha256(text) };
+  }
+  const result = await runV02BProgrammaticVerification({
+    verifyId,
+    taskId: params.taskId,
+    candidate: params.candidate,
+    evidenceBaseDir: params.evidenceDir,
+    testPlanRelPath: params.planArtifacts.planEvidence.filePath,
+    expectedPlanSha256: params.planArtifacts.planEvidence.contentSha256,
+    nodeId: params.node.nodeId,
+    attemptId: params.attempt.attemptId,
+    expectedPlanVersion: params.planArtifacts.plan.verificationPlanVersion,
+    expectedRequirementDigest: params.requirementDigest,
+    expectedBaselineRef: params.baselineRef,
+    expectedCriteriaIds: params.criteriaIds,
+    timeoutMs: params.timeoutMs,
+    signal: params.signal,
+    onUnconfirmedExit: params.onUnconfirmedExit,
+    simulateVerifierError: injected,
+  });
+  if (!injected || params.transientFailureKind === "environment_error") {
+    return {
+      report: result.report,
+      reportRelPath: result.reportRelPath,
+      reportSha256: result.reportSha256,
+    };
+  }
+  const mappedCode = params.transientFailureKind === "permission_denied" ? "permission_denied" : "executable_not_found";
+  const summary =
+    params.transientFailureKind === "permission_denied"
+      ? "Programmatic verifier was denied execute permission; no business defect was inferred."
+      : "Programmatic verifier tool was missing (ENOENT); no business defect was inferred.";
+  const rewritten: V02BVerificationReport = {
+    ...result.report,
+    failureCode: mappedCode,
+    summary,
+    sanitizedError: summary,
+  };
+  const abs = path.join(params.evidenceDir, result.reportRelPath);
+  const text = `${JSON.stringify(rewritten, null, 2)}\n`;
+  await writeFile(abs, text, "utf8");
+  return { report: rewritten, reportRelPath: result.reportRelPath, reportSha256: sha256(text) };
+}
+
+export async function runV02CFourRoleTask(options: V02CRunOptions = {}): Promise<V02CRunResult> {
+  return runV02CInternal(options);
+}
+
+export async function resumeV02CFourRoleTask(options: V02CRunOptions): Promise<V02CRunResult> {
+  return runV02CInternal({ ...options, resumeOnly: true });
+}
+
+async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> {
+  const clockProfile =
+    options.clock === undefined
+      ? resolveV02CScenarioProfile({
+          scenario: options.scenario ?? "normal",
+          ...(options.limits !== undefined ? { limits: options.limits } : {}),
+          ...(options.faults !== undefined ? { faults: options.faults } : {}),
+        })
+      : null;
+  const syntheticClock =
+    options.clock === undefined &&
+    clockProfile !== null &&
+    clockProfile.ok &&
+    clockProfile.faults.stageDurationsMs !== undefined;
+  const clock: V02CClock = options.clock ?? (syntheticClock ? createManualV02CClock(Date.now()) : SYSTEM_CLOCK);
+  const startedAtMs = clock.now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const collabId = makeId("v02c", startedAtMs);
+  const evidenceBaseDir = path.resolve(options.evidenceBaseDir ?? getDefaultEvidenceBaseDir());
+  const stateDbPath = path.resolve(options.stateDbPath ?? getDefaultStateDbPath(evidenceBaseDir));
+
+  if (options.resumeOnly === true) {
+    const requestedTaskId = options.taskId?.trim() ?? "";
+    if (!requestedTaskId) throw new Error("Task resume requires a non-empty taskId.");
+    if (!existsSync(stateDbPath)) {
+      throw new Error(`Task not found: ${requestedTaskId} (state DB does not exist at ${stateDbPath}).`);
+    }
+    const probe = new SqliteStateStore({ dbPath: stateDbPath });
+    try {
+      if (probe.getTask(requestedTaskId) === null) throw new Error(`Task not found: ${requestedTaskId}`);
+    } finally {
+      probe.close();
+    }
+  }
+
+  if (options.resumeOnly !== true) await mkdir(evidenceBaseDir, { recursive: true });
+  const store = new SqliteStateStore({ dbPath: stateDbPath });
+  let orchestrator = new V02COrchestrator(store, evidenceBaseDir, { now: () => clock.now() });
+  let activeTaskId = options.taskId ?? `task-v02c-${collabId.slice("v02c-".length)}`;
+  let reportEvidenceBaseDir = evidenceBaseDir;
+  let effectiveWorkspaceKey = options.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
+  let effectiveTimeoutMs = options.timeoutMs ?? 15_000;
+  let effectiveIndependencePolicy: IndependencePolicy =
+    options.scenario === "strict_independence"
+      ? "strict_cross_model"
+      : (options.independencePolicy ?? "independent_session");
+  let effectiveScenario: V02CScenario = options.scenario ?? "normal";
+  let effectiveFaults: V02CFaults = options.faults ?? {};
+  let workspaceLeaseToken: string | null = null;
+  let taskPersisted = false;
+  let resumed = false;
+  let unconfirmedExitOccurred = false;
+  let pendingUnconfirmedVerifierReason: string | null = null;
+  let stagesExecuted = 0;
+  const executionAbort = new AbortController();
+  const onCallerAbort = (): void => {
+    if (!executionAbort.signal.aborted) executionAbort.abort(options.signal?.reason ?? new Error("Cancelled by caller."));
+  };
+  if (options.signal?.aborted) onCallerAbort();
+  else options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const cancelPollTimer = setInterval(() => {
+    if (!taskPersisted || executionAbort.signal.aborted) return;
+    try {
+      const latest = store.getTask(activeTaskId);
+      if (latest !== null && (latest.status === "cancelling" || latest.status === "cancelled")) {
+        executionAbort.abort(new Error(latest.statusReason ?? "Task cancellation requested via state store."));
+      }
+    } catch {
+      // Ignore transient SQLite contention during cancellation observation.
+    }
+  }, 20);
+  cancelPollTimer.unref();
+
+  const finalizeReport = async (params: {
+    readonly status: V02CRunStatus;
+    readonly deliveryEligible: boolean;
+    readonly failureCode: string | null;
+    readonly stopReason: string;
+    readonly orchestratorDecision: string;
+    readonly sanitizedError?: string | null;
+    readonly writeReport: boolean;
+    readonly preserveTaskReportPointer?: boolean;
+  }): Promise<V02CRunResult> => {
+    const finishedAt = new Date(clock.now()).toISOString();
+    const taskSnap = taskPersisted ? store.getTask(activeTaskId) : null;
+    const evidences = taskPersisted ? store.listEvidences(activeTaskId) : [];
+    const currentReqVersion = taskSnap?.currentRequirementVersion ?? 1;
+    const traces: readonly V02CCandidateTrace[] = taskPersisted ? orchestrator.getCandidateTraces(activeTaskId) : [];
+    const finalTrace = traces.at(-1) ?? null;
+    const planArtifacts = taskPersisted ? orchestrator.latestPlanArtifacts(activeTaskId, currentReqVersion) : null;
+    const designEv = sortEvidenceByExecutionOrder(
+      store,
+      evidences.filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "design_report" &&
+          ev.requirementVersion === currentReqVersion,
+      ),
+    ).at(-1);
+    const reviewEv = sortEvidenceByExecutionOrder(
+      store,
+      evidences.filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "review_report" &&
+          ev.requirementVersion === currentReqVersion &&
+          (planArtifacts === null ||
+            ev.verificationPlanVersion === planArtifacts.plan.verificationPlanVersion) &&
+          (finalTrace === null || ev.candidateId === finalTrace.candidateId),
+      ),
+    ).at(-1);
+    let independence: CrossModelIndependenceReport | null = null;
+    let criteriaResults: Array<V02CFourRoleReport["criteriaResults"][number]> = [];
+    if (reviewEv !== undefined) {
+      try {
+        const parsed = JSON.parse(await readFile(path.join(reportEvidenceBaseDir, reviewEv.filePath), "utf8")) as unknown;
+        if (isRecord(parsed)) {
+          if (isRecord(parsed["independence"]) && isCrossModelIndependenceReport(parsed["independence"])) {
+            independence = parsed["independence"];
+          }
+          if (Array.isArray(parsed["criteriaResults"])) {
+            criteriaResults = [];
+            for (const item of parsed["criteriaResults"]) {
+              if (
+                isRecord(item) &&
+                typeof item["id"] === "string" &&
+                (item["status"] === "pass" || item["status"] === "fail" || item["status"] === "insufficient_evidence") &&
+                typeof item["evidence"] === "string"
+              ) {
+                criteriaResults.push({ id: item["id"], status: item["status"], evidence: item["evidence"] });
+              }
+            }
+          }
+        }
+      } catch {
+        // Corrupt optional display evidence is reflected through diagnostics/stop reason; authorization revalidates.
+      }
+    }
+    const decisions: readonly V02CDecisionRecord[] = taskPersisted
+      ? params.status === "waiting_decision"
+        ? orchestrator.refreshDecisions(activeTaskId)
+        : store.listV02CDecisions(activeTaskId)
+      : [];
+    const pendingDecision = decisions.find((item) => item.status === "pending") ?? null;
+    const disagreements = taskPersisted ? store.listV02CDisagreements(activeTaskId) : [];
+    const planRevisions = taskPersisted ? store.listV02CPlanRevisions(activeTaskId) : [];
+    const observations = taskPersisted ? store.listV02CFailureObservations(activeTaskId) : [];
+    const initialLimitRes = resolveV02CLimits(options.limits);
+    const initialLimits: V02CLimits = initialLimitRes.ok
+      ? initialLimitRes.limits
+      : { ...V02C_LIMIT_CEILINGS };
+    const fallbackUsage: V02CUsageSummary = {
+          roleStarts: 0,
+          roleStartsByRole: { designer: 0, developer: 0, tester: 0, reviewer: 0, verifier: 0 },
+          developerReworkRounds: 0,
+          programmaticVerifications: 0,
+          safeRetryAttempts: 0,
+          modelApiRequests: 0,
+          elapsedExecutionMs: 0,
+          costUsd: null,
+          costBasis: "unknown",
+          costNote: "Offline mock/programmatic runs expose no verified monetary usage; cost is unknown and is never reported as zero.",
+          limits: initialLimits,
+          remaining: { taskExecutionMs: 0, reworkRounds: 0, roleStarts: 0, safeRetries: 0 },
+        };
+    const usage: V02CUsageSummary = taskPersisted ? orchestrator.getUsage(activeTaskId) : fallbackUsage;
+    const finalAuthorization = finalTrace?.authorization ?? null;
+    const effectiveDelivery = params.deliveryEligible && finalAuthorization?.authorized === true;
+    const reportRelPath = toRelativeEvidencePath(collabId, "report.json");
+    const hardChecks: readonly V02CHardCheckResult[] =
+      taskPersisted && finalTrace !== null
+        ? orchestrator.getHardChecksForCandidate(activeTaskId, finalTrace.candidateId)
+        : [];
+    const report: V02CFourRoleReport = {
+      schemaVersion: "v02c-four-role-report.1",
+      workflowMode: "four_role_v02c",
+      collabId,
+      taskId: activeTaskId,
+      simulated: true,
+      executionMode: "mock",
+      verifierIsAgent: false,
+      scenario: effectiveScenario,
+      stateDbPath,
+      evidenceDir: reportEvidenceBaseDir,
+      status: effectiveDelivery ? "passed" : params.status,
+      taskStatus: taskSnap?.status ?? (params.status === "passed" ? "ready_for_delivery" : "failed"),
+      deliveryEligible: effectiveDelivery,
+      failureCode: effectiveDelivery ? null : params.failureCode,
+      stopReason: redactText(params.stopReason),
+      startedAt,
+      finishedAt,
+      durationMs: Math.max(0, clock.now() - startedAtMs),
+      requestedIndependencePolicy: effectiveIndependencePolicy,
+      independence,
+      requirementVersion: currentReqVersion,
+      baselineRef: taskSnap?.baselineRef ?? computeDeliveryRecordsBaselineRef(),
+      designReportPath: designEv?.filePath ?? null,
+      testPlanPath: planArtifacts?.planEvidence.filePath ?? null,
+      verificationPlanVersion: planArtifacts?.plan.verificationPlanVersion ?? null,
+      candidates: traces,
+      reworkHandoff: await resolveInitialReworkHandoff(store, reportEvidenceBaseDir, activeTaskId, currentReqVersion),
+      finalCandidateId: finalTrace?.candidateId ?? null,
+      finalAuthorization,
+      criteriaResults,
+      hardChecks,
+      disagreements,
+      decisions,
+      pendingDecisionId: pendingDecision?.decisionId ?? null,
+      planRevisions,
+      supplementRecords: planRevisions
+        .filter((item) => item.revision > 1)
+        .map((item) => ({
+          verificationPlanVersion: item.verificationPlanVersion,
+          previousPlanVersion: item.previousPlanVersion,
+          reason: item.changeReason,
+          preservedCaseCount: item.caseIds.length - item.addedCaseIds.length,
+          addedCaseIds: item.addedCaseIds,
+        })),
+      failureObservations: observations,
+      developerReworkRounds: usage.developerReworkRounds,
+      usage,
+      progressQueryCount: 0,
+      orchestratorDecision: redactText(params.orchestratorDecision),
+      sanitizedError: params.sanitizedError === undefined || params.sanitizedError === null ? null : redactText(params.sanitizedError),
+      reportPath: reportRelPath,
+    };
+    if (params.writeReport) {
+      const dir = path.join(reportEvidenceBaseDir, collabId);
+      await mkdir(dir, { recursive: true });
+      const abs = path.join(dir, "report.json");
+      await writeFile(abs, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+      const existingTaskCollabId = taskSnap?.collabId ?? null;
+      let previousReportWasAuthorizedSuccess = false;
+      if (!params.preserveTaskReportPointer && resumed && existingTaskCollabId !== null && !report.deliveryEligible) {
+        try {
+          const previousReport = await readV02CReport(existingTaskCollabId, reportEvidenceBaseDir);
+          previousReportWasAuthorizedSuccess =
+            previousReport.taskId === activeTaskId &&
+            previousReport.status === "passed" &&
+            previousReport.deliveryEligible === true &&
+            previousReport.finalAuthorization?.authorized === true;
+        } catch {
+          previousReportWasAuthorizedSuccess = false;
+        }
+      }
+      if (taskPersisted && params.preserveTaskReportPointer !== true) {
+        const sha = computeFileSha256Sync(abs);
+        if (sha !== null) {
+          try {
+            orchestrator.getBaseOrchestrator().recordTaskEvidence(activeTaskId, {
+              evidenceType: "collab_report",
+              filePath: reportRelPath,
+              contentSha256: sha,
+              summary: {
+                collabId,
+                workflowMode: "four_role_v02c",
+                simulated: true,
+                status: report.status,
+                deliveryEligible: report.deliveryEligible,
+                failureCode: report.failureCode,
+              },
+            });
+            if (!previousReportWasAuthorizedSuccess) {
+              orchestrator.getBaseOrchestrator().setTaskCollabId(activeTaskId, collabId);
+            }
+          } catch {
+            // Final report persistence is best-effort if task is already terminal or integrity is under inspection.
+          }
+        }
+      }
+    }
+    return {
+      taskId: activeTaskId,
+      stateDbPath,
+      evidenceDir: reportEvidenceBaseDir,
+      paused: params.status === "waiting_decision",
+      waitingForDecision: params.status === "waiting_decision",
+      resumed,
+      report: params.writeReport ? report : null,
+      detail: taskPersisted ? orchestrator.getBaseOrchestrator().getTaskDetail(activeTaskId) : null,
+    };
+  };
+
+  const finalizeCancellation = async (reason: string): Promise<V02CRunResult> => {
+    const cancellation = orchestrator.cancelTask(activeTaskId, reason, workspaceLeaseToken);
+    if (cancellation.cancelled && cancellation.cancellationState === "cancelled") {
+      return await finalizeReport({
+        status: "cancelled",
+        deliveryEligible: false,
+        failureCode: "cancelled",
+        stopReason: "cancellation_confirmed",
+        orchestratorDecision: `Cancellation confirmed; no further role, verifier, evidence commit, or authorization may proceed. ${reason}`,
+        writeReport: true,
+      });
+    }
+    if (cancellation.cancellationState === "cancelling") {
+      return await finalizeReport({
+        status: "blocked",
+        deliveryEligible: false,
+        failureCode: "cancelling",
+        stopReason: "cancellation_pending_exit_confirmation",
+        orchestratorDecision: `Cancellation requested, but the active writer has not yet confirmed exit. ${cancellation.reason}`,
+        writeReport: true,
+        preserveTaskReportPointer: true,
+      });
+    }
+    if (cancellation.cancellationState === "needs_inspection") {
+      unconfirmedExitOccurred = true;
+      return await finalizeReport({
+        status: "blocked",
+        deliveryEligible: false,
+        failureCode: "writer_blocked_unconfirmed_exit",
+        stopReason: "cancellation_unconfirmed_exit",
+        orchestratorDecision: `Cancellation could not confirm exit; task requires inspection and lease remains blocked. ${cancellation.reason}`,
+        writeReport: true,
+        preserveTaskReportPointer: true,
+      });
+    }
+    return await finalizeReport({
+      status: "cancelled",
+      deliveryEligible: false,
+      failureCode: "cancelled",
+      stopReason: "cancellation_confirmed",
+      orchestratorDecision: `Cancellation confirmed: ${reason}`,
+      writeReport: true,
+    });
+  };
+
+  try {
+    const existing = options.taskId !== undefined ? store.getTask(options.taskId) : null;
+    if (options.resumeOnly === true && existing === null) {
+      throw new Error(`Task not found: ${options.taskId ?? ""}`);
+    }
+    if (existing !== null) {
+      resumed = true;
+      taskPersisted = true;
+      activeTaskId = existing.taskId;
+      reportEvidenceBaseDir = path.resolve(existing.evidenceDir);
+      orchestrator = new V02COrchestrator(store, reportEvidenceBaseDir, { now: () => clock.now() });
+      if (existing.workflowMode !== "four_role_v02c") {
+        return await finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode: "preflight_failed",
+          stopReason: `Task workflowMode=${existing.workflowMode}, expected four_role_v02c.`,
+          orchestratorDecision: "Resume configuration rejected before dispatch.",
+          writeReport: false,
+        });
+      }
+      const rawV02c = existing.configSnapshot["v02c"];
+      if (!isRecord(rawV02c)) {
+        return await finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode: "config_snapshot_mismatch",
+          stopReason: "Persisted task lacks v02c scenario/limit snapshot.",
+          orchestratorDecision: "Resume configuration rejected before dispatch.",
+          writeReport: false,
+        });
+      }
+      const persistedScenario = rawV02c["scenario"];
+      if (
+        typeof persistedScenario !== "string" ||
+        !(V02C_SCENARIOS as readonly string[]).includes(persistedScenario)
+      ) {
+        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "config_snapshot_mismatch", stopReason: "Persisted scenario is invalid.", orchestratorDecision: "Resume rejected.", writeReport: false });
+      }
+      effectiveScenario = persistedScenario as V02CScenario;
+      const resumeConfigConflict = async (reason: string): Promise<V02CRunResult> =>
+        finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode: "config_snapshot_mismatch",
+          stopReason: reason,
+          orchestratorDecision: "Resume configuration rejected before any role, verifier, quota deduction, or state transition.",
+          writeReport: true,
+          preserveTaskReportPointer: true,
+        });
+      const shouldCheckEvidenceDir =
+        options.evidenceBaseDirExplicit === true ||
+        (options.evidenceBaseDirExplicit === undefined && options.evidenceBaseDir !== undefined);
+      if (shouldCheckEvidenceDir && path.resolve(existing.evidenceDir) !== path.resolve(evidenceBaseDir)) {
+        return await resumeConfigConflict(
+          `Resume evidenceDir (${path.resolve(evidenceBaseDir)}) conflicts with persisted task evidenceDir (${path.resolve(existing.evidenceDir)}).`,
+        );
+      }
+      if (
+        options.workspaceKey !== undefined &&
+        (options.workspaceKeyExplicit === true || options.workspaceKey !== DEFAULT_WORKSPACE_KEY) &&
+        options.workspaceKey !== existing.workspaceKey
+      ) {
+        return await resumeConfigConflict(
+          `Resume workspaceKey (${options.workspaceKey}) conflicts with persisted task workspaceKey (${existing.workspaceKey}).`,
+        );
+      }
+      const persistedIndependenceCandidate = existing.configSnapshot["independencePolicy"];
+      const persistedIndependencePolicy = isIndependencePolicy(persistedIndependenceCandidate)
+        ? persistedIndependenceCandidate
+        : null;
+      if (persistedIndependencePolicy === null) {
+        return await resumeConfigConflict("Persisted task has no valid independencePolicy snapshot.");
+      }
+      if (
+        options.independencePolicy !== undefined &&
+        options.independencePolicy !== persistedIndependencePolicy
+      ) {
+        return await resumeConfigConflict(
+          `Resume independencePolicy (${options.independencePolicy}) conflicts with persisted task independencePolicy (${persistedIndependencePolicy}); resume may not silently upgrade or downgrade policy.`,
+        );
+      }
+      const persistedTimeout = existing.configSnapshot["timeoutMs"];
+      if (typeof persistedTimeout !== "number" || !Number.isFinite(persistedTimeout) || persistedTimeout <= 0) {
+        return await resumeConfigConflict("Persisted task has no valid timeoutMs snapshot.");
+      }
+      if (options.timeoutMs !== undefined && options.timeoutMs !== persistedTimeout) {
+        return await resumeConfigConflict(
+          `Resume timeoutMs (${String(options.timeoutMs)}) conflicts with persisted task timeoutMs (${String(persistedTimeout)}).`,
+        );
+      }
+      const persistedRequirement = store.getRequirementVersion(existing.taskId, existing.currentRequirementVersion);
+      if (persistedRequirement === null) {
+        return await resumeConfigConflict("Persisted current requirement version is missing.");
+      }
+      if (
+        options.requirement !== undefined &&
+        options.requirement.trim() !== persistedRequirement.rawRequirement.trim()
+      ) {
+        return await resumeConfigConflict(
+          `Resume requirement conflicts with persisted task requirement v${String(existing.currentRequirementVersion)}; requirement changes require an explicit local decision.`,
+        );
+      }
+      const policy = orchestrator.getPolicy(activeTaskId);
+      const persistedLimits: V02CLimits = {
+        maxStageMs: policy.maxStageMs,
+        maxTaskMs: policy.maxTaskMs,
+        maxReworkRounds: policy.maxReworkRounds,
+        maxRoleStarts: policy.maxRoleStarts,
+        maxSafeRetries: policy.maxSafeRetries,
+        decisionTtlMs: policy.decisionTtlMs,
+      };
+      if (options.limits !== undefined) {
+        const merged = resolveV02CLimits({ ...persistedLimits, ...options.limits });
+        if (!merged.ok || JSON.stringify(merged.limits) !== JSON.stringify(persistedLimits)) {
+          return await resumeConfigConflict("Resume limit overrides conflict with the persisted task policy; limits are frozen per task.");
+        }
+      }
+      if (options.scenario !== undefined && options.scenario !== effectiveScenario) {
+        return await resumeConfigConflict(`Resume scenario ${options.scenario} conflicts with persisted ${effectiveScenario}.`);
+      }
+      effectiveIndependencePolicy = persistedIndependencePolicy;
+      effectiveTimeoutMs = persistedTimeout;
+      effectiveWorkspaceKey = existing.workspaceKey;
+      const persistedFaults = parsePersistedV02CFaults(rawV02c["faults"] ?? {});
+      if (persistedFaults === null) {
+        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "config_snapshot_mismatch", stopReason: "Persisted V02-C fault profile is malformed.", orchestratorDecision: "Resume rejected before dispatch.", writeReport: false });
+      }
+      effectiveFaults = persistedFaults;
+      await mkdir(reportEvidenceBaseDir, { recursive: true });
+    } else {
+      const fixed = validateV02BFixedRequirement(options.requirement ?? V02B_DEFAULT_RAW_REQUIREMENT);
+      if (!fixed.ok) {
+        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "preflight_failed", stopReason: fixed.reason, orchestratorDecision: "Blocked before task creation.", writeReport: false });
+      }
+      try {
+        rejectRealRepositoryPath(options.repoPath);
+      } catch (repoErr: unknown) {
+        const msg = sanitizeThrownError(repoErr).message;
+        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "real_repo_rejected", stopReason: msg, orchestratorDecision: "Blocked before task creation.", writeReport: false });
+      }
+      const profileRes = resolveV02CScenarioProfile({
+        scenario: effectiveScenario,
+        ...(options.limits !== undefined ? { limits: options.limits } : {}),
+        ...(options.faults !== undefined ? { faults: options.faults } : {}),
+      });
+      if (!profileRes.ok) {
+        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "preflight_failed", stopReason: profileRes.reason, orchestratorDecision: "Invalid V02-C scenario/limit profile.", writeReport: true });
+      }
+      effectiveFaults = profileRes.faults;
+      const baselineRef = computeDeliveryRecordsBaselineRef();
+      const configSnapshot = buildV02CConfigSnapshot({
+        workspaceKey: effectiveWorkspaceKey,
+        evidenceDir: evidenceBaseDir,
+        independencePolicy: effectiveIndependencePolicy,
+        timeoutMs: effectiveTimeoutMs,
+        baselineRef,
+        scenario: effectiveScenario,
+        limits: profileRes.limits,
+        faults: effectiveFaults,
+      });
+      const created = orchestrator.createTask({
+        taskId: activeTaskId,
+        workspaceKey: effectiveWorkspaceKey,
+        baselineRef,
+        rawRequirement: options.requirement ?? V02B_DEFAULT_RAW_REQUIREMENT,
+        configSnapshot,
+        evidenceDir: evidenceBaseDir,
+        limits: profileRes.limits,
+      });
+      activeTaskId = created.task.taskId;
+      taskPersisted = true;
+    }
+
+    if (executionAbort.signal.aborted) {
+      return await finalizeCancellation(
+        executionAbort.signal.reason instanceof Error
+          ? executionAbort.signal.reason.message
+          : "Cancellation requested before dispatch.",
+      );
+    }
+
+    if (resumed) {
+      try {
+        rejectRealRepositoryPath(options.repoPath);
+      } catch (repoErr: unknown) {
+        const msg = sanitizeThrownError(repoErr).message;
+        return await finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode: "real_repo_rejected",
+          stopReason: msg,
+          orchestratorDecision: "Resume rejected real repository path before dispatch.",
+          writeReport: true,
+          preserveTaskReportPointer: true,
+        });
+      }
+      const existingAfterValidation = store.getTask(activeTaskId);
+      if (existingAfterValidation?.status === "cancelled") {
+        const cancellationReports = store
+          .listEvidences(activeTaskId)
+          .filter(
+            (evidence) =>
+              evidence.valid &&
+              evidence.evidenceType === "collab_report" &&
+              evidence.summary["status"] === "cancelled" &&
+              evidence.summary["failureCode"] === "cancelled",
+          )
+          .sort(
+            (left, right) =>
+              right.createdAt.localeCompare(left.createdAt) ||
+              right.evidenceId.localeCompare(left.evidenceId),
+          );
+        for (const evidence of cancellationReports) {
+          try {
+            const reusable = await readV02CReport(
+              evidence.filePath,
+              reportEvidenceBaseDir,
+              evidence.contentSha256,
+            );
+            if (
+              reusable.taskId === activeTaskId &&
+              reusable.status === "cancelled" &&
+              reusable.taskStatus === "cancelled" &&
+              reusable.failureCode === "cancelled" &&
+              reusable.deliveryEligible === false &&
+              reusable.finalAuthorization?.authorized !== true &&
+              reusable.collabId === evidence.summary["collabId"] &&
+              reusable.reportPath === evidence.filePath
+            ) {
+              return {
+                taskId: activeTaskId,
+                stateDbPath,
+                evidenceDir: reportEvidenceBaseDir,
+                paused: false,
+                waitingForDecision: false,
+                resumed: true,
+                report: reusable,
+                detail: orchestrator.getBaseOrchestrator().getTaskDetail(activeTaskId),
+              };
+            }
+          } catch {
+            // Missing/invalid cancellation evidence is ignored and never treated as authorization.
+          }
+        }
+      }
+      // Cancelled tasks may only reuse the ledger-bound reports checked above.
+      const terminalStatuses: readonly string[] = [
+        "ready_for_delivery",
+        "completed",
+        "blocked",
+        "failed",
+      ];
+      if (
+        existingAfterValidation !== null &&
+        existingAfterValidation.collabId !== null &&
+        terminalStatuses.includes(existingAfterValidation.status)
+      ) {
+        try {
+          const existingReport = await readV02CReport(
+            existingAfterValidation.collabId,
+            reportEvidenceBaseDir,
+          );
+          const expectedReportPath = toRelativeEvidencePath(
+            existingAfterValidation.collabId,
+            "report.json",
+          );
+          const reportBindingValid =
+            existingReport.taskId === activeTaskId &&
+            existingReport.collabId === existingAfterValidation.collabId &&
+            existingReport.reportPath === expectedReportPath &&
+            existingReport.taskStatus === existingAfterValidation.status &&
+            existingReport.status !== "waiting_decision";
+          const reportClaimsSuccess =
+            existingReport.status === "passed" || existingReport.deliveryEligible;
+          let canReturnHistoricalReport = false;
+          if (reportBindingValid && reportClaimsSuccess) {
+            const terminalSuccess =
+              existingAfterValidation.status === "ready_for_delivery" ||
+              existingAfterValidation.status === "completed";
+            const finalTrace = existingReport.candidates.find(
+              (item) => item.candidateId === existingReport.finalCandidateId,
+            );
+            const inspection = orchestrator.inspectRecovery(activeTaskId);
+            const recomputed = finalTrace !== undefined
+              ? orchestrator.verifyCandidateAuthorization(activeTaskId, finalTrace.candidateId)
+              : null;
+            const sameEvidenceIds = (left: readonly string[], right: readonly string[]): boolean => {
+              const a = [...new Set(left)].sort();
+              const b = [...new Set(right)].sort();
+              return a.length === b.length && a.every((item, index) => item === b[index]);
+            };
+            canReturnHistoricalReport =
+              terminalSuccess &&
+              existingReport.status === "passed" &&
+              existingReport.deliveryEligible === true &&
+              existingReport.finalAuthorization?.authorized === true &&
+              finalTrace !== undefined &&
+              finalTrace.authorization.authorized === true &&
+              recomputed !== null &&
+              recomputed.authorized === true &&
+              sameEvidenceIds(existingReport.finalAuthorization.matchedEvidenceIds, recomputed.matchedEvidenceIds) &&
+              sameEvidenceIds(finalTrace.authorization.matchedEvidenceIds, recomputed.matchedEvidenceIds) &&
+              existingReport.finalAuthorization.taskId === activeTaskId &&
+              existingReport.finalAuthorization.candidateId === recomputed.candidateId &&
+              existingReport.finalAuthorization.candidateDigest === recomputed.candidateDigest &&
+              existingReport.finalAuthorization.requirementVersion === recomputed.requirementVersion &&
+              existingReport.finalAuthorization.verificationPlanVersion === recomputed.verificationPlanVersion &&
+              existingReport.requestedIndependencePolicy === effectiveIndependencePolicy &&
+              inspection.verdict === "already_terminal" &&
+              inspection.blockers.length === 0 &&
+              inspection.evidenceFailures.length === 0;
+          } else if (reportBindingValid && !reportClaimsSuccess) {
+            const inspection = orchestrator.inspectRecovery(activeTaskId);
+            const noCandidateClaimsAuthorization = existingReport.candidates.every(
+              (item) => item.authorization.authorized === false,
+            );
+            canReturnHistoricalReport =
+              inspection.evidenceFailures.length === 0 &&
+              inspection.verdict !== "needs_inspection" &&
+              existingAfterValidation.failureCode === existingReport.failureCode &&
+              noCandidateClaimsAuthorization;
+          }
+          if (canReturnHistoricalReport) {
+            return {
+              taskId: activeTaskId,
+              stateDbPath,
+              evidenceDir: reportEvidenceBaseDir,
+              paused: false,
+              waitingForDecision: false,
+              resumed: true,
+              report: existingReport,
+              detail: orchestrator.getBaseOrchestrator().getTaskDetail(activeTaskId),
+            };
+          }
+        } catch {
+          // Invalid terminal report is never replaced here; recovery below will emit a preserved diagnostic.
+        }
+      }
+      const recovery = orchestrator.inspectRecovery(activeTaskId);
+      if (recovery.verdict === "waiting_decision") {
+        const activePending = store
+          .listV02CDecisions(activeTaskId)
+          .some((item) => item.status === "pending");
+        return await finalizeReport({
+          status: activePending ? "waiting_decision" : "blocked",
+          deliveryEligible: false,
+          failureCode: recovery.failureCodes[0] ?? "decision_pending",
+          stopReason: recovery.summary,
+          orchestratorDecision: activePending
+            ? "Waiting for local human adjudication; resumed invocation did not acquire a compute lease or query any model."
+            : "Decision expired without automatic approval; task remains waiting for an explicit fresh decision or cancellation.",
+          writeReport: true,
+        });
+      }
+      if (!recovery.canResume) {
+        const cancelledRecovery =
+          recovery.verdict === "cancelled" || recovery.taskStatus === "cancelled";
+        return await finalizeReport({
+          status: recovery.taskStatus === "failed" ? "failed" : recovery.taskStatus === "cancelled" ? "cancelled" : "blocked",
+          deliveryEligible: false,
+          failureCode: cancelledRecovery
+            ? "cancelled"
+            : (recovery.failureCodes[0] ?? "preflight_failed"),
+          stopReason: recovery.summary,
+          orchestratorDecision: cancelledRecovery
+            ? `Task cancellation confirmed and preserved: ${recovery.summary}`
+            : `Resume refused by recovery audit (${recovery.verdict}).`,
+          writeReport: true,
+        });
+      }
+    }
+
+    const leaseRes = orchestrator.acquireWorkspaceLease({
+      workspaceKey: effectiveWorkspaceKey,
+      taskId: activeTaskId,
+      reason: `Task ${activeTaskId} holds single-writer V02-C orchestration lease.`,
+    });
+    if (!leaseRes.acquired) {
+      return await finalizeReport({
+        status: "blocked",
+        deliveryEligible: false,
+        failureCode: leaseRes.failureCode,
+        stopReason: leaseRes.reason,
+        orchestratorDecision: "Blocked by workspace single-writer lease before any role dispatch.",
+        writeReport: true,
+      });
+    }
+    workspaceLeaseToken = leaseRes.lease.leaseToken;
+
+    const consumeOrTimeout = async (params: {
+      readonly node: ExecutionNodeRecord;
+      readonly attempt: ExecutionAttemptRecord;
+      readonly startedClockMs: number;
+      readonly plannedMs: number | null;
+      readonly availableMs: number;
+      readonly verifyAlreadyExecuted?: boolean;
+    }): Promise<
+      | { readonly timedOut: true; readonly result: V02CRunResult }
+      | { readonly timedOut: false; readonly elapsedMs: number }
+    > => {
+      if (params.plannedMs !== null && params.plannedMs > params.availableMs) {
+        const consumed = params.availableMs;
+        if (clock.advance !== undefined) clock.advance(consumed);
+        const policy = orchestrator.getPolicy(activeTaskId);
+        const code = params.availableMs === policy.maxStageMs ? "stage_timeout" : "task_time_limit";
+        const unconfirmed = effectiveFaults.unconfirmedTimeout === true;
+        const reason = unconfirmed
+          ? `Simulated ${params.node.nodeType} timeout could not confirm child-process exit; writer lease stays blocked for inspection.`
+          : code === "stage_timeout"
+            ? `Node ${params.node.nodeKey} exceeded the single-stage execution limit of ${String(policy.maxStageMs)}ms and was terminated with confirmed exit.`
+            : `Task cumulative execution limit of ${String(policy.maxTaskMs)}ms was exhausted while executing ${params.node.nodeKey}; stage was terminated with confirmed exit.`;
+        orchestrator.abortAttempt({
+          taskId: activeTaskId,
+          nodeId: params.node.nodeId,
+          attemptId: params.attempt.attemptId,
+          leaseToken: params.attempt.leaseToken,
+          outcome: unconfirmed ? "unconfirmed_exit" : "timed_out",
+          failureCode: unconfirmed ? "exit_unconfirmed" : code,
+          errorSummary: reason,
+          resultSummary: reason,
+          exitConfirmed: !unconfirmed,
+          artifactSealed: false,
+          elapsedMs: consumed,
+        });
+        if (unconfirmed) {
+          unconfirmedExitOccurred = true;
+          const result = await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "exit_unconfirmed",
+            stopReason: reason,
+            orchestratorDecision: "Timeout termination was not confirmed; task moved to needs_inspection and the workspace lease remains blocked.",
+            writeReport: true,
+          });
+          return { timedOut: true, result };
+        }
+        orchestrator.markStopped(activeTaskId, "failed", reason, code);
+        const result = await finalizeReport({
+          status: "timed_out",
+          deliveryEligible: false,
+          failureCode: code,
+          stopReason: code === "stage_timeout" ? "stage_execution_limit_exceeded" : "task_execution_time_exhausted",
+          orchestratorDecision: reason,
+          writeReport: true,
+        });
+        return { timedOut: true, result };
+      }
+      if (params.plannedMs !== null) {
+        if (clock.advance !== undefined) clock.advance(params.plannedMs);
+        return { timedOut: false, elapsedMs: params.plannedMs };
+      }
+      return { timedOut: false, elapsedMs: Math.max(0, clock.now() - params.startedClockMs) };
+    };
+
+    const timeoutIfPlannedExceeds = async (params: {
+      readonly node: ExecutionNodeRecord;
+      readonly attempt: ExecutionAttemptRecord;
+      readonly startedClockMs: number;
+      readonly plannedMs: number | null;
+      readonly availableMs: number;
+    }): Promise<V02CRunResult | null> => {
+      if (params.plannedMs === null || params.plannedMs <= params.availableMs) return null;
+      const timeout = await consumeOrTimeout({ ...params, plannedMs: params.plannedMs });
+      return timeout.timedOut ? timeout.result : null;
+    };
+
+    const settleStage = async (params: {
+      readonly node: ExecutionNodeRecord;
+      readonly attempt: ExecutionAttemptRecord;
+      readonly startedClockMs: number;
+      readonly plannedMs: number | null;
+      readonly availableMs: number;
+      readonly allowWallTimeout?: boolean;
+      readonly boundaryCountsAsTimeout?: boolean;
+    }): Promise<
+      | { readonly timedOut: true; readonly result: V02CRunResult }
+      | { readonly timedOut: false; readonly elapsedMs: number }
+    > => {
+      let elapsedMs: number;
+      if (params.plannedMs !== null) {
+        elapsedMs = params.plannedMs;
+        if (clock.advance !== undefined) clock.advance(params.plannedMs);
+      } else {
+        elapsedMs = Math.max(0, clock.now() - params.startedClockMs);
+      }
+      const exceeded =
+        params.allowWallTimeout === false
+          ? false
+          : params.boundaryCountsAsTimeout === true
+            ? elapsedMs >= params.availableMs
+            : elapsedMs > params.availableMs;
+      if (!exceeded) return { timedOut: false, elapsedMs };
+      const policy = orchestrator.getPolicy(activeTaskId);
+      const code = params.availableMs === policy.maxStageMs ? "stage_timeout" : "task_time_limit";
+      const reason = code === "stage_timeout"
+        ? `Node ${params.node.nodeKey} ran ${String(elapsedMs)}ms and exceeded the single-stage execution limit of ${String(policy.maxStageMs)}ms; confirmed exit and timed-out state recorded.`
+        : `Task cumulative execution limit of ${String(policy.maxTaskMs)}ms was exhausted after ${String(elapsedMs)}ms in ${params.node.nodeKey}; confirmed exit and timed-out state recorded.`;
+      orchestrator.abortAttempt({
+        taskId: activeTaskId,
+        nodeId: params.node.nodeId,
+        attemptId: params.attempt.attemptId,
+        leaseToken: params.attempt.leaseToken,
+        outcome: "timed_out",
+        failureCode: code,
+        errorSummary: reason,
+        resultSummary: reason,
+        exitConfirmed: true,
+        artifactSealed: false,
+        elapsedMs,
+      });
+      orchestrator.markStopped(activeTaskId, "failed", reason, code);
+      const result = await finalizeReport({
+        status: "timed_out",
+        deliveryEligible: false,
+        failureCode: code,
+        stopReason: code === "stage_timeout" ? "stage_execution_limit_exceeded" : "task_execution_time_exhausted",
+        orchestratorDecision: reason,
+        writeReport: true,
+      });
+      return { timedOut: true, result };
+    };
+
+    const assertNotCancelled = (stage: string): void => {
+      const latest = store.getTask(activeTaskId);
+      if (
+        executionAbort.signal.aborted ||
+        latest?.status === "cancelling" ||
+        latest?.status === "cancelled"
+      ) {
+        const reason = executionAbort.signal.aborted
+          ? (executionAbort.signal.reason instanceof Error
+              ? executionAbort.signal.reason.message
+              : "Cancellation requested.")
+          : (latest?.statusReason ?? "Task cancelled via state store.");
+        throw new V02CRunCancelled(`Cancellation observed before ${stage}: ${reason}`);
+      }
+    };
+
+    const abortStageForCancellation = async (
+      node: ExecutionNodeRecord,
+      attempt: ExecutionAttemptRecord,
+      startedClockMs: number,
+      message: string,
+    ): Promise<V02CRunResult> => {
+      const liveAttempt = store.getAttempt(attempt.attemptId);
+      if (liveAttempt?.status === "running") {
+        const elapsedMs = Math.max(0, clock.now() - startedClockMs);
+        try {
+          orchestrator.abortAttempt({
+            taskId: activeTaskId,
+            nodeId: node.nodeId,
+            attemptId: attempt.attemptId,
+            leaseToken: attempt.leaseToken,
+            outcome: "cancelled",
+            failureCode: "cancelled",
+            errorSummary: message,
+            resultSummary: "Cancelled before completion artifact/state commit; no candidate or evidence was sealed.",
+            exitConfirmed: true,
+            artifactSealed: false,
+            elapsedMs,
+          });
+        } catch {
+          unconfirmedExitOccurred = true;
+          const lease = store.getWorkspaceLease(effectiveWorkspaceKey);
+          if (lease !== null) {
+            store.forceMarkWorkspaceLeaseBlocked(
+              effectiveWorkspaceKey,
+              `Cancellation could not cleanly close attempt ${attempt.attemptId}; exit confirmation missing.`,
+            );
+          }
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "writer_blocked_unconfirmed_exit",
+            stopReason: "cancellation_unconfirmed_exit",
+            orchestratorDecision: message,
+            writeReport: true,
+            preserveTaskReportPointer: true,
+          });
+        }
+      }
+      return await finalizeCancellation(message);
+    };
+
+    const detectUnconfirmedVerifierEvidenceAnomaly = async (
+      node: ExecutionNodeRecord,
+      candidate: CandidateRecord,
+    ): Promise<string> => {
+      const anomalies: string[] = [];
+      const currentPlan = orchestrator.latestPlanArtifacts(
+        activeTaskId,
+        node.requirementVersion,
+      );
+      if (currentPlan === null) {
+        anomalies.push(
+          "business evidence anomaly: the current sealed test plan is missing, unbound, or failed disk integrity validation",
+        );
+      }
+      try {
+        const diffText = await readFile(
+          path.join(reportEvidenceBaseDir, candidate.diffPath),
+          "utf8",
+        );
+        if (sha256(diffText) !== candidate.diffSha256) {
+          anomalies.push(
+            `business evidence anomaly: candidate diff digest mismatch (${candidate.diffPath})`,
+          );
+        }
+      } catch (error: unknown) {
+        const message = sanitizeThrownError(error).message;
+        anomalies.push(
+          `business evidence anomaly: candidate diff is missing or unreadable (${candidate.diffPath}): ${message}`,
+        );
+      }
+      return anomalies.join("; ");
+    };
+
+    const finalizeUnconfirmedVerifierExit = async (params: {
+      readonly node: ExecutionNodeRecord;
+      readonly attempt: ExecutionAttemptRecord;
+      readonly elapsedMs: number;
+      readonly originalReason: string;
+      readonly evidenceAnomaly: string;
+    }): Promise<V02CRunResult> => {
+      pendingUnconfirmedVerifierReason = null;
+      unconfirmedExitOccurred = true;
+      const combinedReason = params.evidenceAnomaly.length > 0
+        ? `${params.originalReason} ${params.evidenceAnomaly}`
+        : params.originalReason;
+      try {
+        orchestrator.recordUnconfirmedAttemptExit({
+          taskId: activeTaskId,
+          nodeId: params.node.nodeId,
+          attemptId: params.attempt.attemptId,
+          leaseToken: params.attempt.leaseToken,
+          elapsedMs: params.elapsedMs,
+          reason: combinedReason,
+        });
+      } catch (lifecycleError: unknown) {
+        const lifecycleMessage = sanitizeThrownError(lifecycleError).message;
+        try {
+          store.forceMarkWorkspaceLeaseBlocked(
+            effectiveWorkspaceKey,
+            `Verifier exit unconfirmed and lifecycle close failed: ${lifecycleMessage}`,
+          );
+        } catch {
+          // The original workspace lease remains in place if even the emergency block could not be persisted.
+        }
+        return await finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode: "writer_blocked_unconfirmed_exit",
+          stopReason: "unconfirmed_exit_lifecycle_persist_failed",
+          orchestratorDecision: `Verifier exit is unconfirmed; lifecycle persistence also failed without falling back to confirmed cancellation: ${lifecycleMessage}. Evidence anomaly: ${params.evidenceAnomaly || "(none)"}`,
+          sanitizedError: combinedReason,
+          writeReport: true,
+          preserveTaskReportPointer: true,
+        });
+      }
+      return await finalizeReport({
+        status: "blocked",
+        deliveryEligible: false,
+        failureCode: "exit_unconfirmed",
+        stopReason: "verifier_exit_unconfirmed",
+        orchestratorDecision: `Verifier process exit could not be confirmed. Lifecycle state was persisted independently of business evidence approval; no candidate, verification evidence, approval, or authorization was advanced. ${params.evidenceAnomaly}`.trim(),
+        sanitizedError: params.evidenceAnomaly.length > 0 ? params.evidenceAnomaly : params.originalReason,
+        writeReport: true,
+      });
+    };
+
+    const maxStages = options.maxStagesToExecute ?? 30;
+    stagesExecuted = 0;
+    while (stagesExecuted < maxStages) {
+      if (executionAbort.signal.aborted) {
+        return await finalizeCancellation(
+          executionAbort.signal.reason instanceof Error
+            ? executionAbort.signal.reason.message
+            : "Cancellation requested before next stage dispatch.",
+        );
+      }
+      const taskBefore = store.getTask(activeTaskId);
+      if (taskBefore === null) throw new Error(`Persisted task disappeared: ${activeTaskId}`);
+      if (taskBefore.status === "cancelling" || taskBefore.status === "cancelled") {
+        const cancelled = orchestrator.cancelTask(activeTaskId, taskBefore.statusReason ?? "Cancelled.", workspaceLeaseToken);
+        if (cancelled.cancelled) workspaceLeaseToken = null;
+        return await finalizeReport({ status: "cancelled", deliveryEligible: false, failureCode: "cancelled", stopReason: cancelled.reason, orchestratorDecision: "Task cancelled; evidence preserved and authorization revoked.", writeReport: true });
+      }
+      if (taskBefore.status === "waiting_decision") {
+        return await finalizeReport({ status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "waiting_for_local_human_decision", orchestratorDecision: "No model or programmatic role is running while waiting for a local human decision.", writeReport: true });
+      }
+      if (taskBefore.status === "needs_inspection" || taskBefore.status === "blocked" || taskBefore.status === "failed") {
+        return await finalizeReport({
+          status: taskBefore.status === "needs_inspection" ? "blocked" : taskBefore.status,
+          deliveryEligible: false,
+          failureCode: taskBefore.failureCode ?? "workflow_stopped",
+          stopReason: taskBefore.statusReason ?? `Task stopped in ${taskBefore.status}.`,
+          orchestratorDecision: taskBefore.statusReason ?? `Task stopped in ${taskBefore.status}.`,
+          writeReport: true,
+        });
+      }
+      if (taskBefore.status === "ready_for_delivery") {
+        const candidate = store.listCandidates(activeTaskId).filter((c) => c.requirementVersion === taskBefore.currentRequirementVersion).at(-1);
+        const auth = candidate !== undefined ? orchestrator.verifyCandidateAuthorization(activeTaskId, candidate.candidateId) : null;
+        if (auth?.authorized === true) {
+          return await finalizeReport({
+            status: "passed",
+            deliveryEligible: true,
+            failureCode: null,
+            stopReason: "local_delivery_authorized",
+            orchestratorDecision: auth.reason,
+            writeReport: true,
+          });
+        }
+        orchestrator.markStopped(activeTaskId, "needs_inspection", auth?.reason ?? "No candidate available for local authorization.", auth?.failureCode ?? "candidate_not_authorized");
+        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: auth?.failureCode ?? "candidate_not_authorized", stopReason: auth?.reason ?? "Authorization denied.", orchestratorDecision: auth?.reason ?? "Authorization denied.", writeReport: true });
+      }
+      const readyNode = pickNextReadyNode(store.listNodes(activeTaskId), taskBefore.currentRequirementVersion);
+      if (readyNode === undefined) {
+        const current = store.getTask(activeTaskId);
+        return await finalizeReport({
+          status: current?.status === "ready_for_delivery" ? "passed" : "failed",
+          deliveryEligible: false,
+          failureCode: "workflow_stalled",
+          stopReason: `No ready V02-C node remains for task ${activeTaskId} (status=${current?.status ?? "missing"}).`,
+          orchestratorDecision: "Orchestrator halted because no valid next node exists.",
+          writeReport: true,
+        });
+      }
+
+      const justBeforeDispatch = store.getTask(activeTaskId);
+      if (
+        executionAbort.signal.aborted ||
+        justBeforeDispatch?.status === "cancelling" ||
+        justBeforeDispatch?.status === "cancelled"
+      ) {
+        return await finalizeCancellation(
+          justBeforeDispatch?.statusReason ?? "Cancellation requested immediately before role dispatch.",
+        );
+      }
+
+      const startRes = orchestrator.startAttempt({
+        taskId: activeTaskId,
+        nodeId: readyNode.nodeId,
+        executorKind: readyNode.role === "verifier" ? "programmatic_verifier" : "mock",
+        executionMode: readyNode.role === "verifier" ? "programmatic" : "mock",
+        workspaceLeaseToken,
+      });
+      if (!startRes.started) {
+        const timeLimitDenied = startRes.quotaDenied && startRes.failureCode === "task_time_limit";
+        if (startRes.quotaDenied) {
+          orchestrator.markStopped(
+            activeTaskId,
+            timeLimitDenied ? "failed" : "blocked",
+            startRes.reason,
+            startRes.failureCode,
+          );
+        }
+        return await finalizeReport({
+          status: timeLimitDenied ? "timed_out" : startRes.quotaDenied ? "blocked" : "failed",
+          deliveryEligible: false,
+          failureCode: startRes.failureCode,
+          stopReason: timeLimitDenied ? "task_execution_time_exhausted" : startRes.reason,
+          orchestratorDecision: startRes.quotaDenied
+            ? `Quota gate rejected dispatch of ${readyNode.nodeKey} before any role or program started.`
+            : `Dispatch of ${readyNode.nodeKey} failed cleanly before execution.`,
+          writeReport: true,
+        });
+      }
+      const { node, attempt, task } = startRes;
+      const policy = orchestrator.getPolicy(activeTaskId);
+      const usageSnapshot = orchestrator.getUsage(activeTaskId);
+      const remainingBefore = Math.max(0, policy.maxTaskMs - usageSnapshot.elapsedExecutionMs);
+      const availableMs = Math.min(policy.maxStageMs, remainingBefore);
+      const plannedMs = effectiveFaults.stageDurationsMs?.[node.nodeType] ?? null;
+      const startedClockMs = clock.now();
+      pendingUnconfirmedVerifierReason = null;
+      void task;
+
+      try {
+        const realRoleDelayMs =
+          node.nodeType === "verify"
+            ? 0
+            : (effectiveFaults.roleDelaysMs?.[node.nodeType] ?? 0);
+        if (realRoleDelayMs > 0) {
+          await new Promise<void>((resolve) => {
+            let timer: NodeJS.Timeout | undefined;
+            const finish = (): void => {
+              if (timer !== undefined) clearTimeout(timer);
+              executionAbort.signal.removeEventListener("abort", finish);
+              resolve();
+            };
+            timer = setTimeout(finish, realRoleDelayMs);
+            if (executionAbort.signal.aborted) {
+              finish();
+            } else {
+              executionAbort.signal.addEventListener("abort", finish, { once: true });
+            }
+          });
+          assertNotCancelled(`${node.nodeType} real execution delay`);
+        }
+        if (node.nodeType === "design") {
+          const triggerAmbiguity = (taskBefore.currentRequirementVersion === 1) && (
+            effectiveScenario === "human_ambiguity" ||
+            effectiveScenario === "human_wait" ||
+            effectiveFaults.ambiguityAt === "design"
+          );
+          const preTimeout = await timeoutIfPlannedExceeds({
+            node,
+            attempt,
+            startedClockMs,
+            plannedMs: triggerAmbiguity ? 0 : plannedMs,
+            availableMs,
+          });
+          if (preTimeout !== null) return preTimeout;
+          if (triggerAmbiguity) {
+            assertNotCancelled("requirement ambiguity persistence");
+            orchestrator.abortAttempt({
+              taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
+              outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: "Designer cannot uniquely resolve clear-filter semantics for legacy cached state.", resultSummary: "Requirement ambiguity requires local human adjudication; no code was changed.", exitConfirmed: true, artifactSealed: false, elapsedMs: 0,
+            });
+            const decision = orchestrator.requestDecision({
+              taskId: activeTaskId,
+              issueKey: `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`,
+              nodeId: node.nodeId,
+              attemptId: attempt.attemptId,
+              requirementVersion: taskBefore.currentRequirementVersion,
+              question: "清除筛选后，旧本地存储中的 uncertain 是否还能恢复筛选？",
+              description: "冻结需求要求清除后刷新显示全部，但没有说明旧本地缓存与 URL 冲突时的优先级。需要本地人工裁决后再继续，不调用模型查询进度。",
+              options: buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: taskBefore.configSnapshot["v02c"] !== undefined ? V02B_DEFAULT_RAW_REQUIREMENT : V02B_DEFAULT_RAW_REQUIREMENT }),
+              recommendedOption: "url_only",
+              evidenceRefs: [`requirement:v${String(taskBefore.currentRequirementVersion)}`, node.nodeId],
+            });
+            if (!decision.ok || decision.decision === null) throw new Error(decision.reason);
+            stagesExecuted += 1;
+            return await finalizeReport({
+              status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "requirement_ambiguity_waiting_for_human", orchestratorDecision: `Local decision ${decision.decision.decisionId} persisted; task paused before freezing ambiguous requirement, compute slot released.`, writeReport: true,
+            });
+          }
+          const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
+          if (req === null) throw new Error("Requirement version missing for design.");
+          const summary = req.frozenRequirementSummary ?? V02B_FROZEN_REQUIREMENT_SUMMARY;
+          const criteria = req.acceptanceCriteria.length > 0 ? req.acceptanceCriteria : V02B_FROZEN_ACCEPTANCE_CRITERIA;
+          const designId = makeId("v02c-design", clock.now());
+          const dirAbs = path.join(reportEvidenceBaseDir, designId);
+          await mkdir(dirAbs, { recursive: true });
+          const reportRel = toRelativeEvidencePath(designId, "report.json");
+          const designReport: V02BDesignReport = {
+            schemaVersion: "v02b-design-report.1", simulated: true, executionMode: "mock", role: "designer", designerSessionId: makeId("sess-designer-v02c", clock.now()), designId, taskId: activeTaskId, requirementVersion: node.requirementVersion, createdAt: new Date(clock.now()).toISOString(), status: "passed", designReadiness: "ready", baselineRef: taskBefore.baselineRef, rawRequirement: req.rawRequirement, requirementSummary: summary, acceptanceCriteria: criteria, allowedPaths: DELIVERY_FIXTURE_ALLOWED_PATHS, protectedPaths: DELIVERY_FIXTURE_PROTECTED_PATHS, isolationProof: { readOnly: true, modifiedBusinessCode: false },
+          };
+          const designJson = `${JSON.stringify(designReport, null, 2)}\n`;
+          await writeFile(path.join(dirAbs, "report.json"), designJson, "utf8");
+          const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+          if (settled.timedOut) return settled.result;
+          assertNotCancelled("design completion commit");
+          orchestrator.commitDesign({
+            node, attempt, elapsedMs: settled.elapsedMs, frozenRequirementSummary: summary, acceptanceCriteria: criteria, sourceDesignId: designId,
+            evidence: { evidenceType: "design_report", filePath: reportRel, contentSha256: sha256(designJson), requirementVersion: node.requirementVersion, summary: { designId, criteriaCount: criteria.length, requirementVersion: node.requirementVersion } },
+            resultSummary: `Designer froze requirement v${String(node.requirementVersion)} with ${String(criteria.length)} acceptance criteria.`,
+          });
+        } else if (node.nodeType === "test_plan") {
+          const preTimeout = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
+          if (preTimeout !== null) return preTimeout;
+          const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
+          if (req === null || req.status !== "frozen") throw new Error("Frozen requirement missing for Tester.");
+          const previous = orchestrator.latestPlanArtifacts(activeTaskId, node.requirementVersion);
+          const revision = node.round;
+          const supplementalCases: readonly V02CSupplementalCase[] = revision > 1 ? [V02C_SUPPLEMENTAL_CASE_SET_FILTER_NULL] : [];
+          const previousPlanVersion = previous?.plan.verificationPlanVersion ?? null;
+          const changeReason = revision > 1
+            ? "Reviewer requested evidence for clearing via setFilter(null); preserve all four original cases and add an independent persistence-clearing counterexample."
+            : "initial_independent_test_plan";
+          const testerSessionId = makeId("sess-tester-v02c", clock.now());
+          const sealed = await generateSealedIndependentTestPlan({
+            taskId: activeTaskId, requirement: req, baselineRef: taskBefore.baselineRef, evidenceBaseDir: reportEvidenceBaseDir, planDirName: makeId("testplan-v02c", clock.now()), testerSessionId,
+            ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
+            planRevision: revision, changeReason, supplementalCases,
+          });
+          const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+          if (settled.timedOut) return settled.result;
+          assertNotCancelled("test plan completion commit");
+          const currentCandidate = revision > 1 ? store.listCandidates(activeTaskId).filter((c) => c.requirementVersion === node.requirementVersion && c.status === "sealed").at(-1) : undefined;
+          orchestrator.commitTestPlan({
+            node, attempt, elapsedMs: settled.elapsedMs, plan: sealed.plan, planRelPath: sealed.planRelPath, planSha256: sealed.planSha256, casesRelPath: sealed.casesRelPath, casesSha256: sealed.plan.casesSha256, revision, previousPlanVersion, changeReason, supplementalCandidateId: currentCandidate?.candidateId ?? null,
+            resultSummary: revision > 1 ? `Tester sealed supplemental plan ${sealed.plan.verificationPlanVersion} (${String(sealed.plan.expectedCases.length)} cases); candidate unchanged.` : `Tester sealed independent plan ${sealed.plan.verificationPlanVersion} (${String(sealed.plan.expectedCases.length)} cases).`,
+          });
+        } else if (node.nodeType === "develop") {
+          const preTimeout = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
+          if (preTimeout !== null) return preTimeout;
+          const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
+          if (req === null || req.sourceDesignId === null) throw new Error("Design binding missing for Developer.");
+          const handoff = await readExpectedReworkHandoff({ store, evidenceDir: reportEvidenceBaseDir, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: node.round });
+          const devRunId = makeId(`dev-v02c-r${String(node.round)}`, clock.now());
+          const developerSessionId = makeId(`sess-dev-v02c-r${String(node.round)}`, clock.now());
+          const devDirAbs = path.join(reportEvidenceBaseDir, devRunId);
+          await mkdir(devDirAbs, { recursive: true });
+          const fixture = await createDeliveryRecordsFixture();
+          let diffText = ""; let diffSha256 = ""; let snapshotSha256 = ""; let candidateDigest = ""; let changedFiles: readonly string[] = []; let unauthorizedPaths: readonly string[] = []; let symlinkViolations: readonly string[] = [];
+          try {
+            const beforeSnapshot = await captureWorkspaceSnapshot(fixture.rootDir);
+            await writeFile(path.join(fixture.rootDir, DELIVERY_FIXTURE_ALLOWED_FILE), candidateSourceFor(effectiveScenario, node.round), "utf8");
+            const afterSnapshot = await captureWorkspaceSnapshot(fixture.rootDir);
+            const computed = computeWorkspaceDiff(beforeSnapshot, afterSnapshot, DELIVERY_FIXTURE_ALLOWED_PATHS);
+            diffText = computed.diffText; diffSha256 = sha256(diffText); changedFiles = computed.summary.changedFiles; unauthorizedPaths = computed.summary.unauthorizedPaths; symlinkViolations = computed.summary.symlinkViolations;
+            const replayFixture = await createDeliveryRecordsFixture();
+            try {
+              const remainingForReplay =
+                plannedMs !== null
+                  ? effectiveTimeoutMs
+                  : Math.max(
+                      1,
+                      Math.min(
+                        effectiveTimeoutMs,
+                        availableMs - Math.max(0, clock.now() - startedClockMs),
+                      ),
+                    );
+              const replayFault = effectiveFaults.developerReplayFault;
+              const replay =
+                replayFault === "cancelled_confirmed"
+                  ? {
+                      ok: false as const,
+                      exitConfirmed: true,
+                      pid: null,
+                      cancelled: true,
+                      reason: "Simulated clean replay cancellation with confirmed process exit.",
+                    }
+                  : replayFault === "cancelled_unconfirmed"
+                    ? {
+                        ok: false as const,
+                        exitConfirmed: false,
+                        pid: null,
+                        cancelled: true,
+                        reason: "Simulated clean replay cancellation whose process exit could not be confirmed.",
+                      }
+                    : replayFault === "unconfirmed_exit"
+                      ? {
+                          ok: false as const,
+                          exitConfirmed: false,
+                          pid: null,
+                          cancelled: false,
+                          reason: "Simulated clean replay process exit could not be confirmed.",
+                        }
+                      : replayFault === "failed"
+                        ? {
+                            ok: false as const,
+                            exitConfirmed: true,
+                            pid: null,
+                            cancelled: false,
+                            reason: "Simulated confirmed clean replay execution failure.",
+                          }
+                        : await applyDeliveredPatchToCleanWorkspace({ cleanRootDir: replayFixture.rootDir, patchText: diffText, trustedAllowedPaths: DELIVERY_FIXTURE_ALLOWED_PATHS, timeoutMs: remainingForReplay, signal: executionAbort.signal });
+              if (!replay.ok) {
+                if (!replay.exitConfirmed) {
+                  const elapsedUnconfirmed = Math.max(0, clock.now() - startedClockMs);
+                  unconfirmedExitOccurred = true;
+                  orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: "unconfirmed_exit", failureCode: "exit_unconfirmed", errorSummary: replay.reason, resultSummary: replay.reason, exitConfirmed: false, artifactSealed: false, elapsedMs: elapsedUnconfirmed });
+                  return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "exit_unconfirmed", stopReason: replay.reason, orchestratorDecision: `Developer clean replay exit could not be confirmed: ${replay.reason}`, writeReport: true });
+                }
+                if (replay.cancelled || executionAbort.signal.aborted) {
+                  throw new V02CRunCancelled(
+                    `Developer sealing was cancelled during clean replay: ${replay.reason}`,
+                  );
+                }
+                const settledFailure = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs, boundaryCountsAsTimeout: true });
+                if (settledFailure.timedOut) return settledFailure.result;
+                const outcome = replay.exitConfirmed ? "failed" : "unconfirmed_exit";
+                orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome, failureCode: replay.exitConfirmed ? "clean_replay_failed" : "exit_unconfirmed", errorSummary: replay.reason, resultSummary: replay.reason, exitConfirmed: replay.exitConfirmed, artifactSealed: false, elapsedMs: settledFailure.elapsedMs });
+                if (replay.exitConfirmed) orchestrator.markStopped(activeTaskId, "failed", replay.reason, "clean_replay_failed");
+                return await finalizeReport({ status: replay.exitConfirmed ? "failed" : "blocked", deliveryEligible: false, failureCode: replay.exitConfirmed ? "clean_replay_failed" : "exit_unconfirmed", stopReason: replay.reason, orchestratorDecision: `Developer clean replay failed during sealing: ${replay.reason}`, writeReport: true });
+              }
+              const replayedSnap = await captureWorkspaceSnapshot(replayFixture.rootDir);
+              snapshotSha256 = computeWorkspaceSnapshotDigest(replayedSnap);
+              candidateDigest = computeCandidateDigest({ developerRunId: devRunId, allowedPaths: DELIVERY_FIXTURE_ALLOWED_PATHS, diffText, workspaceSnapshot: replayedSnap, ...(req.frozenRequirementSummary !== null ? { requirementSummary: req.frozenRequirementSummary } : {}), acceptanceCriteria: req.acceptanceCriteria });
+            } finally {
+              await cleanupDeliveryRecordsFixture(replayFixture.rootDir).catch(() => {});
+            }
+          } finally {
+            await cleanupDeliveryRecordsFixture(fixture.rootDir).catch(() => {});
+          }
+          const diffRelPath = toRelativeEvidencePath(devRunId, "candidate.diff");
+          const reportRelPath = toRelativeEvidencePath(devRunId, "report.json");
+          await writeFile(path.join(devDirAbs, "candidate.diff"), diffText, "utf8");
+          const devReport: V02BDeveloperReport = {
+            schemaVersion: "v02b-developer-report.1", simulated: true, executionMode: "mock", role: "developer", developerSessionId, runId: devRunId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: node.round, frozenDesignId: req.sourceDesignId, baselineRef: taskBefore.baselineRef, createdAt: new Date(clock.now()).toISOString(), status: "passed", exitConfirmed: true, diffPath: diffRelPath, diffSha256, snapshotSha256, changedFiles, unauthorizedPaths, symlinkViolations, receivedReworkHandoff: handoff, isolationProof: { readTestSourceCode: false, readTesterSession: false, modifiedTestPlanOrEvidence: false, modifiedProtectedPaths: false },
+          };
+          const devReportJson = `${JSON.stringify(devReport, null, 2)}\n`;
+          await writeFile(path.join(devDirAbs, "report.json"), devReportJson, "utf8");
+          assertNotCancelled("developer completion commit");
+          const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+          if (settled.timedOut) return settled.result;
+          assertNotCancelled("developer completion commit");
+          const candidateId = makeId(`cand-v02c-r${String(node.round)}`, clock.now());
+          orchestrator.commitDevelop({
+            node, attempt, elapsedMs: settled.elapsedMs, candidate: { candidateId, sourceRunId: devRunId, candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, diffSha256, snapshotSha256, changedFiles, diffPath: diffRelPath, reportPath: reportRelPath }, developerReportPath: reportRelPath, developerReportSha256: sha256(devReportJson), diffSha256, changedFiles, resultSummary: `Developer delivered round ${String(node.round)} candidate ${candidateId} (${devRunId}).`,
+          });
+        } else if (node.nodeType === "verify") {
+          const candidate = node.candidateId !== null ? store.getCandidate(node.candidateId) : null;
+          const planArtifacts = orchestrator.latestPlanArtifacts(activeTaskId, node.requirementVersion);
+          const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
+          if (candidate === null || planArtifacts === null || req === null || req.requirementDigest === null) throw new Error("Verify node lacks candidate, plan, or frozen requirement digest.");
+          if ((effectiveFaults.verifierWorkDelayMs ?? 0) > 0) {
+            await new Promise<void>((resolve) => {
+              setTimeout(resolve, effectiveFaults.verifierWorkDelayMs);
+            });
+          }
+          if (effectiveFaults.stageDurationsMs?.verify !== undefined && (effectiveFaults.stageDurationsMs.verify > availableMs)) {
+            const preTimeout = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs: effectiveFaults.stageDurationsMs.verify, availableMs });
+            if (preTimeout !== null) return preTimeout;
+          }
+          const remainingNow = Math.max(
+            1,
+            availableMs - Math.max(0, clock.now() - startedClockMs),
+          );
+          const remaining = Math.max(1, Math.min(effectiveTimeoutMs, remainingNow));
+          const injectedCount = effectiveFaults.verifierTransientFailures ?? 0;
+          const injected = attempt.attemptNo <= injectedCount;
+          const prepared = await runVerificationForScenario({
+            taskId: activeTaskId, candidate, evidenceDir: reportEvidenceBaseDir, node, attempt, planArtifacts, requirementDigest: req.requirementDigest, baselineRef: taskBefore.baselineRef, criteriaIds: req.acceptanceCriteria.map((item) => item.id.trim()), timeoutMs: remaining, signal: executionAbort.signal, transientFailureKind: injected ? (effectiveFaults.environmentFailureKind ?? "environment_error") : null,
+            verifierCancellationFault: effectiveFaults.verifierCancellationFault ?? null,
+            onUnconfirmedExit: (reason) => {
+              pendingUnconfirmedVerifierReason = reason;
+              unconfirmedExitOccurred = true;
+            },
+          });
+          const elapsedAfter = await settleStage({
+            node,
+            attempt,
+            startedClockMs,
+            plannedMs,
+            availableMs,
+            allowWallTimeout:
+              prepared.report.exitConfirmed && prepared.report.status !== "cancelled",
+          });
+          if (elapsedAfter.timedOut) return elapsedAfter.result;
+          if (!prepared.report.exitConfirmed) {
+            const originalReason =
+              prepared.report.sanitizedError ??
+              "Programmatic verifier process exit could not be confirmed.";
+            const evidenceAnomaly = await detectUnconfirmedVerifierEvidenceAnomaly(
+              node,
+              candidate,
+            );
+            return await finalizeUnconfirmedVerifierExit({
+              node,
+              attempt,
+              elapsedMs: elapsedAfter.elapsedMs,
+              originalReason,
+              evidenceAnomaly,
+            });
+          }
+          if (prepared.report.status !== "cancelled" && prepared.report.exitConfirmed) {
+            assertNotCancelled("verification completion commit");
+          }
+          const diffText = await readFile(path.join(reportEvidenceBaseDir, candidate.diffPath), "utf8");
+          const action = orchestrator.commitVerification({ node, attempt, elapsedMs: elapsedAfter.elapsedMs, candidate, report: prepared.report, reportRelPath: prepared.reportRelPath, reportSha256: prepared.reportSha256, diffText });
+          if (action.kind === "stopped") {
+            const snap = store.getTask(activeTaskId);
+            return await finalizeReport({
+              status:
+                snap?.status === "cancelled"
+                  ? "cancelled"
+                  : snap?.status === "needs_inspection"
+                    ? "blocked"
+                    : snap?.status === "failed"
+                      ? "failed"
+                      : "blocked",
+              deliveryEligible: false,
+              failureCode: action.failureCode,
+              stopReason: action.reason,
+              orchestratorDecision: action.reason,
+              writeReport: true,
+            });
+          }
+        } else if (node.nodeType === "review") {
+          const preTimeout = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
+          if (preTimeout !== null) return preTimeout;
+          const candidate = node.candidateId !== null ? store.getCandidate(node.candidateId) : null;
+          const planArtifacts = orchestrator.latestPlanArtifacts(activeTaskId, node.requirementVersion);
+          const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
+          if (candidate === null || planArtifacts === null || req === null || req.sourceDesignId === null || req.frozenRequirementSummary === null) throw new Error("Review node lacks candidate, plan, or frozen requirement binding.");
+          const evidences = store.listEvidences(activeTaskId);
+          const verEv = sortEvidenceByExecutionOrder(
+            store,
+            evidences.filter(
+              (ev) =>
+                ev.valid &&
+                ev.evidenceType === "verification_report" &&
+                ev.candidateId === candidate.candidateId &&
+                ev.candidateDigest === candidate.candidateDigest &&
+                ev.verificationPlanVersion === planArtifacts.plan.verificationPlanVersion,
+            ),
+          ).at(-1);
+          const devEv = evidences.find((ev) => ev.valid && ev.evidenceType === "developer_report" && ev.candidateId === candidate.candidateId && ev.attemptId === candidate.attemptId);
+          if (verEv === undefined || devEv === undefined) throw new Error("Reviewer preflight evidence is missing.");
+          const verReport = JSON.parse(await readFile(path.join(reportEvidenceBaseDir, verEv.filePath), "utf8")) as V02BVerificationReport;
+          const devReport = JSON.parse(await readFile(path.join(reportEvidenceBaseDir, devEv.filePath), "utf8")) as V02BDeveloperReport;
+          const reviewerSessionId = makeId(`sess-reviewer-v02c-r${String(candidate.round)}`, clock.now());
+          const devParticipant = buildMockParticipantSummary("developer", devReport.developerSessionId);
+          const revParticipant = buildMockParticipantSummary("reviewer", reviewerSessionId);
+          const independence = evaluateCrossModelIndependence(devParticipant, revParticipant, effectiveIndependencePolicy);
+          const planRevision = planArtifacts.plan.planRevision ?? 1;
+          const triggerAmbiguity = (node.requirementVersion === 1) && (
+            effectiveScenario === "human_ambiguity_review" || effectiveFaults.ambiguityAt === "review"
+          );
+          const triggerSupplement = planRevision === 1 && (
+            effectiveScenario === "supplement_defect" || effectiveScenario === "supplement_correct"
+          );
+          const disposition:
+            | "approve"
+            | "insufficient_evidence"
+            | "implementation_defect"
+            | "requirement_ambiguous"
+            | "independence_blocked" = triggerAmbiguity
+            ? "requirement_ambiguous"
+            : !independence.passed
+              ? "independence_blocked"
+              : triggerSupplement
+                ? "insufficient_evidence"
+                : "approve";
+          const verCases = new Map(verReport.cases.map((item) => [item.criterionId, item]));
+          const criteriaResults = req.acceptanceCriteria.map((ac) => {
+            const id = ac.id.trim(); const vc = verCases.get(id);
+            if (disposition === "insufficient_evidence" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Reviewer requires supplemental evidence for setFilter(null) clearing and persisted-state isolation." };
+            if (disposition === "requirement_ambiguous" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves legacy cached-state precedence ambiguous; local human adjudication required." };
+            if (vc === undefined || !verReport.passed || !vc.passed) return { id, status: "insufficient_evidence" as const, evidence: `No passing programmatic evidence for ${id}.` };
+            return { id, status: "pass" as const, evidence: `Verified diff ${candidate.diffPath} and programmatic case ${vc.caseId} under plan ${planArtifacts.plan.verificationPlanVersion}: ${vc.actual}` };
+          });
+          const deliveryEligible = disposition === "approve" && independence.passed && verReport.passed && criteriaResults.every((item) => item.status === "pass");
+          const reviewStatus = disposition === "approve" && deliveryEligible ? "passed" : "blocked";
+          const reviewVerdict = disposition === "approve" ? "approve" : "blocked";
+          const reviewFailureCode = disposition === "approve" ? null : disposition === "requirement_ambiguous" ? "design_needs_clarification" : disposition === "independence_blocked" ? (independence.failureCode ?? "cross_model_unverified") : "review_changes_requested";
+          const reviewSummary = disposition === "approve" ? `Fresh-session Reviewer (${reviewerSessionId}) approved candidate ${candidate.candidateId} under plan ${planArtifacts.plan.verificationPlanVersion} (${effectiveIndependencePolicy}).` : disposition === "insufficient_evidence" ? `Reviewer (${reviewerSessionId}) requests supplemental evidence for AC-3; candidate remains unchanged for Tester follow-up.` : disposition === "requirement_ambiguous" ? `Reviewer (${reviewerSessionId}) found AC-3 requirement ambiguity requiring local human adjudication.` : disposition === "independence_blocked" ? `Independent review blocked by policy ${effectiveIndependencePolicy}: ${independence.reason}` : reviewFailureCode ?? "Reviewer requested changes.";
+          const reviewId = makeId(`review-v02c-r${String(candidate.round)}`, clock.now());
+          const rel = toRelativeEvidencePath(reviewId, "report.json");
+          const dir = path.join(reportEvidenceBaseDir, reviewId);
+          await mkdir(dir, { recursive: true });
+          const reviewReport: V02BReviewReport = {
+            schemaVersion: "v02b-review-report.1", simulated: true, executionMode: "mock", role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
+          };
+          const reviewJson = `${JSON.stringify(reviewReport, null, 2)}\n`;
+          await writeFile(path.join(dir, "report.json"), reviewJson, "utf8");
+          if (disposition === "approve" && effectiveFaults.beforeReviewCommit !== undefined) {
+            await effectiveFaults.beforeReviewCommit({
+              taskId: activeTaskId,
+              nodeId: node.nodeId,
+              attemptId: attempt.attemptId,
+              candidateId: candidate.candidateId,
+              reviewReportPath: rel,
+            });
+          }
+          assertNotCancelled("review completion commit");
+          const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+          if (settled.timedOut) return settled.result;
+          assertNotCancelled("review completion commit");
+          const action = orchestrator.commitReview({
+            node, attempt, elapsedMs: settled.elapsedMs, candidate, report: reviewReport, reportRelPath: rel, reportSha256: sha256(reviewJson), disposition, requestedCriteriaIds: ["AC-3"], reviewSessionReason: "reviewer_evidence_insufficient_set_filter_null",
+            ...(disposition === "requirement_ambiguous" ? { decisionRequest: { issueKey: `ambiguity:req-v${String(node.requirementVersion)}:review`, question: "清除筛选后，旧本地存储中的 uncertain 是否还能恢复筛选？", description: "Reviewer 发现冻结验收单 AC-3 没有明确旧缓存恢复规则，不能由模型多数同意或人工口头批准绕过；需选择澄清后的需求版本，旧测试、审查和授权将全部失效。", options: buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: req.rawRequirement }), recommendedOption: "url_only" } } : {}),
+          });
+          if (action.kind === "approved") {
+            const taskBeforeAuthorization = store.getTask(activeTaskId);
+            if (
+              executionAbort.signal.aborted ||
+              taskBeforeAuthorization?.status === "cancelling" ||
+              taskBeforeAuthorization?.status === "cancelled"
+            ) {
+              return await finalizeCancellation(
+                taskBeforeAuthorization?.statusReason ??
+                  (executionAbort.signal.reason instanceof Error
+                    ? executionAbort.signal.reason.message
+                    : "Cancellation requested before final authorization."),
+              );
+            }
+            const auth = orchestrator.verifyCandidateAuthorization(activeTaskId, action.candidate.candidateId);
+            if (auth.authorized) {
+              return await finalizeReport({ status: "passed", deliveryEligible: true, failureCode: null, stopReason: "local_delivery_authorized", orchestratorDecision: auth.reason, writeReport: true });
+            }
+            orchestrator.markStopped(activeTaskId, "needs_inspection", `Authorization re-check rejected reviewer approval: ${auth.reason}`, auth.failureCode ?? "candidate_not_authorized");
+            return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: auth.failureCode ?? "candidate_not_authorized", stopReason: auth.reason, orchestratorDecision: `Orchestrator authorization gate blocked delivery: ${auth.reason}`, writeReport: true });
+          }
+          if (action.kind === "waiting_decision") {
+            return await finalizeReport({ status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "human_decision_required", orchestratorDecision: `Local decision ${action.decision.decisionId} created; compute released while repository mutex retained.`, writeReport: true });
+          }
+          if (action.kind === "stopped") {
+            const current = store.getTask(activeTaskId);
+            return await finalizeReport({ status: current?.status === "failed" ? "failed" : "blocked", deliveryEligible: false, failureCode: action.failureCode, stopReason: action.reason, orchestratorDecision: action.reason, writeReport: true });
+          }
+        }
+        stagesExecuted += 1;
+        if (options.maxStagesToExecute !== undefined && stagesExecuted >= options.maxStagesToExecute) {
+          const currentTask = store.getTask(activeTaskId);
+          const remainingReady = currentTask !== null && currentTask.status !== "waiting_decision"
+            ? store.listNodes(activeTaskId).some((item) => item.requirementVersion === currentTask.currentRequirementVersion && item.status === "ready")
+            : false;
+          if (remainingReady) {
+            return {
+              taskId: activeTaskId, stateDbPath, evidenceDir: reportEvidenceBaseDir, paused: true, waitingForDecision: false, resumed, report: null, detail: orchestrator.getBaseOrchestrator().getTaskDetail(activeTaskId),
+            };
+          }
+        }
+      } catch (stageErr: unknown) {
+        const safe = sanitizeThrownError(stageErr);
+        if (pendingUnconfirmedVerifierReason !== null) {
+          return await finalizeUnconfirmedVerifierExit({
+            node,
+            attempt,
+            elapsedMs: Math.max(0, clock.now() - startedClockMs),
+            originalReason: pendingUnconfirmedVerifierReason,
+            evidenceAnomaly: `unexpected error after verifier reported exitConfirmed=false: ${safe.message}`,
+          });
+        }
+        if (stageErr instanceof V02CRunCancelled) {
+          return await abortStageForCancellation(node, attempt, startedClockMs, safe.message);
+        }
+        const taskDuringError = store.getTask(activeTaskId);
+        if (
+          executionAbort.signal.aborted ||
+          taskDuringError?.status === "cancelling" ||
+          taskDuringError?.status === "cancelled"
+        ) {
+          return await abortStageForCancellation(
+            node,
+            attempt,
+            startedClockMs,
+            `Cancellation observed while handling stage error: ${safe.message}`,
+          );
+        }
+        const liveAttempt = store.getAttempt(attempt.attemptId);
+        if (liveAttempt?.status === "running") {
+          orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: "failed", failureCode: "verifier_error", errorSummary: safe.message, resultSummary: safe.message, exitConfirmed: true, artifactSealed: false, elapsedMs: Math.max(0, clock.now() - startedClockMs) });
+        }
+        orchestrator.markStopped(activeTaskId, "failed", `Unexpected V02-C stage error: ${safe.message}`, "verifier_error");
+        return await finalizeReport({ status: "failed", deliveryEligible: false, failureCode: "verifier_error", stopReason: "unexpected_stage_error", orchestratorDecision: `Unexpected stage error contained; no blind retry was issued: ${safe.message}`, sanitizedError: safe.message, writeReport: true });
+      }
+    }
+    return await finalizeReport({ status: "failed", deliveryEligible: false, failureCode: "workflow_stalled", stopReason: "stage_budget_loop_ended", orchestratorDecision: "Invocation reached max stage iterations.", writeReport: true });
+  } catch (err: unknown) {
+    const safe = sanitizeThrownError(err);
+    return await finalizeReport({ status: "failed", deliveryEligible: false, failureCode: "verifier_error", stopReason: "unexpected_runner_error", orchestratorDecision: "Unexpected V02-C runner error was contained and reported as structured failure.", sanitizedError: safe.message, writeReport: taskPersisted });
+  } finally {
+    clearInterval(cancelPollTimer);
+    if (options.signal !== undefined) options.signal.removeEventListener("abort", onCallerAbort);
+    if (workspaceLeaseToken !== null && !unconfirmedExitOccurred && taskPersisted) {
+      const lease = store.getWorkspaceLease(effectiveWorkspaceKey);
+      const cur = store.getTask(activeTaskId);
+      if (lease !== null && lease.leaseToken === workspaceLeaseToken && lease.status === "active" && cur?.status !== "waiting_decision") {
+        try {
+          orchestrator.releaseWorkspaceLease(effectiveWorkspaceKey, workspaceLeaseToken, activeTaskId);
+        } catch {
+          // Cleanup release failure is surfaced by the next recovery audit as a stale lease.
+        }
+      }
+    }
+    store.close();
+  }
+}
+
+async function resolveInitialReworkHandoff(
+  store: SqliteStateStore,
+  evidenceDir: string,
+  taskId: string,
+  requirementVersion: number,
+): Promise<V02BMinimalFailureHandoff | null> {
+  const observations = store.listV02CFailureObservations(taskId, requirementVersion);
+  const latest = observations.at(-1);
+  if (latest === undefined) return null;
+  try {
+    const candidate = store.getCandidate(latest.candidateId);
+    if (candidate === null) return null;
+    const ev = store.listEvidences(taskId).find((item) => item.nodeId === latest.verificationNodeId && item.attemptId === latest.verificationAttemptId && item.evidenceType === "verification_report");
+    if (ev === undefined) return null;
+    const raw = JSON.parse(await readFile(path.join(evidenceDir, ev.filePath), "utf8")) as unknown;
+    if (!isRecord(raw)) return null;
+    const checked = validateV02BMinimalFailureHandoff(raw["minimalFailureHandoff"], candidate, latest.verificationPlanVersion, ev.filePath);
+    return checked.ok && checked.handoff !== undefined ? checked.handoff : null;
+  } catch {
+    return null;
+  }
+}

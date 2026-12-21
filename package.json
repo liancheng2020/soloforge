@@ -14,6 +14,7 @@
     "demo": "npm run build && node dist/src/cli.js demo",
     "demo:v02a": "npm run build && node dist/src/cli.js task demo",
     "demo:v02b": "npm run build && node dist/src/cli.js task demo-v02b",
+    "demo:v02c": "npm run build && node dist/src/cli.js task demo-v02c",
     "preflight": "npm run build && node dist/src/cli.js preflight",
     "soloforge": "node dist/src/cli.js"
   },

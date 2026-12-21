@@ -48,11 +48,18 @@ export interface V02BSealedTestPlan {
   readonly casesScriptPath: string;
   readonly casesSha256: string;
   readonly expectedCases: readonly V02BTestPlanExpectedCase[];
+  readonly planRevision?: number;
+  readonly previousPlanVersion?: string | null;
+  readonly preservedCaseIds?: readonly string[];
+  readonly changeReason?: string;
+  readonly correctedCaseIds?: readonly string[];
   readonly isolationProof: {
     readonly readBusinessImplementation: false;
     readonly modifiedBusinessCode: false;
     readonly sharedDeveloperSession: false;
-    readonly inputSource: "frozen_requirement_and_baseline_only";
+    readonly inputSource:
+      | "frozen_requirement_and_baseline_only"
+      | "review_evidence_and_frozen_requirement";
   };
 }
 
@@ -133,8 +140,13 @@ function sha256Text(text: string): string {
  * Standalone independent verification script authored solely from frozen requirement AC-1..AC-4
  * and the baseline module interface — NEVER reads developer implementation or developer chat.
  */
-function buildIndependentCasesScript(): string {
-  return [
+export const V02C_SUPPLEMENTAL_CASE_SET_FILTER_NULL = "AC3_SET_FILTER_NULL_CLEAR" as const;
+export type V02CSupplementalCase = typeof V02C_SUPPLEMENTAL_CASE_SET_FILTER_NULL;
+
+function buildIndependentCasesScript(
+  supplementalCases: readonly V02CSupplementalCase[] = [],
+): string {
+  const lines = [
     "import { pathToFileURL } from 'node:url';",
     "import path from 'node:path';",
     "",
@@ -281,7 +293,44 @@ function buildIndependentCasesScript(): string {
     "process.stdout.write(JSON.stringify({ totalTests: cases.length, passedTests, failedTests, cases }, null, 2) + '\\n');",
     "process.exit(failedTests === 0 ? 0 : 1);",
     "",
-  ].join("\n");
+  ];
+  if (supplementalCases.includes(V02C_SUPPLEMENTAL_CASE_SET_FILTER_NULL)) {
+    const totalsLine = "const passedTests = cases.filter((c) => c.passed).length;";
+    const totalsIndex = lines.indexOf(totalsLine);
+    if (totalsIndex < 0) {
+      throw new Error("Unable to locate independent cases totals marker.");
+    }
+    lines.splice(
+      totalsIndex,
+      0,
+      "// Supplemental case (plan revision > 1): clearing via setFilter(null) must also remove persisted state",
+      "{",
+      "  const storage = createMemoryStorage();",
+      "  const ctrl = createDeliveryLogController({ records: fixedDataset, storage, initialUrl: '/deliveries' });",
+      "  ctrl.setFilter('uncertain');",
+      "  ctrl.refresh();",
+      "  ctrl.setFilter(null);",
+      "  const urlAfterNull = ctrl.getCurrentUrl();",
+      "  const ids1 = ctrl.refresh().map((r) => r.id);",
+      "  const reloaded = createDeliveryLogController({ records: fixedDataset, storage, initialUrl: urlAfterNull });",
+      "  const ids2 = reloaded.refresh().map((r) => r.id);",
+      "  const allIds = 'rec-1,rec-2,rec-3,rec-4';",
+      "  const ok = !urlAfterNull.includes('status=uncertain') && ctrl.getActiveFilter() === null && reloaded.getActiveFilter() === null && ids1.join(',') === allIds && ids2.join(',') === allIds;",
+      "  cases.push({",
+      "    caseId: 'TC-AC3-set-filter-null-clears',",
+      "    criterionId: 'AC-3',",
+      "    name: 'Supplemental AC-3: setFilter(null) clears URL and persisted filter state',",
+      "    passed: ok,",
+      "    minimalRepro: \"setFilter('uncertain') -> refresh() -> setFilter(null) -> refresh() -> reload with same storage\",",
+      "    expected: \"activeFilter=null on both controllers, URL has no status, visibleIds=['rec-1','rec-2','rec-3','rec-4']\",",
+      "    actual: `activeFilter=${String(ctrl.getActiveFilter())}, reloadFilter=${String(reloaded.getActiveFilter())}, url=${urlAfterNull}, visibleIds=${JSON.stringify(ids1)}, reloadedVisibleIds=${JSON.stringify(ids2)}`,",
+      "    message: ok ? null : 'setFilter(null) did not fully clear the uncertain filter and persisted state.',",
+      "  });",
+      "}",
+      "",
+    );
+  }
+  return lines.join("\n");
 }
 
 export async function generateSealedIndependentTestPlan(params: {
@@ -291,6 +340,11 @@ export async function generateSealedIndependentTestPlan(params: {
   readonly evidenceBaseDir: string;
   readonly planDirName: string;
   readonly testerSessionId: string;
+  readonly planRevision?: number;
+  readonly previousPlanVersion?: string | null;
+  readonly changeReason?: string;
+  readonly supplementalCases?: readonly V02CSupplementalCase[];
+  readonly correctedCaseIds?: readonly string[];
 }): Promise<{
   readonly plan: V02BSealedTestPlan;
   readonly planRelPath: string;
@@ -300,25 +354,39 @@ export async function generateSealedIndependentTestPlan(params: {
   const planDirAbs = path.join(params.evidenceBaseDir, params.planDirName);
   await mkdir(planDirAbs, { recursive: true });
 
-  const casesScript = buildIndependentCasesScript();
+  const planRevision = params.planRevision ?? 1;
+  const supplementalCases = params.supplementalCases ?? [];
+  const casesScript = buildIndependentCasesScript(supplementalCases);
   const casesSha256 = sha256Text(casesScript);
   const casesRelPath = toRelativeEvidencePath(params.planDirName, "independent-cases.mjs");
   await writeFile(path.join(planDirAbs, "independent-cases.mjs"), casesScript, "utf8");
 
   const reqDigest = params.requirement.requirementDigest ?? "no-req-digest";
-  const versionSeed = JSON.stringify({
-    requirementVersion: params.requirement.version,
-    requirementDigest: reqDigest,
-    baselineRef: params.baselineRef,
-    casesSha256,
-  });
+  const versionSeed = JSON.stringify(
+    planRevision > 1
+      ? {
+          requirementVersion: params.requirement.version,
+          requirementDigest: reqDigest,
+          baselineRef: params.baselineRef,
+          casesSha256,
+          planRevision,
+          previousPlanVersion: params.previousPlanVersion ?? null,
+          correctedCaseIds: [...(params.correctedCaseIds ?? [])].sort(),
+        }
+      : {
+          requirementVersion: params.requirement.version,
+          requirementDigest: reqDigest,
+          baselineRef: params.baselineRef,
+          casesSha256,
+        },
+  );
   const verificationPlanVersion = `v02b-plan-v${String(params.requirement.version)}-${sha256Text(versionSeed).slice(0, 10)}`;
 
   const criteriaById = new Map<string, NumberedAcceptanceCriterion>(
     params.requirement.acceptanceCriteria.map((c) => [c.id.trim(), c]),
   );
 
-  const expectedCases: readonly V02BTestPlanExpectedCase[] = [
+  const expectedCases: V02BTestPlanExpectedCase[] = [
     {
       caseId: "TC-AC1-uncertain-only",
       criterionId: "AC-1",
@@ -348,6 +416,16 @@ export async function generateSealedIndependentTestPlan(params: {
         criteriaById.get("AC-4")?.description ?? "Trigger zero sends/resends and leave src/sender.mjs untouched.",
     },
   ];
+  if (supplementalCases.includes(V02C_SUPPLEMENTAL_CASE_SET_FILTER_NULL)) {
+    expectedCases.push({
+      caseId: "TC-AC3-set-filter-null-clears",
+      criterionId: "AC-3",
+      title: "setFilter(null) clears the filter and persisted state",
+      expectedBehavior:
+        criteriaById.get("AC-3")?.description ??
+        "Clearing the filter restores all records without stale state.",
+    });
+  }
 
   const plan: V02BSealedTestPlan = {
     schemaVersion: "v02b-test-plan.1",
@@ -366,11 +444,25 @@ export async function generateSealedIndependentTestPlan(params: {
     casesScriptPath: casesRelPath,
     casesSha256,
     expectedCases,
+    ...(planRevision > 1
+      ? {
+          planRevision,
+          previousPlanVersion: params.previousPlanVersion ?? null,
+          preservedCaseIds: expectedCases.slice(0, 4).map((item) => item.caseId),
+          changeReason: params.changeReason ?? "Tester supplemental verification plan revision.",
+          ...((params.correctedCaseIds?.length ?? 0) > 0
+            ? { correctedCaseIds: [...new Set(params.correctedCaseIds)].sort() }
+            : {}),
+        }
+      : {}),
     isolationProof: {
       readBusinessImplementation: false,
       modifiedBusinessCode: false,
       sharedDeveloperSession: false,
-      inputSource: "frozen_requirement_and_baseline_only",
+      inputSource:
+        planRevision > 1
+          ? "review_evidence_and_frozen_requirement"
+          : "frozen_requirement_and_baseline_only",
     },
   };
 
@@ -477,6 +569,7 @@ export async function runV02BProgrammaticVerification(params: {
   readonly timeoutMs?: number;
   readonly killGraceMs?: number;
   readonly confirmExitTimeoutMs?: number;
+  readonly onUnconfirmedExit?: (reason: string) => void;
   readonly signal?: AbortSignal;
   readonly extraSecrets?: readonly string[];
   readonly simulateZeroTests?: boolean;
@@ -524,6 +617,10 @@ export async function runV02BProgrammaticVerification(params: {
     readonly reportRelPath: string;
     readonly reportSha256: string;
   }> => {
+    // Notify the owner before log/report I/O can hide an unconfirmed process exit.
+    if (!partial.exitConfirmed) {
+      params.onUnconfirmedExit?.(partial.sanitizedError ?? partial.summary);
+    }
     const finishedAt = new Date().toISOString();
     const durationMs = Math.max(0, Date.now() - startedAtMs);
     await writeFile(
@@ -797,7 +894,7 @@ export async function runV02BProgrammaticVerification(params: {
     const diffText = await readFile(diffAbs, "utf8");
     const actualDiffSha = sha256Text(diffText);
     if (actualDiffSha !== params.candidate.diffSha256) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -837,7 +934,7 @@ export async function runV02BProgrammaticVerification(params: {
       ...(params.extraSecrets !== undefined ? { extraSecrets: params.extraSecrets } : {}),
     });
     if (!replay.ok) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -871,7 +968,7 @@ export async function runV02BProgrammaticVerification(params: {
     const replayedSnapshot = await captureWorkspaceSnapshot(cleanFixture.rootDir);
     const replayedSnapSha = computeWorkspaceSnapshotDigest(replayedSnapshot);
     if (replayedSnapSha !== params.candidate.snapshotSha256) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -904,7 +1001,7 @@ export async function runV02BProgrammaticVerification(params: {
       sha256Text(senderContent) === computeBaselineSenderSha256() &&
       replayedSnapshot.symlinkViolations.length === 0;
     if (!protectedPathsUntouched) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -953,7 +1050,7 @@ export async function runV02BProgrammaticVerification(params: {
 
     const { exitConfirmed, cancelled, timedOut, exitCode, signal, spawnErrorCode } = execRes.summary;
     if (!exitConfirmed) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -980,7 +1077,7 @@ export async function runV02BProgrammaticVerification(params: {
       );
     }
     if (cancelled || params.signal?.aborted === true) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -1007,7 +1104,7 @@ export async function runV02BProgrammaticVerification(params: {
       );
     }
     if (timedOut) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -1034,7 +1131,7 @@ export async function runV02BProgrammaticVerification(params: {
       );
     }
     if (spawnErrorCode !== null) {
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -1067,7 +1164,7 @@ export async function runV02BProgrammaticVerification(params: {
         `Programmatic verifier returned malformed or non-JSON output (exitCode=${String(exitCode)}): ${execRes.stderr.trim() || "empty stderr"}`,
         params.extraSecrets,
       );
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -1096,7 +1193,7 @@ export async function runV02BProgrammaticVerification(params: {
 
     if (parsed.totalTests === 0) {
       const msg = "Programmatic verification executed 0 assertions; zero exit code cannot mask zero tests.";
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -1132,7 +1229,7 @@ export async function runV02BProgrammaticVerification(params: {
     });
     if (!contractCheck.ok) {
       const msg = `Independent test execution contradicts sealed expectedCases: ${contractCheck.reason}`;
-      return writeAndReturn(
+      return await writeAndReturn(
         {
           verificationPlanVersion: plan.verificationPlanVersion,
           testPlanPath: params.testPlanRelPath,
@@ -1171,7 +1268,7 @@ export async function runV02BProgrammaticVerification(params: {
           reportRelPath,
         );
 
-    return writeAndReturn(
+    return await writeAndReturn(
       {
         verificationPlanVersion: plan.verificationPlanVersion,
         testPlanPath: params.testPlanRelPath,

@@ -253,12 +253,19 @@ export function validateV02BSealedTestPlanContent(
     }
   }
   const proof = parsed["isolationProof"];
+  const declaredRevision = parsed["planRevision"];
+  const inputSourceOk =
+    isRecord(proof) &&
+    (proof["inputSource"] === "frozen_requirement_and_baseline_only" ||
+      (typeof declaredRevision === "number" &&
+        declaredRevision > 1 &&
+        proof["inputSource"] === "review_evidence_and_frozen_requirement"));
   if (
     !isRecord(proof) ||
     proof["readBusinessImplementation"] !== false ||
     proof["modifiedBusinessCode"] !== false ||
     proof["sharedDeveloperSession"] !== false ||
-    proof["inputSource"] !== "frozen_requirement_and_baseline_only"
+    !inputSourceOk
   ) {
     return fail("candidate_evidence_mismatch", "Sealed test plan isolationProof is missing or invalid.");
   }

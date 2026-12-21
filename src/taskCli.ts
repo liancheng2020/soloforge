@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import os from "node:os";
@@ -46,6 +47,15 @@ import {
   type V02BFourRoleReport,
   type V02BRunResult,
 } from "./v02bRunner.js";
+import { formatV02CFourRoleReportHuman, runV02COfflineDemo, type V02CDemoSummary } from "./v02cDemo.js";
+import { V02COrchestrator } from "./v02cOrchestrator.js";
+import { resolveV02CScenarioProfile } from "./v02cPolicies.js";
+import {
+  buildV02CConfigSnapshot,
+  resumeV02CFourRoleTask,
+  runV02CFourRoleTask,
+} from "./v02cRunner.js";
+import type { V02CLimits, V02CRunResult, V02CScenario } from "./v02cTypes.js";
 
 export interface TaskCliFlags {
   readonly subcommand?: string;
@@ -57,6 +67,15 @@ export interface TaskCliFlags {
   readonly workspaceKey?: string;
   readonly workspaceKeyExplicit?: boolean;
   readonly workflowMode?: WorkflowMode;
+  readonly v02cScenario?: V02CScenario;
+  readonly decisionId?: string;
+  readonly decisionOption?: string;
+  readonly maxStageMs?: number;
+  readonly maxTaskMs?: number;
+  readonly maxReworkRounds?: number;
+  readonly maxRoleStarts?: number;
+  readonly maxSafeRetries?: number;
+  readonly decisionTtlMs?: number;
   readonly requirement?: string;
   readonly guidelines?: string;
   readonly designerConfigPath?: string;
@@ -111,6 +130,21 @@ export interface V02ADemoSummary {
 
 function resolveDbPath(flags: TaskCliFlags): string {
   return path.resolve(flags.stateDbPath ?? getDefaultStateDbPath(flags.evidenceBaseDir));
+}
+
+function readV02CLimitOverrides(flags: TaskCliFlags): Partial<V02CLimits> {
+  return {
+    ...(flags.maxStageMs !== undefined ? { maxStageMs: flags.maxStageMs } : {}),
+    ...(flags.maxTaskMs !== undefined ? { maxTaskMs: flags.maxTaskMs } : {}),
+    ...(flags.maxReworkRounds !== undefined ? { maxReworkRounds: flags.maxReworkRounds } : {}),
+    ...(flags.maxRoleStarts !== undefined ? { maxRoleStarts: flags.maxRoleStarts } : {}),
+    ...(flags.maxSafeRetries !== undefined ? { maxSafeRetries: flags.maxSafeRetries } : {}),
+    ...(flags.decisionTtlMs !== undefined ? { decisionTtlMs: flags.decisionTtlMs } : {}),
+  };
+}
+
+function hasV02CLimitOverrides(flags: TaskCliFlags): boolean {
+  return Object.keys(readV02CLimitOverrides(flags)).length > 0;
 }
 
 function readPersistedTaskIfExists(dbPath: string, taskId: string): TaskRecord | null {
@@ -710,19 +744,22 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
   if (sub === undefined || sub === "--help" || sub === "-h") {
     process.stdout.write(
       [
-        "SoloForge V02-A / V02-B Persistent Task Orchestration CLI",
+        "SoloForge V02-A / V02-B / V02-C Persistent Task Orchestration CLI",
         "",
         "Usage:",
         "  node dist/src/cli.js task demo [--evidence-dir <dir>] [--state-db <file>] [--json]",
         "  node dist/src/cli.js task demo-v02b [--evidence-dir <dir>] [--state-db <file>] [--json]",
-        "  node dist/src/cli.js task create [--requirement <text>] [--workflow-mode collab_v01|fan_in_verify|four_role_v02b] [--state-db <file>] [--evidence-dir <dir>] [--json]",
-        "  node dist/src/cli.js task run [--task-id <id>] [--workflow-mode collab_v01|four_role_v02b] [--max-stages <n>] [--scenario <name>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task demo-v02c [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task create [--requirement <text>] [--workflow-mode collab_v01|fan_in_verify|four_role_v02b|four_role_v02c] [--scenario <v02c-scenario>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task run [--task-id <id>] [--workflow-mode collab_v01|four_role_v02b|four_role_v02c] [--v02c-scenario <name>] [--limit-stage-ms <ms>] [--limit-task-ms <ms>] [--limit-rework <n>] [--max-role-starts <n>] [--limit-safe-retries <n>] [--max-stages <n>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task list [--status <status>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task show <taskId> [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task events <taskId> [--after-seq <n>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task inspect <taskId> [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task resume <taskId> [--max-stages <n>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
         "  node dist/src/cli.js task cancel <taskId> [--reason <text>] [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task decisions <taskId> [--state-db <file>] [--evidence-dir <dir>] [--json]",
+        "  node dist/src/cli.js task decide <taskId> --decision-id <id> --option <option> [--state-db <file>] [--evidence-dir <dir>] [--json]",
       ].join("\n") + "\n",
     );
     return 0;
@@ -763,6 +800,35 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       summary.reopenedVerification.duplicateFailureEventCode === "duplicate_event_id" &&
       summary.reopenedVerification.round2DevelopNodeCount === 1;
     return ok ? 0 : 1;
+  }
+
+  if (sub === "demo-v02c") {
+    const summary: V02CDemoSummary = await runV02COfflineDemo({
+      ...(flags.evidenceBaseDirExplicit === true ? { evidenceDir: flags.evidenceBaseDir } : {}),
+      ...(flags.stateDbPath !== undefined ? { stateDbPath: flags.stateDbPath } : {}),
+    });
+    if (flags.json) {
+      process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        [
+          "=== SoloForge V02-C Offline Demo (disagreements, local decisions, execution limits) ===",
+          `Evidence Dir:     ${summary.evidenceDir}`,
+          `Schema Version:   v${String(summary.schemaVersion)} + V02-C addon v${String(summary.addonSchemaVersion)}`,
+          `Source:           simulated=${String(summary.simulated)} mode=${summary.executionMode} verifierIsAgent=${String(summary.verifierIsAgent)}`,
+          `Progress Queries: ${String(summary.progressQueryCount)}`,
+          "",
+          ...summary.scenarios.map(
+            (item) =>
+              `- ${item.scenario}: status=${item.status} task=${item.taskStatus} failure=${item.failureCode ?? "(none)"} delivery=${String(item.deliveryEligible)} roles=${String(item.roleStarts)} rework=${String(item.developerReworkRounds)} verifyRuns=${String(item.programmaticVerifications)} retries=${String(item.safeRetryAttempts)} elapsedMs=${String(item.elapsedExecutionMs)}`,
+          ),
+          "",
+          `Reopened SQLite:  taskStatus=${summary.reopenedVerification.taskStatus} evidenceIntegrity=${String(summary.reopenedVerification.allEvidenceIntegrityValid)} finalAuthorized=${String(summary.reopenedVerification.finalCandidateAuthorized)} oldEvidenceInvalidated=${String(summary.reopenedVerification.oldVersionEvidenceInvalidated)} decisionResolved=${String(summary.reopenedVerification.pendingDecisionResolved)}`,
+          `All Expected:     ${String(summary.allExpectedBehaviorsObserved)}`,
+        ].join("\n") + "\n",
+      );
+    }
+    return summary.allExpectedBehaviorsObserved ? 0 : 1;
   }
 
   if (sub === "demo") {
@@ -812,6 +878,60 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       );
       if (!fixedRequirementCheck.ok) {
         throw new Error(fixedRequirementCheck.reason);
+      }
+    }
+    if (workflowMode === "four_role_v02c") {
+      const rawRequirement = flags.requirement ?? V02B_DEFAULT_RAW_REQUIREMENT;
+      const fixedRequirementCheck = validateV02BFixedRequirement(rawRequirement);
+      if (!fixedRequirementCheck.ok) throw new Error(fixedRequirementCheck.reason);
+      const scenario: V02CScenario = flags.v02cScenario ?? "normal";
+      const profileRes = resolveV02CScenarioProfile({
+        scenario,
+        limits: readV02CLimitOverrides(flags),
+      });
+      if (!profileRes.ok) throw new Error(profileRes.reason);
+      const workspaceKey = flags.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
+      const resolvedEvidenceDir = path.resolve(flags.evidenceBaseDir);
+      const independencePolicy: IndependencePolicy =
+        flags.independencePolicyExplicit === true
+          ? flags.independencePolicy
+          : scenario === "strict_independence"
+            ? "strict_cross_model"
+            : "independent_session";
+      const baselineRef = computeDeliveryRecordsBaselineRef();
+      const configSnapshot = buildV02CConfigSnapshot({
+        workspaceKey,
+        evidenceDir: resolvedEvidenceDir,
+        independencePolicy,
+        timeoutMs: flags.timeoutMs ?? 15_000,
+        baselineRef,
+        scenario,
+        limits: profileRes.limits,
+        faults: profileRes.faults,
+      });
+      const resolvedDbPath = path.resolve(flags.stateDbPath ?? getDefaultStateDbPath(resolvedEvidenceDir));
+      const store = new SqliteStateStore({ dbPath: resolvedDbPath });
+      try {
+        const orchestrator = new V02COrchestrator(store, resolvedEvidenceDir);
+        const created = orchestrator.createTask({
+          taskId: flags.taskId ?? `task-v02c-${randomUUID().slice(0, 12)}`,
+          workspaceKey,
+          baselineRef,
+          rawRequirement,
+          configSnapshot,
+          evidenceDir: resolvedEvidenceDir,
+          limits: profileRes.limits,
+        });
+        const payload = { stateDbPath: resolvedDbPath, ...created };
+        if (flags.json) process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+        else {
+          process.stdout.write(
+            `Created V02-C task ${created.task.taskId} (status=${created.task.status}, scenario=${scenario}, db=${resolvedDbPath}, initialNodes=${created.initialNodes.map((node) => node.nodeKey).join(", ")})\n`,
+          );
+        }
+        return 0;
+      } finally {
+        store.close();
       }
     }
     const workspaceKey = flags.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
@@ -885,6 +1005,38 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       flags.evidenceBaseDirExplicit === true
         ? flags.evidenceBaseDir
         : (persistedTask?.evidenceDir ?? flags.evidenceBaseDir);
+    if (persistedTask?.workflowMode === "four_role_v02c") {
+      if (flags.workflowMode !== undefined && flags.workflowMode !== "four_role_v02c") {
+        throw new Error(
+          `Resume --workflow-mode (${flags.workflowMode}) conflicts with persisted task workflowMode (four_role_v02c).`,
+        );
+      }
+      const limitOverrides = readV02CLimitOverrides(flags);
+      const result: V02CRunResult = await resumeV02CFourRoleTask({
+        taskId: targetTaskId,
+        evidenceBaseDir: effectiveEvidenceDir,
+        evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,
+        stateDbPath: dbPath,
+        ...(flags.v02cScenario !== undefined ? { scenario: flags.v02cScenario } : {}),
+        ...(hasV02CLimitOverrides(flags) ? { limits: limitOverrides } : {}),
+        ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+        workspaceKeyExplicit: flags.workspaceKeyExplicit === true,
+        ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+        ...(flags.independencePolicyExplicit === true
+          ? { independencePolicy: flags.independencePolicy, independencePolicyExplicit: true }
+          : {}),
+        ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs, timeoutMsExplicit: true } : {}),
+        ...(flags.maxStages !== undefined ? { maxStagesToExecute: flags.maxStages } : {}),
+        ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+        ...(flags.signal !== undefined ? { signal: flags.signal } : {}),
+      });
+      if (flags.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else if (result.report !== null) process.stdout.write(formatV02CFourRoleReportHuman(result.report));
+      else if (result.detail !== null) process.stdout.write(formatTaskDetailHuman(result.detail));
+      else process.stdout.write(`Task ${result.taskId}: paused\n`);
+      if (result.paused) return 0;
+      return result.report !== null && result.report.status === "passed" && result.report.deliveryEligible ? 0 : 1;
+    }
     if (persistedTask?.workflowMode === "four_role_v02b") {
       if (flags.workflowMode !== undefined && flags.workflowMode !== "four_role_v02b") {
         throw new Error(
@@ -962,7 +1114,11 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       if (!isWorkflowMode(flags.workflowMode)) {
         throw new Error(`Invalid --workflow-mode: ${String(flags.workflowMode)}`);
       }
-      if (flags.workflowMode !== "collab_v01" && flags.workflowMode !== "four_role_v02b") {
+      if (
+        flags.workflowMode !== "collab_v01" &&
+        flags.workflowMode !== "four_role_v02b" &&
+        flags.workflowMode !== "four_role_v02c"
+      ) {
         throw new Error(
           `Workflow mode "${flags.workflowMode}" is not executable by "task run" (role_not_implemented; test_plan/verify executors are not yet implemented). Refusing to silently switch to "collab_v01".`,
         );
@@ -974,6 +1130,36 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       flags.evidenceBaseDirExplicit === true
         ? flags.evidenceBaseDir
         : (persistedTask?.evidenceDir ?? flags.evidenceBaseDir);
+    const isFourRoleV02C =
+      flags.workflowMode === "four_role_v02c" ||
+      (flags.workflowMode === undefined && persistedTask?.workflowMode === "four_role_v02c");
+    if (isFourRoleV02C) {
+      const limitOverrides = readV02CLimitOverrides(flags);
+      const result: V02CRunResult = await runV02CFourRoleTask({
+        ...(flags.taskId !== undefined ? { taskId: flags.taskId } : {}),
+        evidenceBaseDir: effectiveEvidenceDir,
+        evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,
+        stateDbPath: dbPath,
+        ...(flags.workspaceKey !== undefined ? { workspaceKey: flags.workspaceKey } : {}),
+        workspaceKeyExplicit: flags.workspaceKeyExplicit === true,
+        ...(flags.requirement !== undefined ? { requirement: flags.requirement } : {}),
+        ...(flags.v02cScenario !== undefined ? { scenario: flags.v02cScenario } : {}),
+        ...(flags.independencePolicyExplicit === true
+          ? { independencePolicy: flags.independencePolicy, independencePolicyExplicit: true }
+          : {}),
+        ...(flags.timeoutMs !== undefined ? { timeoutMs: flags.timeoutMs, timeoutMsExplicit: true } : {}),
+        ...(flags.maxStages !== undefined ? { maxStagesToExecute: flags.maxStages } : {}),
+        ...(hasV02CLimitOverrides(flags) ? { limits: limitOverrides } : {}),
+        ...(flags.repoPath !== undefined ? { repoPath: flags.repoPath } : {}),
+        ...(flags.signal !== undefined ? { signal: flags.signal } : {}),
+      });
+      if (flags.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else if (result.report !== null) process.stdout.write(formatV02CFourRoleReportHuman(result.report));
+      else if (result.detail !== null) process.stdout.write(formatTaskDetailHuman(result.detail));
+      else process.stdout.write(`Task ${result.taskId}: paused\n`);
+      if (result.paused) return 0;
+      return result.report !== null && result.report.status === "passed" && result.report.deliveryEligible ? 0 : 1;
+    }
     const isFourRoleV02B =
       flags.workflowMode === "four_role_v02b" ||
       (flags.workflowMode === undefined && persistedTask?.workflowMode === "four_role_v02b");
@@ -1172,14 +1358,80 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
           `Inspect --workspace-key (${flags.workspaceKey}) conflicts with persisted task workspaceKey (${task.workspaceKey}); refusing to inspect with mismatched workspace.`,
         );
       }
-      const orchestrator = new TaskOrchestrator(store, path.resolve(task.evidenceDir));
-      const inspection = await orchestrator.inspectTaskRecovery(taskId);
+      const inspection = task.workflowMode === "four_role_v02c"
+        ? new V02COrchestrator(store, path.resolve(task.evidenceDir)).inspectRecovery(taskId)
+        : await new TaskOrchestrator(store, path.resolve(task.evidenceDir)).inspectTaskRecovery(taskId);
       if (flags.json) {
         process.stdout.write(`${JSON.stringify(inspection, null, 2)}\n`);
       } else {
         process.stdout.write(formatRecoveryHuman(inspection));
       }
       return inspection.canResume || inspection.verdict === "already_terminal" ? 0 : 1;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (sub === "decisions") {
+    const taskId = flags.positional[0] ?? flags.taskId;
+    if (taskId === undefined) throw new Error("Missing <taskId> argument for task decisions command.");
+    if (!existsSync(dbPath)) throw new Error(`Task not found: ${taskId}`);
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const task = store.getTask(taskId);
+      if (task === null) throw new Error(`Task not found: ${taskId}`);
+      const orchestrator = new V02COrchestrator(store, path.resolve(task.evidenceDir));
+      const decisions = orchestrator.refreshDecisions(taskId);
+      const pending = decisions.filter((item) => item.status === "pending").at(-1) ?? null;
+      const payload = {
+        taskId,
+        taskStatus: store.getTask(taskId)?.status ?? task.status,
+        checkedAt: new Date().toISOString(),
+        pendingDecisionId: pending?.decisionId ?? null,
+        decisions,
+      };
+      if (flags.json) process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      else {
+        const lines = [`Task ${taskId}: ${String(decisions.length)} decision(s), pending=${pending?.decisionId ?? "(none)"}`];
+        for (const item of decisions) {
+          lines.push(
+            `- ${item.decisionId} [${item.status}] req=v${String(item.requirementVersion)} candidate=${item.candidateId ?? "(none)"} expires=${item.expiresAt} chosen=${item.chosenOption ?? "(none)"} resultingReq=${item.resultingRequirementVersion === null ? "(none)" : `v${String(item.resultingRequirementVersion)}`}`,
+          );
+          if (item.status === "pending") {
+            lines.push(`  Q: ${redactText(item.question)}`);
+            for (const option of item.options) {
+              lines.push(`  - ${option.option}${option.recommended ? " (recommended)" : ""}: ${redactText(option.label)} | ${redactText(option.impact)}`);
+            }
+          }
+        }
+        process.stdout.write(`${lines.join("\n")}\n`);
+      }
+      return 0;
+    } finally {
+      store.close();
+    }
+  }
+
+  if (sub === "decide") {
+    const taskId = flags.positional[0] ?? flags.taskId;
+    if (taskId === undefined) throw new Error("Missing <taskId> argument for task decide command.");
+    if (flags.decisionId === undefined || flags.decisionOption === undefined) {
+      throw new Error("task decide requires both --decision-id <id> and --option <option>.");
+    }
+    if (!existsSync(dbPath)) throw new Error(`Task not found: ${taskId}`);
+    const store = new SqliteStateStore({ dbPath });
+    try {
+      const task = store.getTask(taskId);
+      const evidenceDir = task !== null ? path.resolve(task.evidenceDir) : path.resolve(flags.evidenceBaseDir);
+      const orchestrator = new V02COrchestrator(store, evidenceDir);
+      const result = orchestrator.decide({ taskId, decisionId: flags.decisionId, option: flags.decisionOption });
+      if (flags.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      else {
+        process.stdout.write(
+          `Decision ${flags.decisionId} on task ${taskId}: accepted=${String(result.accepted)} idempotent=${String(result.idempotent)}${result.failureCode !== null ? ` failureCode=${result.failureCode}` : ""} resultingRequirementVersion=${result.resultingRequirementVersion === null ? "(none)" : `v${String(result.resultingRequirementVersion)}`}\n${redactText(result.reason)}\n`,
+        );
+      }
+      return result.accepted ? 0 : 1;
     } finally {
       store.close();
     }
@@ -1195,6 +1447,46 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
     }
     const store = new SqliteStateStore({ dbPath });
     try {
+      const persistedTask = store.getTask(taskId);
+      if (persistedTask?.workflowMode === "four_role_v02c") {
+        const orchestrator = new V02COrchestrator(store, path.resolve(persistedTask.evidenceDir));
+        const cancelReason = flags.reason ?? "Cancelled via CLI.";
+        let result = orchestrator.cancelTask(taskId, cancelReason);
+        if (result.cancellationState === "cancelling") {
+          const deadline = Date.now() + (flags.timeoutMs ?? 15_000);
+          while (Date.now() < deadline && !flags.signal?.aborted) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 50));
+            const latest = store.getTask(taskId);
+            if (latest === null) break;
+            if (latest.status === "cancelled") {
+              result = {
+                ...result,
+                cancelled: true,
+                cancellationState: "cancelled",
+                task: latest,
+                reason: latest.statusReason ?? cancelReason,
+                preservedEvidenceCount: store.listEvidences(taskId).length,
+              };
+              break;
+            }
+            if (latest.status === "needs_inspection") {
+              result = {
+                ...result,
+                cancelled: false,
+                cancellationState: "needs_inspection",
+                task: latest,
+                reason: latest.statusReason ?? "Cancellation exit was not confirmed; inspection required.",
+                preservedEvidenceCount: store.listEvidences(taskId).length,
+              };
+              break;
+            }
+          }
+        }
+        const payload = { ...result, task: result.task };
+        if (flags.json) process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+        else process.stdout.write(`Cancel task ${taskId} (state=${result.cancellationState}, preservedEvidences=${String(result.preservedEvidenceCount)}): ${redactText(result.reason)}\n`);
+        return result.cancellationState === "cancelled" ? 0 : 1;
+      }
       const orchestrator = new TaskOrchestrator(store, flags.evidenceBaseDir);
       const cancelReason = flags.reason ?? "Cancelled via CLI.";
       let result = orchestrator.cancelTask(taskId, cancelReason);

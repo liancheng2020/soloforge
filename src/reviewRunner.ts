@@ -2800,6 +2800,7 @@ export async function listReviewIds(evidenceBaseDir: string): Promise<readonly s
       (name) =>
         name.startsWith("review-") &&
         !name.startsWith("review-v02b-") &&
+        !name.startsWith("review-v02c-") &&
         SAFE_RUN_ID_PATTERN.test(name),
     )
     .sort();

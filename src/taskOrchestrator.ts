@@ -70,6 +70,7 @@ import type {
   V02BSealedTestPlan,
   V02BVerificationReport,
 } from "./v02bVerifier.js";
+import { V02COrchestrator } from "./v02cOrchestrator.js";
 import { readWriterLockState } from "./writerLock.js";
 
 export const DEFAULT_VERIFICATION_PLAN_VERSION = "v01-fixture-assertions-v1";
@@ -5035,6 +5036,38 @@ export class TaskOrchestrator {
         matchedEvidenceIds: [],
       };
     }
+    if (task.workflowMode === "four_role_v02c") {
+      const authoritative = new V02COrchestrator(
+        this.store,
+        this.resolveTaskEvidenceDir(task),
+      ).verifyCandidateAuthorization(taskId, candidateId);
+      if (!authoritative.authorized) return authoritative;
+      if (
+        options?.expectedRequirementVersion !== undefined &&
+        authoritative.requirementVersion !== options.expectedRequirementVersion
+      ) {
+        return {
+          ...authoritative,
+          authorized: false,
+          failureCode: "stale_requirement_version",
+          reason: `V02-C candidate belongs to requirement v${String(authoritative.requirementVersion)}, expected v${String(options.expectedRequirementVersion)}.`,
+          matchedEvidenceIds: [],
+        };
+      }
+      if (
+        options?.expectedVerificationPlanVersion !== undefined &&
+        authoritative.verificationPlanVersion !== options.expectedVerificationPlanVersion
+      ) {
+        return {
+          ...authoritative,
+          authorized: false,
+          failureCode: "evidence_version_mismatch",
+          reason: `V02-C candidate is authorized under plan ${String(authoritative.verificationPlanVersion)}, not expected ${options.expectedVerificationPlanVersion}.`,
+          matchedEvidenceIds: [],
+        };
+      }
+      return authoritative;
+    }
     const candidate = this.store.getCandidate(candidateId);
     if (candidate === null || candidate.taskId !== taskId) {
       return {
@@ -5380,6 +5413,12 @@ export class TaskOrchestrator {
     if (preTask === null) {
       throw new Error(`Task not found: ${taskId}`);
     }
+    if (preTask.workflowMode === "four_role_v02c") {
+      return new V02COrchestrator(
+        this.store,
+        this.resolveTaskEvidenceDir(preTask),
+      ).inspectRecovery(taskId);
+    }
     const preTaskEvidenceDir = this.resolveTaskEvidenceDir(preTask);
     const writerLock = await readWriterLockState(preTaskEvidenceDir);
     return this.store.runInTransaction<RecoveryInspectionResult>(() => {
@@ -5522,7 +5561,14 @@ export class TaskOrchestrator {
 
       let activeWriterDetected = false;
       if (workspaceLease !== null) {
-        if (workspaceLease.status === "blocked_unconfirmed_exit") {
+        if (workspaceLease.status === "waiting_decision") {
+          if (workspaceLease.taskId !== task.taskId) {
+            blockers.push(
+              `Workspace "${task.workspaceKey}" is reserved by waiting task ${workspaceLease.taskId}; its compute slot is released but the repository mutex remains held.`,
+            );
+            failureCodes.push("writer_busy");
+          }
+        } else if (workspaceLease.status === "blocked_unconfirmed_exit") {
           blockers.push(
             `Workspace lease is blocked due to unconfirmed exit (${workspaceLease.reason}).`,
           );
@@ -5647,6 +5693,34 @@ export class TaskOrchestrator {
           blockers.push(check.reason);
           failureCodes.push(check.exists ? "evidence_digest_mismatch" : "evidence_missing");
         }
+      }
+
+      if (task.workflowMode === "four_role_v02c" && task.status === "waiting_decision" && blockers.length === 0) {
+        const decisions = this.store.listV02CDecisions(taskId);
+        const pending = decisions.find((item) => item.status === "pending");
+        const activePending = pending !== undefined && Date.parse(pending.expiresAt) > Date.now();
+        return {
+          taskId,
+          verdict: "waiting_decision",
+          canResume: false,
+          taskStatus: task.status,
+          requiresExplicitPaidAuthorization,
+          nextReadyNodeIds: [],
+          blockers: [
+            activePending
+              ? `Waiting for local human decision ${pending.decisionId}; no model progress query is issued.`
+              : "Pending decision expired without automatic approval; an explicit fresh decision or cancellation is required.",
+          ],
+          failureCodes: [activePending ? "decision_pending" : "decision_expired"],
+          workspaceLease: this.store.getWorkspaceLease(task.workspaceKey),
+          writerLockPresent: writerLock !== null,
+          writerLockStatus: writerLock?.status ?? null,
+          unsealedAttemptIds: [],
+          evidenceFailures,
+          summary: activePending
+            ? "Task is waiting_decision; the repository mutex is retained and the compute slot is released."
+            : "Task decision expired without automatic approval.",
+        };
       }
       if (isFourRoleV02BWorkflow(task.workflowMode)) {
         const v02bAudit = this.auditV02BEvidenceIntegrity(taskId);

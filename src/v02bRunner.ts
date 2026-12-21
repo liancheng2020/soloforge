@@ -304,7 +304,7 @@ function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
-function buildMockParticipantSummary(
+export function buildMockParticipantSummary(
   role: "designer" | "developer" | "tester" | "reviewer",
   sessionId: string,
 ): RoleParticipantSummary {

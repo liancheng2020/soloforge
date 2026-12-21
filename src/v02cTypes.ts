@@ -1,0 +1,391 @@
+import type {
+  CandidateAuthorizationResult,
+  CandidateStatus,
+  NodeRole,
+  TaskDetailSnapshot,
+  TaskRecord,
+  TaskStatus,
+} from "./stateTypes.js";
+import type {
+  CrossModelIndependenceReport,
+  IndependencePolicy,
+  NumberedAcceptanceCriterion,
+  RunStatus,
+} from "./types.js";
+import type { V02BMinimalFailureHandoff } from "./v02bVerifier.js";
+
+export const V02C_SCENARIOS = [
+  "normal",
+  "authority_violation",
+  "supplement_defect",
+  "supplement_correct",
+  "human_ambiguity",
+  "human_ambiguity_review",
+  "no_progress",
+  "different_defects",
+  "role_limit",
+  "stage_timeout",
+  "task_time_limit",
+  "human_wait",
+  "environment_error",
+  "strict_independence",
+] as const;
+export type V02CScenario = (typeof V02C_SCENARIOS)[number];
+
+export const V02C_DISAGREEMENT_CATEGORIES = [
+  "hard_check_violation",
+  "implementation_defect",
+  "evidence_insufficient",
+  "acceptance_ambiguity",
+  "environment_error",
+  "tool_missing",
+  "permission_denied",
+  "no_progress",
+  "execution_limit",
+  "independence_blocked",
+  "candidate_passed",
+] as const;
+export type V02CDisagreementCategory = (typeof V02C_DISAGREEMENT_CATEGORIES)[number];
+
+export const V02C_DECISION_STATUSES = [
+  "pending",
+  "resolved",
+  "expired",
+  "cancelled",
+] as const;
+export type V02CDecisionStatus = (typeof V02C_DECISION_STATUSES)[number];
+
+export const V02C_LIMIT_DEFAULTS = {
+  maxStageMs: 15 * 60 * 1000,
+  maxTaskMs: 45 * 60 * 1000,
+  maxReworkRounds: 2,
+  maxRoleStarts: 12,
+  maxSafeRetries: 2,
+  decisionTtlMs: 24 * 60 * 60 * 1000,
+} as const;
+
+export interface V02CLimits {
+  readonly maxStageMs: number;
+  readonly maxTaskMs: number;
+  readonly maxReworkRounds: number;
+  readonly maxRoleStarts: number;
+  readonly maxSafeRetries: number;
+  readonly decisionTtlMs: number;
+}
+
+export interface V02CTaskPolicy extends V02CLimits {
+  readonly taskId: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface V02CRequirementChange {
+  readonly reason: string;
+  readonly rawRequirementSuffix: string;
+  readonly frozenRequirementSummary: string;
+  readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
+}
+
+export interface V02CDecisionOption {
+  readonly option: string;
+  readonly label: string;
+  readonly impact: string;
+  readonly recommended: boolean;
+  readonly requirementChange?: V02CRequirementChange;
+}
+
+export interface V02CDecisionRecord {
+  readonly decisionId: string;
+  readonly taskId: string;
+  readonly issueKey: string;
+  readonly nodeId: string | null;
+  readonly attemptId: string | null;
+  readonly requirementVersion: number;
+  readonly candidateId: string | null;
+  readonly status: V02CDecisionStatus;
+  readonly question: string;
+  readonly description: string;
+  readonly options: readonly V02CDecisionOption[];
+  readonly recommendedOption: string;
+  readonly evidenceRefs: readonly string[];
+  readonly createdAt: string;
+  readonly expiresAt: string;
+  readonly resolvedAt: string | null;
+  readonly chosenOption: string | null;
+  readonly finalDecisionSummary: string | null;
+  readonly resultingRequirementVersion: number | null;
+  readonly statusReason: string | null;
+}
+
+export interface V02CDecisionRequestInput {
+  readonly taskId: string;
+  readonly issueKey: string;
+  readonly nodeId?: string | null;
+  readonly attemptId?: string | null;
+  readonly candidateId?: string | null;
+  readonly requirementVersion?: number;
+  readonly question: string;
+  readonly description: string;
+  readonly options: readonly V02CDecisionOption[];
+  readonly recommendedOption: string;
+  readonly evidenceRefs: readonly string[];
+}
+
+export interface V02CDecisionRequestResult {
+  readonly ok: boolean;
+  readonly deduplicated: boolean;
+  readonly decision: V02CDecisionRecord | null;
+  readonly failureCode: string | null;
+  readonly reason: string;
+}
+
+export interface V02CDecideInput {
+  readonly taskId: string;
+  readonly decisionId: string;
+  readonly option: string;
+}
+
+export interface V02CDecideResult {
+  readonly accepted: boolean;
+  readonly idempotent: boolean;
+  readonly failureCode: string | null;
+  readonly reason: string;
+  readonly decision: V02CDecisionRecord | null;
+  readonly task: TaskRecord | null;
+  readonly resultingRequirementVersion: number | null;
+}
+
+export interface V02CUsageLedgerEntry {
+  readonly quotaKey: string;
+  readonly taskId: string;
+  readonly nodeId: string | null;
+  readonly attemptId: string | null;
+  readonly role: NodeRole | null;
+  readonly category: "role_start" | "programmatic_verify";
+  readonly units: number;
+  readonly modelApiRequests: number;
+  readonly safeRetry: boolean;
+  readonly logicalRound: number | null;
+  readonly startedAt: string;
+  readonly finishedAt: string | null;
+  readonly elapsedMs: number;
+  readonly unknownCost: true;
+  readonly createdAt: string;
+}
+
+export interface V02CUsageSummary {
+  readonly roleStarts: number;
+  readonly roleStartsByRole: Readonly<Record<NodeRole, number>>;
+  readonly developerReworkRounds: number;
+  readonly programmaticVerifications: number;
+  readonly safeRetryAttempts: number;
+  readonly modelApiRequests: number;
+  readonly elapsedExecutionMs: number;
+  readonly costUsd: null;
+  readonly costBasis: "unknown";
+  readonly costNote: string;
+  readonly limits: V02CLimits;
+  readonly remaining: {
+    readonly taskExecutionMs: number;
+    readonly reworkRounds: number;
+    readonly roleStarts: number;
+    readonly safeRetries: number;
+  };
+}
+
+export interface V02CDisagreementRecord {
+  readonly decisionRecordId: number;
+  readonly taskId: string;
+  readonly requirementVersion: number;
+  readonly round: number | null;
+  readonly nodeId: string | null;
+  readonly attemptId: string | null;
+  readonly candidateId: string | null;
+  readonly candidateDigest: string | null;
+  readonly category: V02CDisagreementCategory;
+  readonly reason: string;
+  readonly criterionIds: readonly string[];
+  readonly evidenceRefs: readonly string[];
+  readonly failureSignature: string | null;
+  readonly nextAction: string;
+  readonly createdAt: string;
+}
+
+export interface V02CPlanRevisionRecord {
+  readonly id: number;
+  readonly taskId: string;
+  readonly requirementVersion: number;
+  readonly revision: number;
+  readonly verificationPlanVersion: string;
+  readonly previousPlanVersion: string | null;
+  readonly planEvidenceId: string;
+  readonly testerSessionId: string;
+  readonly caseIds: readonly string[];
+  readonly addedCaseIds: readonly string[];
+  readonly correctedCaseIds: readonly string[];
+  readonly changeReason: string;
+  readonly requestedByDecisionId: string | null;
+  readonly createdAt: string;
+}
+
+export interface V02CFailureObservation {
+  readonly id: number;
+  readonly taskId: string;
+  readonly requirementVersion: number;
+  readonly developerRound: number;
+  readonly candidateId: string;
+  readonly verificationPlanVersion: string;
+  readonly verificationNodeId: string;
+  readonly verificationAttemptId: string;
+  readonly failureCategory: string;
+  readonly criteriaIds: readonly string[];
+  readonly actualResults: readonly {
+    readonly caseId: string;
+    readonly criterionId: string;
+    readonly actual: string;
+  }[];
+  readonly signature: string;
+  readonly createdAt: string;
+}
+
+export interface V02CFaults {
+  readonly ambiguityAt?: "design" | "review";
+  readonly verifierTransientFailures?: number;
+  readonly environmentFailureKind?: "environment_error" | "permission_denied" | "tool_missing";
+  readonly stageDurationsMs?: Partial<Record<"design" | "test_plan" | "develop" | "verify" | "review", number>>;
+  readonly roleDelaysMs?: Partial<Record<"design" | "test_plan" | "develop" | "review", number>>;
+  readonly simulatedHumanWaitMs?: number;
+  readonly unconfirmedTimeout?: boolean;
+  readonly developerReplayFault?:
+    | "cancelled_confirmed"
+    | "cancelled_unconfirmed"
+    | "failed"
+    | "unconfirmed_exit";
+  readonly verifierCancellationFault?: "cancelled_confirmed" | "cancelled_unconfirmed";
+  readonly verifierWorkDelayMs?: number;
+  readonly beforeReviewCommit?: (context: {
+    readonly taskId: string;
+    readonly nodeId: string;
+    readonly attemptId: string;
+    readonly candidateId: string;
+    readonly reviewReportPath: string;
+  }) => Promise<void> | void;
+}
+
+export interface V02CClock {
+  now(): number;
+  advance?(ms: number): void;
+}
+
+export interface V02CRunOptions {
+  readonly taskId?: string;
+  readonly resumeOnly?: boolean;
+  readonly evidenceBaseDir?: string;
+  readonly evidenceBaseDirExplicit?: boolean;
+  readonly stateDbPath?: string;
+  readonly workspaceKey?: string;
+  readonly workspaceKeyExplicit?: boolean;
+  readonly requirement?: string;
+  readonly independencePolicy?: IndependencePolicy;
+  readonly independencePolicyExplicit?: boolean;
+  readonly timeoutMs?: number;
+  readonly timeoutMsExplicit?: boolean;
+  readonly maxStagesToExecute?: number;
+  readonly repoPath?: string;
+  readonly scenario?: V02CScenario;
+  readonly limits?: Partial<V02CLimits>;
+  readonly faults?: V02CFaults;
+  readonly clock?: V02CClock;
+  readonly signal?: AbortSignal;
+}
+
+export interface V02CHardCheckResult {
+  readonly id: string;
+  readonly passed: boolean;
+  readonly reason: string;
+  readonly evidenceRefs: readonly string[];
+}
+
+export interface V02CCandidateTrace {
+  readonly candidateId: string;
+  readonly round: number;
+  readonly sourceRunId: string;
+  readonly candidateDigest: string;
+  readonly diffPath: string;
+  readonly developerReportPath: string;
+  readonly status: CandidateStatus;
+  readonly verificationPlanVersions: readonly string[];
+  readonly verificationPassed: boolean | null;
+  readonly reviewReportPaths: readonly string[];
+  readonly failedCriteria: readonly string[];
+  readonly authorization: CandidateAuthorizationResult;
+}
+
+export type V02CRunStatus = RunStatus | "waiting_decision";
+
+export interface V02CFourRoleReport {
+  readonly schemaVersion: "v02c-four-role-report.1";
+  readonly workflowMode: "four_role_v02c";
+  readonly collabId: string;
+  readonly taskId: string;
+  readonly simulated: true;
+  readonly executionMode: "mock";
+  readonly verifierIsAgent: false;
+  readonly scenario: V02CScenario;
+  readonly stateDbPath: string;
+  readonly evidenceDir: string;
+  readonly status: V02CRunStatus;
+  readonly taskStatus: TaskStatus;
+  readonly deliveryEligible: boolean;
+  readonly failureCode: string | null;
+  readonly stopReason: string;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  readonly requestedIndependencePolicy: IndependencePolicy;
+  readonly independence: CrossModelIndependenceReport | null;
+  readonly requirementVersion: number;
+  readonly baselineRef: string;
+  readonly designReportPath: string | null;
+  readonly testPlanPath: string | null;
+  readonly verificationPlanVersion: string | null;
+  readonly candidates: readonly V02CCandidateTrace[];
+  readonly reworkHandoff: V02BMinimalFailureHandoff | null;
+  readonly finalCandidateId: string | null;
+  readonly finalAuthorization: CandidateAuthorizationResult | null;
+  readonly criteriaResults: readonly {
+    readonly id: string;
+    readonly status: "pass" | "fail" | "insufficient_evidence";
+    readonly evidence: string;
+  }[];
+  readonly hardChecks: readonly V02CHardCheckResult[];
+  readonly disagreements: readonly V02CDisagreementRecord[];
+  readonly decisions: readonly V02CDecisionRecord[];
+  readonly pendingDecisionId: string | null;
+  readonly planRevisions: readonly V02CPlanRevisionRecord[];
+  readonly supplementRecords: readonly {
+    readonly verificationPlanVersion: string;
+    readonly previousPlanVersion: string | null;
+    readonly reason: string;
+    readonly preservedCaseCount: number;
+    readonly addedCaseIds: readonly string[];
+  }[];
+  readonly failureObservations: readonly V02CFailureObservation[];
+  readonly developerReworkRounds: number;
+  readonly usage: V02CUsageSummary;
+  readonly progressQueryCount: 0;
+  readonly orchestratorDecision: string;
+  readonly sanitizedError: string | null;
+  readonly reportPath: string;
+}
+
+export interface V02CRunResult {
+  readonly taskId: string;
+  readonly stateDbPath: string;
+  readonly evidenceDir: string;
+  readonly paused: boolean;
+  readonly waitingForDecision: boolean;
+  readonly resumed: boolean;
+  readonly report: V02CFourRoleReport | null;
+  readonly detail: TaskDetailSnapshot | null;
+}

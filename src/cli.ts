@@ -65,6 +65,9 @@ import {
 } from "./types.js";
 import { listV02BReportIds, readV02BReport } from "./v02bReport.js";
 import type { V02BFourRoleReport } from "./v02bRunner.js";
+import { formatV02CFourRoleReportHuman } from "./v02cDemo.js";
+import { listV02CReportIds, readV02CReport } from "./v02cReport.js";
+import type { V02CScenario } from "./v02cTypes.js";
 
 let activeRuntimeSecrets: readonly string[] = [];
 
@@ -134,6 +137,15 @@ interface ParsedFlags {
   readonly workspaceKey?: string;
   readonly workspaceKeyExplicit: boolean;
   readonly workflowMode?: WorkflowMode;
+  readonly v02cScenario?: V02CScenario;
+  readonly decisionId?: string;
+  readonly decisionOption?: string;
+  readonly maxStageMs?: number;
+  readonly maxTaskMs?: number;
+  readonly maxReworkRounds?: number;
+  readonly maxRoleStarts?: number;
+  readonly maxSafeRetries?: number;
+  readonly decisionTtlMs?: number;
   readonly maxStages?: number;
   readonly afterSeq?: number;
   readonly statusFilter?: TaskStatus;
@@ -168,6 +180,15 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
   let workspaceKey: string | undefined;
   let workspaceKeyExplicit = false;
   let workflowMode: WorkflowMode | undefined;
+  let v02cScenario: V02CScenario | undefined;
+  let decisionId: string | undefined;
+  let decisionOption: string | undefined;
+  let maxStageMs: number | undefined;
+  let maxTaskMs: number | undefined;
+  let maxReworkRounds: number | undefined;
+  let maxRoleStarts: number | undefined;
+  let maxSafeRetries: number | undefined;
+  let decisionTtlMs: number | undefined;
   let maxStages: number | undefined;
   let afterSeq: number | undefined;
   let statusFilter: TaskStatus | undefined;
@@ -250,12 +271,66 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
     } else if (token === "--disclosure") {
       disclosure = true;
     } else if (token === "--scenario") {
-      if (next === undefined || !isMockScenario(next)) {
+      if (
+        next !== undefined &&
+        [
+          "normal",
+          "authority_violation",
+          "supplement_defect",
+          "supplement_correct",
+          "human_ambiguity",
+          "human_ambiguity_review",
+          "no_progress",
+          "different_defects",
+          "role_limit",
+          "stage_timeout",
+          "task_time_limit",
+          "human_wait",
+          "environment_error",
+          "strict_independence",
+        ].includes(next)
+      ) {
+        v02cScenario = next as V02CScenario;
+        i += 1;
+      } else if (next === undefined || !isMockScenario(next)) {
         throw new Error(
-          `Invalid --scenario value "${String(next)}". Allowed: ${MOCK_SCENARIOS.join(", ")}`,
+          `Invalid --scenario value "${String(next)}". Allowed: ${MOCK_SCENARIOS.join(", ")} or a V02-C scenario`,
         );
+      } else {
+        scenario = next;
+        i += 1;
       }
-      scenario = next;
+    } else if (token === "--v02c-scenario") {
+      if (
+        next === undefined ||
+        ![
+          "normal",
+          "authority_violation",
+          "supplement_defect",
+          "supplement_correct",
+          "human_ambiguity",
+          "human_ambiguity_review",
+          "no_progress",
+          "different_defects",
+          "role_limit",
+          "stage_timeout",
+          "task_time_limit",
+          "human_wait",
+          "environment_error",
+          "strict_independence",
+        ].includes(next)
+      ) {
+        throw new Error(`Invalid --v02c-scenario value "${String(next)}".`);
+      }
+      v02cScenario = next as V02CScenario;
+      i += 1;
+    } else if (token === "--decision-id") {
+      if (next === undefined || next.trim().length === 0) throw new Error("Missing value for --decision-id.");
+      decisionId = next;
+      i += 1;
+    } else if (token === "--option") {
+      if (next === undefined || next.trim().length === 0) throw new Error("Missing value for --option.");
+      decisionOption = next;
       i += 1;
     } else if (token === "--evidence-dir") {
       if (next === undefined || next.trim().length === 0) {
@@ -326,6 +401,25 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
       }
       timeoutMs = parsed;
       i += 1;
+    } else if (
+      token === "--limit-stage-ms" ||
+      token === "--limit-task-ms" ||
+      token === "--limit-rework" ||
+      token === "--max-role-starts" ||
+      token === "--limit-safe-retries" ||
+      token === "--decision-ttl-ms"
+    ) {
+      const parsed = next === undefined ? Number.NaN : Number.parseInt(next, 10);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error(`Invalid positive integer for ${token}: ${String(next)}`);
+      }
+      if (token === "--limit-stage-ms") maxStageMs = parsed;
+      else if (token === "--limit-task-ms") maxTaskMs = parsed;
+      else if (token === "--limit-rework") maxReworkRounds = parsed;
+      else if (token === "--max-role-starts") maxRoleStarts = parsed;
+      else if (token === "--limit-safe-retries") maxSafeRetries = parsed;
+      else decisionTtlMs = parsed;
+      i += 1;
     } else if (token === "--repo") {
       if (next === undefined) {
         throw new Error("Missing value for --repo.");
@@ -366,6 +460,15 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
     ...(workspaceKey !== undefined ? { workspaceKey } : {}),
     workspaceKeyExplicit,
     ...(workflowMode !== undefined ? { workflowMode } : {}),
+    ...(v02cScenario !== undefined ? { v02cScenario } : {}),
+    ...(decisionId !== undefined ? { decisionId } : {}),
+    ...(decisionOption !== undefined ? { decisionOption } : {}),
+    ...(maxStageMs !== undefined ? { maxStageMs } : {}),
+    ...(maxTaskMs !== undefined ? { maxTaskMs } : {}),
+    ...(maxReworkRounds !== undefined ? { maxReworkRounds } : {}),
+    ...(maxRoleStarts !== undefined ? { maxRoleStarts } : {}),
+    ...(maxSafeRetries !== undefined ? { maxSafeRetries } : {}),
+    ...(decisionTtlMs !== undefined ? { decisionTtlMs } : {}),
     ...(maxStages !== undefined ? { maxStages } : {}),
     ...(afterSeq !== undefined ? { afterSeq } : {}),
     ...(statusFilter !== undefined ? { statusFilter } : {}),
@@ -790,6 +893,14 @@ function emitV02BReport(report: V02BFourRoleReport, asJson: boolean): void {
   }
 }
 
+function emitV02CReport(report: Parameters<typeof formatV02CFourRoleReportHuman>[0], asJson: boolean): void {
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+  } else {
+    process.stdout.write(formatV02CFourRoleReportHuman(report));
+  }
+}
+
 function formatCollabPlan(plan: CollabPreExecutionPlan, includeDisclosure: boolean): string {
   const lines: string[] = [
     "=== SoloForge V01-C2 Multi-Role Offline Preflight & Call Plan ===",
@@ -931,6 +1042,15 @@ async function main(): Promise<void> {
         ...(taskFlags.workspaceKey !== undefined ? { workspaceKey: taskFlags.workspaceKey } : {}),
         workspaceKeyExplicit: taskFlags.workspaceKeyExplicit,
         ...(taskFlags.workflowMode !== undefined ? { workflowMode: taskFlags.workflowMode } : {}),
+        ...(taskFlags.v02cScenario !== undefined ? { v02cScenario: taskFlags.v02cScenario } : {}),
+        ...(taskFlags.decisionId !== undefined ? { decisionId: taskFlags.decisionId } : {}),
+        ...(taskFlags.decisionOption !== undefined ? { decisionOption: taskFlags.decisionOption } : {}),
+        ...(taskFlags.maxStageMs !== undefined ? { maxStageMs: taskFlags.maxStageMs } : {}),
+        ...(taskFlags.maxTaskMs !== undefined ? { maxTaskMs: taskFlags.maxTaskMs } : {}),
+        ...(taskFlags.maxReworkRounds !== undefined ? { maxReworkRounds: taskFlags.maxReworkRounds } : {}),
+        ...(taskFlags.maxRoleStarts !== undefined ? { maxRoleStarts: taskFlags.maxRoleStarts } : {}),
+        ...(taskFlags.maxSafeRetries !== undefined ? { maxSafeRetries: taskFlags.maxSafeRetries } : {}),
+        ...(taskFlags.decisionTtlMs !== undefined ? { decisionTtlMs: taskFlags.decisionTtlMs } : {}),
         ...(taskFlags.requirement !== undefined ? { requirement: taskFlags.requirement } : {}),
         ...(taskFlags.guidelines !== undefined ? { guidelines: taskFlags.guidelines } : {}),
         ...(taskFlags.designerConfigPath !== undefined
@@ -1185,8 +1305,18 @@ async function main(): Promise<void> {
     const target = flags.positional[0];
     if (target === undefined) {
       throw new Error(
-        "Missing <runId|designId|reviewId|collabId|v02bId|path.json> argument for report command.",
+        "Missing <runId|designId|reviewId|collabId|v02bId|v02cId|path.json> argument for report command.",
       );
+    }
+    let v02cReadError: unknown = null;
+    if (target.trim().startsWith("v02c-") || target.trim().endsWith(".json")) {
+      try {
+        const v02cReport = await readV02CReport(target, flags.evidenceBaseDir);
+        emitV02CReport(v02cReport, flags.json);
+        return;
+      } catch (err: unknown) {
+        v02cReadError = err;
+      }
     }
     let v02bReadError: unknown = null;
     try {
@@ -1231,12 +1361,15 @@ async function main(): Promise<void> {
             return;
           } catch {
             if (
+              v02cReadError !== null ||
               v02bReadError !== null &&
               (target.trim().startsWith("v02b-") ||
                 (v02bReadError instanceof Error && v02bReadError.message.includes("V02-B")))
             ) {
+              if (v02cReadError !== null) throw v02cReadError;
               throw v02bReadError;
             }
+            if (v02cReadError !== null) throw v02cReadError;
             throw runErr;
           }
         }
@@ -1250,7 +1383,8 @@ async function main(): Promise<void> {
     const reviewIds = await listReviewIds(flags.evidenceBaseDir);
     const collabIds = await listCollabIds(flags.evidenceBaseDir);
     const v02bIds = await listV02BReportIds(flags.evidenceBaseDir);
-    const allIds = [...runIds, ...designIds, ...reviewIds, ...collabIds, ...v02bIds].sort();
+    const v02cIds = await listV02CReportIds(flags.evidenceBaseDir);
+    const allIds = [...runIds, ...designIds, ...reviewIds, ...collabIds, ...v02bIds, ...v02cIds].sort();
     if (flags.json) {
       process.stdout.write(`${JSON.stringify(allIds, null, 2)}\n`);
     } else if (allIds.length === 0) {
