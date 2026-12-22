@@ -153,6 +153,23 @@ async function main(): Promise<void> {
   const requestedModel = getArgValue(argv, "--model") ?? "unknown-model";
   const targetFile = path.join(process.cwd(), "src", "tags.mjs");
 
+  if (mode === "v02-429") {
+    console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true,
+      terminal_reason: "api_error", api_error_status: 429, api_error_type: "rate_limit_error", result: "Rate limited" }));
+    return;
+  }
+  if (mode.startsWith("v02-")) {
+    const fixture = await import("../src/v02bFixture.js");
+    if (mode === "v02-overwrite") await writeFile(targetFile, "unauthorized");
+    const source = mode === "v02-rework" && stdinPrompt.includes('"round":1')
+      ? fixture.CANDIDATE_A_BUGGY_AC3_DELIVERY_FILTER_MJS : fixture.CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS;
+    await writeFile(path.join(process.cwd(), "src", "deliveryFilter.mjs"),
+      mode === "v02-forbidden" ? source + "\nif (false) fetch('https://example.invalid');\n" : source);
+    const observed = mode === "v02-drift" ? "claude-sonnet-4-20250514" : requestedModel;
+    console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "Edited fixture",
+      num_turns: 1, usage: { input_tokens: 80, output_tokens: 50 }, modelUsage: { [observed]: { inputTokens: 80, outputTokens: 50 } } }));
+    return;
+  }
   switch (mode) {
     case "fix_valid_verified": {
       await writeFile(targetFile, FIXED_TAGS_MJS, "utf8");

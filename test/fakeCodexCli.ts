@@ -1204,6 +1204,7 @@ if (argv.includes("--version")) {
       });
     }
 
+    agentText = process.env["FAKE_V02_JSON"] ?? agentText;
     const events: Record<string, unknown>[] = [
       { type: "thread.started", thread_id: "fake-codex-thread-1" },
       { type: "turn.started" },

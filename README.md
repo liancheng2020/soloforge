@@ -8,9 +8,9 @@ SoloForge 是一个本地命令行工具，用一次性虚构项目验证 AI 改
 2. Developer 修改样例，外部验证器检查差异、运行断言并在干净副本重放补丁。
 3. Reviewer 在新会话中只读审查同一候选，逐条给出结论。编排器复核证据后才决定是否通过。
 
-**边界：** 只支持固定的临时虚构样例，拒绝真实仓库路径。程序验证器不是独立 Agent。`deliveryEligible=true` 只表示该候选满足本次本地策略，不会提交或推送代码。V02-A 的 SQLite 任务持久化、依赖调度与可靠交接已通过[离线验收](docs/v02a-acceptance.md)，V02-B 四角色闭环已通过独立验收；V02-C 离线实现等待独立 Code Review。软件版本仍为 `0.1.0`；不含 Web 工作台、飞书通知、Git 推送或真实模型执行。
+**边界：** 只支持固定的临时虚构样例，拒绝真实仓库路径。程序验证器不是独立 Agent。`deliveryEligible=true` 只表示该候选满足本次本地策略，不会提交或推送代码。V02-A 的 SQLite 任务持久化、依赖调度与可靠交接已通过[离线验收](docs/v02a-acceptance.md)，V02-B 四角色闭环已通过独立验收；V02-C 已通过离线验收。[四角色真实 CLI 诊断](docs/v02-diagnostic.md)已通过独立会话验证，严格跨模型验收仍受模型身份证据阻塞。发布版本仍为 `0.1.0`；不含 Web 工作台、飞书通知或 Git 推送。
 
-**模式：** 本次实测为 `independent_session` + `supervised_degraded`，证明会话分离，不证明上游模型不同，也不提供操作系统级沙箱。默认 `strict_cross_model` 不会自动降级。示例配置关闭真实调用；离线演示无需账号或密钥。
+**模式：** v0.1 实测为 `independent_session` + `supervised_degraded`，证明会话分离，不证明上游模型不同，也不提供操作系统级沙箱。默认 `strict_cross_model` 不会自动降级。示例配置关闭真实调用；离线演示无需账号或密钥。
 
 ## 运行环境与工具链
 
@@ -32,7 +32,7 @@ npm ci
 # 2. TypeScript 严格类型检查（完全离线）
 npm run typecheck
 
-# 3. 编译并运行全量离线回归测试（226 项，含 V02-C 的 C01～C18 及 29 项返工回归，不调用真实模型）
+# 3. 编译并运行全量离线回归测试（含 V02-C 的 C01～C18、返工回归及外部适配器 Fake CLI 测试，不调用真实模型）
 npm test
 
 # 4. 运行 v0.1 固定样例离线演示（完全离线，在临时目录执行）
@@ -247,7 +247,7 @@ node dist/src/cli.js report "$TMP_DIR/runs/<v02b-collab-id>/report.json" --json
 
 ## 分歧处理、本地人工裁决与执行限额（V02-C）
 
-V02-C 使用独立的 `four_role_v02c` 工作流，复用 SQLite 任务、需求版本、节点、尝试、候选、证据与工作区互斥租约；不改变 `four_role_v02b` 的默认行为或报告格式。所有演示与测试仍为离线 Mock 和真实本地程序断言，`verifierIsAgent=false`，不声称完成真实跨模型验证。
+V02-C 使用独立的 `four_role_v02c` 工作流，复用 SQLite 任务、需求版本、节点、尝试、候选、证据与工作区互斥租约；不改变 `four_role_v02b` 的默认行为或报告格式。所有演示与测试仍为离线 Mock、Fake CLI 和真实本地程序断言，`verifierIsAgent=false`，不声称完成真实跨模型验证。
 
 **统一决策链**
 
@@ -329,6 +329,62 @@ node dist/src/cli.js task run --workflow-mode four_role_v02c --scenario role_lim
 显式 `--limit-*` 或 `--max-role-starts` 按字段覆盖场景默认限额；显式 `faults` 按字段覆盖默认故障，`stageDurationsMs` 按阶段合并。因此 `role_limit --max-role-starts 4` 可得到四次角色启动的合法通过；`stage_timeout --limit-stage-ms 500 --limit-task-ms 5000` 可覆盖默认 100ms 阶段上限。调高超过硬 ceilings、负数或非法值仍直接 `preflight_failed`。
 
 测试矩阵见 `test/v02c.test.ts` 的 C01～C18：硬检查优先、补测确认缺陷、补测确认正确、候选复用、歧义待办、裁决后需求升版与旧证据失效、裁决幂等/过期/跨任务/旧版/取消、同类无进展、不同缺陷进展、角色额度、单阶段/累计/未确认超时、人工等待不计时、补测中断恢复、重复事件不扣额、环境/权限/工具失败隔离、人工不可绕过硬检查与严格独立性、旧库增量升级与历史报告读取、V02-B 回归。
+
+## V02 真实跨模型：当前已实现边界（待独立复核）
+
+四份角色配置和显式授权同时提供时，`four_role_v02c` 使用外部 CLI。未提供配置的普通演示仍是 Mock，Fake CLI 只能通过测试钩子注入。可用 `npm run build` 后执行 `node --test dist/test/v02External.test.js` 离线复现外部进程链路；这不证明上游模型身份或真实计费。
+
+Designer 冻结四条验收项；Tester 只返回每条验收项的状态序列，由本地固定断言生成、封存并重放测试，拒绝可执行代码。Developer 只改临时样例的 `src/deliveryFilter.mjs`。程序在干净副本上运行原有断言及 Tester 新用例，外部模式启用 Node 权限限制和空环境。Reviewer 只读审查冻结需求、差异与实测结果。证据不足时保留原用例，追加新数据重测同一候选；实现缺陷则另起 Developer 和 Reviewer 会话，重新验证。静态检查和 Node 权限限制不是 OS 级沙箱，仅限受监督虚构样例。
+
+已提供四个脱敏模板：
+
+- `docs/examples/v02-real-designer-codex-openai.example.json`：Codex CLI + OpenAI 账号订阅，只读 Designer。
+- `docs/examples/v02-real-tester-codex-deepseek.example.json`：Codex CLI + DeepSeek 官方 API，Tester 独立只读。
+- `docs/examples/v02-real-developer-claude-gateway.example.json`：Claude Code CLI + Anthropic Messages 兼容网关，Developer 仅写白名单样例；base URL/token 均通过独立环境变量引用，不写死端口或凭据。
+- `docs/examples/v02-real-reviewer-codex-openai.example.json`：Codex CLI + OpenAI 账号订阅，Reviewer 独立只读。
+
+所有模板默认 `allowRealExecution=false`、`allowSendRepoContent=false`、单次 `maxCliLaunches=1`；真实调用仍需用户显式授权。Tester 在旧 V01 路径继续被 `role_not_implemented` 拒绝，仅专用 V02 路径显式启用只读 Tester。
+
+```bash
+# 零模型调用的四角色离线预检/披露：只检查本机 CLI 信任身份、凭据存在性、隔离目录、费用来源与停止条件
+node dist/src/cli.js preflight-v02-real \
+  --designer-config docs/examples/v02-real-designer-codex-openai.example.json \
+  --tester-config docs/examples/v02-real-tester-codex-deepseek.example.json \
+  --developer-config docs/examples/v02-real-developer-claude-gateway.example.json \
+  --reviewer-config docs/examples/v02-real-reviewer-codex-openai.example.json \
+  --independence-policy strict_cross_model --json
+```
+
+预检输出是 `v02-real-four-role-plan.1`，明确标记 `offlineOnly=true`、`simulated=false`、`realExecutionPerformed=false`。它分别展示四角色请求模型、连接/网关、认证来源、billingMode、隔离评估、CLI 版本和预检问题；Developer/Reviewer 严格模式配置家族差异只是预检投影，运行时仍必须由适配器可信实际模型证据证明，同一模型/未核验/路由漂移不得自动降级。Tester 模型独立性单独展示，但不替代 Developer/Reviewer 的交付独立性判定。
+
+**离线复核模型身份**：查看报告用 `report`；复核当前已封存的 V02-C 报告用以下命令，不启动角色 CLI、不重跑任务。仅接受报告 ID。使用非默认状态库时追加 `--state-db <file>`。
+
+```bash
+node dist/src/cli.js audit-v02-identity <v02cId> --evidence-dir <原证据目录> --json
+```
+
+命令以只读方式打开原 SQLite，核对报告摘要、任务策略、各次执行记录。对已授权候选重新核对程序验证与审查证据，按候选绑定的 Developer 和 Reviewer 尝试复算严格独立性。仅真实、原始策略严格、授权仍有效且模型身份复核通过时返回 0。诊断、模拟、身份未核验或证据异常均非零；不修改历史状态，不代替人工版本验收。
+
+- 官方直连需要受信完成事件的实际模型字段。仅有请求名、初始化参数、模型自述或用量数字不足。Codex 的完成事件未必提供模型标识；缺失时保留 `unverified_missing_model`。
+- 经网关还需要审查过的可信连接和终态 `upstream_attestation`（`verified_upstream_model`、`request_id`）。这是 SoloForge 适配约定，不假设所有 CLI 都能透传。Codex 也识别完成事件的 `response.upstream_attestation`；Claude 的多模型用量字典不能独自决定实际模型。冲突的请求 ID、路由或具体版本不得认证。
+- 未提供可信证明时不要仅修改信任开关。先核对连接是否支持上述回传；静态预检不能承诺真实运行时返回身份。
+
+**真实运行前**：仅在本机单独准备四份配置，核对实际模型、隔离会话目录和计费来源。模板中的模型名只是示例。网关必须使用 Anthropic Messages 的 Base URL 和同一来源的凭据；不写入仓库。模板默认关闭执行，且网关未配置可信上游证明，因此直接使用示例会阻塞。不能为通过检查而伪造信任或把回显当作证明。严格验收要求 Developer、Reviewer 具有可核验且不同的模型及家族，其他角色仍遵守各自的 strictModelVerification。
+
+以下为 zsh/bash 操作示例，四个变量均指向用户复核的本地配置文件路径。先检查预检输出，单独批准后才执行付费步骤，勿批量运行。默认上限为 12 次角色启动、2 轮开发返工、2 次安全重试、单阶段 15 分钟、累计执行 45 分钟。以下示例收紧为 6 次角色启动、1 轮返工；一次启动可能产生多次 API 请求，不能保证总金额。Designer 和 Reviewer 使用订阅额度，Tester 和 Developer 按所选 API 与网关计费。
+
+```bash
+roles=(--designer-config "$DESIGNER" --tester-config "$TESTER" --developer-config "$DEVELOPER" --reviewer-config "$REVIEWER")
+limits=(--independence-policy strict_cross_model --max-role-starts 6 --limit-rework 1)
+node dist/src/cli.js preflight-v02-real "${roles[@]}" "${limits[@]}" --json
+```
+
+```bash
+# 仅在 readyForUserApproval=true 且获得本次真实演练授权后执行
+node dist/src/cli.js task run --workflow-mode four_role_v02c "${roles[@]}" "${limits[@]}" --allow-real-execution --json
+```
+
+查询用 `task show <taskId>` 或 `report <v02cId>`；取消用 `task cancel <taskId>`。如需继续，先核查任务状态，重新获得授权后用 `task resume <taskId> "${roles[@]}" --allow-real-execution --json`，继承原策略和剩余额度。配置、连接或可执行文件身份改变时拒绝续跑。退出未确认则保留阻塞租约，需人工核查。报告按角色记录启动、模型核验、Token、缓存、重试及计费来源；未知请求量和费用不按零计。
 
 ## 目录结构
 

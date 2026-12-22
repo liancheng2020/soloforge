@@ -85,7 +85,7 @@ export const ROLE_PERMISSION_MATRIX: Readonly<Record<AgentRole, RolePermissionSp
     codexSandboxMode: null,
     allowsWorkspaceModification: false,
     description:
-      "Independent verification area writer only; Tester role execution is not yet implemented in V01-C1 and is rejected before launch.",
+      "Independent verification test author; the dedicated V02 four-role entry may allow this role explicitly, while legacy runners continue to reject it.",
   },
   reviewer: {
     role: "reviewer",
@@ -137,17 +137,24 @@ export function isReadOnlyRole(role: AgentRole): boolean {
 export function validateRoleExecutionPolicy(
   profile: RolePolicyLike,
   expectedRole?: AgentRole,
+  options?: { readonly allowV02TesterRole?: boolean },
 ): RolePolicyValidationResult {
   const spec = ROLE_PERMISSION_MATRIX[profile.role];
-  if (!spec.implemented) {
+  if (
+    !spec.implemented &&
+    !(
+      profile.role === "tester" &&
+      options?.allowV02TesterRole === true &&
+      (expectedRole === undefined || expectedRole === "tester")
+    )
+  ) {
     return {
       ok: false,
       issueCode: "role_not_implemented",
       failureCode: "role_not_implemented",
-      message: `Role "${profile.role}" (writeScope=${spec.writeScope}) is not yet implemented in V01-C1; refusing to execute.`,
+      message: `Role "${profile.role}" (writeScope=${spec.writeScope}) is not implemented on this legacy execution entry; refusing to execute.`,
     };
   }
-
   if (expectedRole !== undefined && profile.role !== expectedRole) {
     return {
       ok: false,

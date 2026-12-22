@@ -149,7 +149,9 @@ describe("V02-C first independent acceptance rework counterexamples", () => {
         stateDbPath: dbPath,
         scenario: "normal",
         limits: { maxStageMs: 20, maxTaskMs: 100 },
-        faults: { roleDelaysMs: { develop: 80 } },
+        // Keep the Developer on wall time, but do not let slow setup I/O consume its test budget.
+        clock: { now: Date.now },
+        faults: { stageDurationsMs: { design: 1, test_plan: 1 }, roleDelaysMs: { develop: 80 } },
       });
       const report = reportOf(result);
       assert.equal(report.status, "timed_out");

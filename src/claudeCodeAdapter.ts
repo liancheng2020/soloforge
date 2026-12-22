@@ -23,6 +23,8 @@ import {
   hasFlag,
   isSameModelOrVersionSnapshot,
   parseCliVersion,
+  readCompletionProof,
+  readSafeModelId,
   readNonNegInt,
   readNonNegNumber,
   resolveAndVerifyTrustedCli,
@@ -166,23 +168,15 @@ function extractUsageAndModel(
     cacheCreationInputTokens = readNonNegInt(rawUsage["cache_creation_input_tokens"]);
   }
 
-  let returnedModel: string | null = null;
-  if (typeof parsed["model"] === "string" && parsed["model"].trim().length > 0) {
-    returnedModel = parsed["model"].trim();
-  } else if (
-    typeof parsed["response_model"] === "string" &&
-    parsed["response_model"].trim().length > 0
-  ) {
-    returnedModel = parsed["response_model"].trim();
-  }
+  let returnedModel = readSafeModelId(parsed["model"]) ?? readSafeModelId(parsed["response_model"]);
 
   let modelUsageCost: number | null = null;
   let hasIncompleteMultiModelCost = false;
   let hasIncompleteTokenBackfill = false;
   if (isRecord(rawModelUsage)) {
     const modelKeys = Object.keys(rawModelUsage).filter((key) => key.trim().length > 0);
-    if (returnedModel === null && modelKeys.length > 0 && modelKeys[0] !== undefined) {
-      returnedModel = modelKeys[0].trim();
+    if (returnedModel === null && modelKeys.length === 1) {
+      returnedModel = readSafeModelId(modelKeys[0]);
     }
     if (modelKeys.length > 0) {
       let sumIn = 0;
@@ -1002,29 +996,14 @@ function parseClaudeResultRecord(
     options?.billingMode,
   );
 
-  let upstreamAttestation: {
-    readonly verifiedUpstreamModel: string;
-    readonly requestId: string;
-  } | null = null;
-  const rawAttestation = parsed["upstream_attestation"];
-  if (
-    isRecord(rawAttestation) &&
-    typeof rawAttestation["verified_upstream_model"] === "string" &&
-    rawAttestation["verified_upstream_model"].trim().length > 0 &&
-    typeof rawAttestation["request_id"] === "string" &&
-    rawAttestation["request_id"].trim().length > 0
-  ) {
-    upstreamAttestation = {
-      verifiedUpstreamModel: rawAttestation["verified_upstream_model"].trim(),
-      requestId: rawAttestation["request_id"].trim(),
-    };
-  }
+  const proof = readCompletionProof([parsed]);
+  if (proof.conflict) errors.push("Inconsistent model or request identity in Claude completion.");
 
   const apiError = extractStructuredApiErrorFromResultRecord(parsed, extraSecrets);
 
   return {
     subtype: subtype.trim(),
-    isError: isError || hasTerminalApiFailure(parsed),
+    isError: isError || proof.conflict || hasTerminalApiFailure(parsed),
     textResponse,
     textResponseValid,
     errors,
@@ -1034,8 +1013,8 @@ function parseClaudeResultRecord(
     apiRequestCount,
     usage,
     cost,
-    returnedModel,
-    upstreamAttestation,
+    returnedModel: proof.conflict ? null : returnedModel,
+    upstreamAttestation: proof.attestation,
   };
 }
 
@@ -1976,7 +1955,9 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
       };
     }
 
-    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile, undefined, {
+      allowV02TesterRole: options?.allowV02TesterRole === true,
+    });
     if (!rolePolicyCheck.ok) {
       issues.push({
         code: rolePolicyCheck.issueCode,
@@ -2480,7 +2461,9 @@ export class ClaudeCodeAdapter implements ExecutionAdapter {
         "policy.maxCliLaunches does not permit launching a CLI process.",
       );
     }
-    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile, undefined, {
+      allowV02TesterRole: input.allowV02TesterRole === true,
+    });
     if (!rolePolicyCheck.ok) {
       return buildUnlaunchedResult("failed", profile.tool.executable, rolePolicyCheck.message);
     }

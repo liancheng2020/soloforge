@@ -57,7 +57,21 @@ import {
 } from "./v02cRunner.js";
 import type { V02CLimits, V02CRunResult, V02CScenario } from "./v02cTypes.js";
 
+import { loadV02RealRoleProfiles } from "./v02RealExecution.js";
+
+async function externalRoleOptions(flags: TaskCliFlags, task: TaskRecord | null) {
+  const { designerConfigPath: designer, testerConfigPath: tester, developerConfigPath: developer, reviewerConfigPath: reviewer } = flags;
+  if (!designer && !tester && !developer && !reviewer && !flags.allowRealExecution && !task?.configSnapshot["sourceMode"]) return {};
+  if (!designer || !tester || !developer || !reviewer || !flags.allowRealExecution)
+    throw new Error("V02 external run/resume requires all four role configs and renewed --allow-real-execution.");
+  if (flags.guidelines || flags.v02cScenario || flags.repoPath) throw new Error("External fixture only: no overrides.");
+  const profiles = await loadV02RealRoleProfiles({ designer, tester, developer, reviewer },
+    flags.timeoutMs !== undefined ? { timeoutMsOverride: flags.timeoutMs } : {});
+  return { external: { profiles, authorized: true } };
+}
+
 export interface TaskCliFlags {
+  readonly testerConfigPath?: string;
   readonly subcommand?: string;
   readonly positional: readonly string[];
   readonly stateDbPath?: string;
@@ -1005,6 +1019,8 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       flags.evidenceBaseDirExplicit === true
         ? flags.evidenceBaseDir
         : (persistedTask?.evidenceDir ?? flags.evidenceBaseDir);
+    if (flags.testerConfigPath && persistedTask?.workflowMode !== "four_role_v02c")
+      throw new Error("--tester-config requires a four_role_v02c task.");
     if (persistedTask?.workflowMode === "four_role_v02c") {
       if (flags.workflowMode !== undefined && flags.workflowMode !== "four_role_v02c") {
         throw new Error(
@@ -1013,6 +1029,7 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       }
       const limitOverrides = readV02CLimitOverrides(flags);
       const result: V02CRunResult = await resumeV02CFourRoleTask({
+        ...await externalRoleOptions(flags, persistedTask),
         taskId: targetTaskId,
         evidenceBaseDir: effectiveEvidenceDir,
         evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,
@@ -1133,9 +1150,12 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
     const isFourRoleV02C =
       flags.workflowMode === "four_role_v02c" ||
       (flags.workflowMode === undefined && persistedTask?.workflowMode === "four_role_v02c");
+    if (flags.testerConfigPath && !isFourRoleV02C)
+      throw new Error("--tester-config requires --workflow-mode four_role_v02c.");
     if (isFourRoleV02C) {
       const limitOverrides = readV02CLimitOverrides(flags);
       const result: V02CRunResult = await runV02CFourRoleTask({
+        ...await externalRoleOptions(flags, persistedTask),
         ...(flags.taskId !== undefined ? { taskId: flags.taskId } : {}),
         evidenceBaseDir: effectiveEvidenceDir,
         evidenceBaseDirExplicit: flags.evidenceBaseDirExplicit === true,

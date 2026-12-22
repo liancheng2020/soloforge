@@ -66,8 +66,10 @@ import {
 import { listV02BReportIds, readV02BReport } from "./v02bReport.js";
 import type { V02BFourRoleReport } from "./v02bRunner.js";
 import { formatV02CFourRoleReportHuman } from "./v02cDemo.js";
+import { auditV02Identity } from "./v02IdentityAudit.js";
 import { listV02CReportIds, readV02CReport } from "./v02cReport.js";
 import type { V02CScenario } from "./v02cTypes.js";
+import { loadV02RealRoleProfiles, runV02RealPreflightAndDisclosure } from "./v02RealExecution.js";
 
 let activeRuntimeSecrets: readonly string[] = [];
 
@@ -76,11 +78,13 @@ const USAGE = `SoloForge CLI (V01-C2 Multi-Role Collaboration + V02-A Persistent
 Usage:
   node dist/src/cli.js demo [--evidence-dir <dir>] [--json]
   node dist/src/cli.js preflight --config <profile.json> [--disclosure] [--timeout-ms <ms>] [--evidence-dir <dir>] [--json]
+  node dist/src/cli.js preflight-v02-real --designer-config <file> --tester-config <file> --developer-config <file> --reviewer-config <file> [--independence-policy <policy>] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js design --config <designer.json> [--requirement <text>] [--guidelines <text>] [options]
   node dist/src/cli.js run [--config <profile.json>] [--design-report <designId|path>] [options]
   node dist/src/cli.js review --developer-report <runId|path> --config <reviewer.json> [--design-report <designId|path>] [options]
   node dist/src/cli.js collab --designer-config <designer.json> --developer-config <developer.json> --reviewer-config <reviewer.json> [--preflight] [--disclosure] [options]
   node dist/src/cli.js task <demo|demo-v02b|create|run|list|show|events|inspect|resume|cancel> [args] [options]
+  node dist/src/cli.js audit-v02-identity <v02cId> [--evidence-dir <dir>] [--state-db <file>] [--json]
   node dist/src/cli.js report <runId|designId|reviewId|collabId|v02bId|path.json> [--check-freshness] [--evidence-dir <dir>] [--json]
   node dist/src/cli.js list [--evidence-dir <dir>]
 
@@ -117,6 +121,7 @@ Run / Preflight / Design / Review / Collab / Task options:
 interface ParsedFlags {
   readonly configPath?: string;
   readonly designerConfigPath?: string;
+  readonly testerConfigPath?: string;
   readonly developerConfigPath?: string;
   readonly reviewerConfigPath?: string;
   readonly preflight: boolean;
@@ -160,6 +165,7 @@ interface ParsedFlags {
 function parseFlags(argv: readonly string[]): ParsedFlags {
   let configPath: string | undefined;
   let designerConfigPath: string | undefined;
+  let testerConfigPath: string | undefined;
   let developerConfigPath: string | undefined;
   let reviewerConfigPath: string | undefined;
   let preflight = false;
@@ -216,6 +222,12 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
         throw new Error("Missing value for --designer-config.");
       }
       designerConfigPath = next;
+      i += 1;
+    } else if (token === "--tester-config") {
+      if (next === undefined || next.trim().length === 0) {
+        throw new Error("Missing value for --tester-config.");
+      }
+      testerConfigPath = next;
       i += 1;
     } else if (token === "--developer-config") {
       if (next === undefined || next.trim().length === 0) {
@@ -440,6 +452,7 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
   return {
     ...(configPath !== undefined ? { configPath } : {}),
     ...(designerConfigPath !== undefined ? { designerConfigPath } : {}),
+    ...(testerConfigPath !== undefined ? { testerConfigPath } : {}),
     ...(developerConfigPath !== undefined ? { developerConfigPath } : {}),
     ...(reviewerConfigPath !== undefined ? { reviewerConfigPath } : {}),
     preflight,
@@ -1025,6 +1038,10 @@ async function main(): Promise<void> {
     const hasExplicitSub = !rawSub.startsWith("-");
     const taskFlags = parseFlags(hasExplicitSub ? argv.slice(2) : argv.slice(1));
     const subcommand = hasExplicitSub ? rawSub : undefined;
+    if (taskFlags.testerConfigPath && (taskFlags.configPath || taskFlags.preflight || taskFlags.disclosure ||
+        taskFlags.simulateZeroTests || argv.includes("--scenario") ||
+        (subcommand !== "run" && subcommand !== "resume")))
+      throw new Error("Use preflight-v02-real for disclosure, or task run/resume with four separate profiles.");
     const controller = new AbortController();
     const onSignal = (): void => {
       controller.abort();
@@ -1053,6 +1070,7 @@ async function main(): Promise<void> {
         ...(taskFlags.decisionTtlMs !== undefined ? { decisionTtlMs: taskFlags.decisionTtlMs } : {}),
         ...(taskFlags.requirement !== undefined ? { requirement: taskFlags.requirement } : {}),
         ...(taskFlags.guidelines !== undefined ? { guidelines: taskFlags.guidelines } : {}),
+        ...(taskFlags.testerConfigPath !== undefined ? { testerConfigPath: taskFlags.testerConfigPath } : {}),
         ...(taskFlags.designerConfigPath !== undefined
           ? { designerConfigPath: taskFlags.designerConfigPath }
           : {}),
@@ -1083,6 +1101,78 @@ async function main(): Promise<void> {
   }
 
   const flags = parseFlags(argv.slice(1));
+  if (flags.testerConfigPath && command !== "preflight-v02-real")
+    throw new Error("--tester-config is only supported by preflight-v02-real and four-role task run/resume.");
+
+  if (command === "audit-v02-identity") {
+    const id = flags.positional[0];
+    if (!id || flags.positional.length !== 1 || flags.allowRealExecution)
+      throw new Error("Expected a single V02-C ID for read-only identity audit.");
+    const audit = await auditV02Identity(id, flags.evidenceBaseDir, flags.stateDbPath);
+    if (flags.json) {
+      process.stdout.write(JSON.stringify(audit, null, 2) + "\n");
+    } else {
+      console.log(audit.collabId, audit.policy, audit.executionMode);
+      for (const attempt of audit.attempts) {
+        console.log(attempt.role, attempt.runId, attempt.status, "verifiedUpstream=" + (attempt.verifiedUpstream ?? "unknown"));
+      }
+      console.log("strictIdentityPassed=" + String(audit.strictIdentityPassed), audit.blockers.join(", "));
+    }
+    process.exitCode = audit.strictIdentityPassed ? 0 : 1;
+    return;
+  }
+
+  if (command === "preflight-v02-real") {
+    if (
+      flags.designerConfigPath === undefined ||
+      flags.testerConfigPath === undefined ||
+      flags.developerConfigPath === undefined ||
+      flags.reviewerConfigPath === undefined
+    ) {
+      throw new Error(
+        "preflight-v02-real requires --designer-config, --tester-config, --developer-config and --reviewer-config. No model is launched by this command.",
+      );
+    }
+    const controller = new AbortController();
+    const onSignal = (): void => controller.abort();
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    try {
+      const profiles = await loadV02RealRoleProfiles({
+        designer: flags.designerConfigPath,
+        tester: flags.testerConfigPath,
+        developer: flags.developerConfigPath,
+        reviewer: flags.reviewerConfigPath,
+      }, flags.timeoutMs !== undefined ? { timeoutMsOverride: flags.timeoutMs } : undefined);
+      const plan = await runV02RealPreflightAndDisclosure({
+        ...flags,
+        profiles,
+        independencePolicy: flags.independencePolicy,
+        evidenceBaseDir: flags.evidenceBaseDir,
+        signal: controller.signal,
+      });
+      if (flags.json) {
+        process.stdout.write(`${JSON.stringify(plan, null, 2)}\n`);
+      } else {
+        process.stdout.write(`=== SoloForge V02 Real Four-Role Offline Preflight & Disclosure ===\nOffline only: ${String(plan.offlineOnly)} | realExecutionPerformed=${String(plan.realExecutionPerformed)} | readyForUserApproval=${String(plan.readyForUserApproval)}\n`);
+        for (const role of ["designer", "tester", "developer", "reviewer"] as const) {
+          process.stdout.write(formatRealExecutionDisclosure(plan.roles[role].disclosure));
+          process.stdout.write(`Preflight:     ${plan.roles[role].preflight.status}\n\n`);
+        }
+        process.stdout.write(`Independence:  policy=${plan.independenceProjection.developerReviewer.policy} configuredFamiliesDiffer=${String(plan.independenceProjection.developerReviewer.configuredFamiliesDiffer)} runtimeVerificationRequired=true\n`);
+        process.stdout.write("Call plan:     " + JSON.stringify(plan.callPlan) + "\n");
+        process.stdout.write(`Tester model:  requested=${plan.independenceProjection.tester.configuredModel} family=${plan.independenceProjection.tester.configuredFamily ?? "unknown"} sharesDeveloperFamily=${String(plan.independenceProjection.tester.sharesDeveloperFamily)}\n`);
+        if (plan.blockers.length > 0) {
+          process.stdout.write(`Blockers:\n${plan.blockers.map((item) => `- ${redactText(item, activeRuntimeSecrets)}`).join("\n")}\n`);
+        }
+      }
+      process.exitCode = plan.readyForUserApproval ? 0 : 1;
+    } finally {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    }
+    return;
+  }
 
   if (command === "preflight") {
     if (flags.configPath === undefined) {

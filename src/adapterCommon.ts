@@ -100,6 +100,57 @@ export interface UpstreamAttestation {
   readonly requestId: string;
 }
 
+const SYNTHETIC_MODEL_PLACEHOLDER_PATTERN = /^<[^>]+>$/;
+
+export function readSafeModelId(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    /[\r\n\0]/.test(trimmed) ||
+    SYNTHETIC_MODEL_PLACEHOLDER_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+// Only pass transport metadata from the same completed response. Never parse model-generated text.
+export function readCompletionProof(records: readonly Record<string, unknown>[], answerModel?: string | null) {
+  const ids = new Set<string>();
+  const models = new Set<string>();
+  if (answerModel) models.add(answerModel);
+  let attestation: UpstreamAttestation | null = null;
+  const conflict = { conflict: true, attestation: null };
+  for (const record of records) {
+    for (const key of ["response_model", "model"]) {
+      const model = readSafeModelId(record[key]);
+      if (model) models.add(model);
+    }
+    const request = record["request_id"];
+    if (request != null) {
+      if (typeof request !== "string" || !request.trim() || /[\r\n\0]/.test(request)) return conflict;
+      ids.add(request.trim());
+    }
+    const proof = record["upstream_attestation"];
+    if (proof == null) continue;
+    if (!isRecord(proof)) return conflict;
+    const model = readSafeModelId(proof["verified_upstream_model"]);
+    const id = proof["request_id"];
+    if (!model || typeof id !== "string" || !id.trim() || /[\r\n\0]/.test(id)) return conflict;
+    ids.add(id.trim());
+    if (attestation && attestation.verifiedUpstreamModel !== model) return conflict;
+    attestation = { verifiedUpstreamModel: model, requestId: id.trim() };
+  }
+  // A base name and its dated snapshot agree; two different snapshots do not.
+  const identifiers = [...models];
+  if (ids.size > 1 || identifiers.some(a => identifiers.some(b =>
+    !isSameModelOrVersionSnapshot(a, b) && !isSameModelOrVersionSnapshot(b, a)))) return conflict;
+  return { conflict: false, attestation };
+}
+
 export function parseCliVersion(rawOutput: string): string | null {
   const match = VERSION_PATTERN.exec(rawOutput.trim());
   return match?.[1] ?? null;
@@ -363,6 +414,17 @@ export function evaluateModelVerification(
     );
     if (upstreamMismatch !== null) {
       return upstreamMismatch;
+    }
+    // Two snapshots can each match the requested base without matching each other.
+    const upstream = upstreamAttestation.verifiedUpstreamModel;
+    if (returnedModel !== null && !isShortModelAlias(returnedModel) &&
+        !isSameModelOrVersionSnapshot(returnedModel, upstream) &&
+        !isSameModelOrVersionSnapshot(upstream, returnedModel)) {
+      return {
+        requestedModel, returnedModel, verifiedUpstreamModel: null, expectedModelFamily: expectedFamily,
+        verificationStatus: "alias_mismatch",
+        verificationReason: "CLI response and upstream attestation identify different model versions.",
+      };
     }
   }
 

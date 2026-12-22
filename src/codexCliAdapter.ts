@@ -28,6 +28,8 @@ import {
   type TrustedCliResolution,
   type TrustedCliSpec,
   type UpstreamAttestation,
+  readCompletionProof,
+  readSafeModelId,
 } from "./adapterCommon.js";
 import {
   collectRuntimeSensitiveValues,
@@ -274,22 +276,6 @@ function extractTextFromAgentItem(item: Record<string, unknown>): string | null 
   return null;
 }
 
-const SYNTHETIC_MODEL_PLACEHOLDER_PATTERN = /^<[^>]+>$/;
-
-function readSafeModelId(value: unknown): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  if (
-    trimmed.length === 0 ||
-    /[\r\n\0]/.test(trimmed) ||
-    SYNTHETIC_MODEL_PLACEHOLDER_PATTERN.test(trimmed)
-  ) {
-    return null;
-  }
-  return trimmed;
-}
 
 function hasTruthyErrorProperty(value: unknown): boolean {
   if (value === undefined || value === null || value === false) {
@@ -383,30 +369,9 @@ function extractTrustedModelFromRecord(record: Record<string, unknown>): string 
   return readSafeModelId(record["model"]);
 }
 
-/**
- * Extracts upstream attestation ONLY from trusted completed response events
- * (turn.completed / response.completed) that carry no error or diagnostic markers.
- */
-function extractTrustedUpstreamAttestation(
-  record: Record<string, unknown>,
-): UpstreamAttestation | null {
-  if (isCodexErrorOrDiagnosticRecord(record)) {
-    return null;
-  }
-  const rawAttestation = record["upstream_attestation"];
-  if (!isRecord(rawAttestation)) {
-    return null;
-  }
-  const verifiedUpstreamModel = readSafeModelId(rawAttestation["verified_upstream_model"]);
-  const requestId =
-    typeof rawAttestation["request_id"] === "string" ? rawAttestation["request_id"].trim() : "";
-  if (verifiedUpstreamModel === null || requestId.length === 0 || /[\r\n\0]/.test(requestId)) {
-    return null;
-  }
-  return {
-    verifiedUpstreamModel,
-    requestId,
-  };
+function completionRecords(record: Record<string, unknown>): Record<string, unknown>[] {
+  const nested = record["response"];
+  return isRecord(nested) && !isCodexErrorOrDiagnosticRecord(nested) ? [record, nested] : [record];
 }
 
 export function buildControlledProviderConfigToml(
@@ -661,6 +626,11 @@ export function parseCodexJsonlOutput(
       }
       recordCompletionMetrics(event);
 
+      const proof = readCompletionProof([
+        ...completionRecords(event),
+        ...(response ? completionRecords(response) : []),
+      ], answer?.model);
+      if (proof.conflict) fatalErrors.push("Inconsistent model or request identity in Codex completion.");
       const turnModel = extractTrustedModelFromRecord(event);
       const responseModel = response ? extractTrustedModelFromRecord(response) : null;
       const source: CodexModelEvidenceSource = turnModel
@@ -674,10 +644,9 @@ export function parseCodexJsonlOutput(
         finalText: answer?.text ?? null,
         sawAnyAgentMessage: activeTurn?.sawAnyAgentMessage ?? false,
         sawNonFinalPhaseMessage: activeTurn?.sawNonFinalPhaseMessage ?? false,
-        returnedModel: turnModel ?? responseModel ?? answer?.model ?? null,
-        returnedModelSource: source,
-        upstreamAttestation: extractTrustedUpstreamAttestation(event) ??
-          (response ? extractTrustedUpstreamAttestation(response) : null),
+        returnedModel: proof.conflict ? null : turnModel ?? responseModel ?? answer?.model ?? null,
+        returnedModelSource: proof.conflict ? "none" : source,
+        upstreamAttestation: proof.attestation,
       });
       activeTurn = null;
       lastTurnCompletedIndex = eventIndex;
@@ -1379,8 +1348,17 @@ export class CodexCliAdapter implements ExecutionAdapter {
       return makeCancelledPreflight(null, null, null);
     }
 
-    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
-    if (!rolePolicyCheck.ok || rolePolicyCheck.spec.codexSandboxMode === null) {
+    const allowV02Tester = options?.allowV02TesterRole === true && profile.role === "tester";
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile, undefined, {
+      allowV02TesterRole: allowV02Tester,
+    });
+    const effectiveCodexSandboxMode =
+      rolePolicyCheck.ok
+        ? allowV02Tester
+          ? "read-only"
+          : rolePolicyCheck.spec.codexSandboxMode
+        : null;
+    if (!rolePolicyCheck.ok || effectiveCodexSandboxMode === null) {
       const errorMessage = !rolePolicyCheck.ok
         ? rolePolicyCheck.message
         : `Role "${profile.role}" does not have a supported Codex CLI sandbox mode in V01-C1.`;
@@ -1947,8 +1925,17 @@ export class CodexCliAdapter implements ExecutionAdapter {
         "policy.maxCliLaunches does not permit launching a CLI process.",
       );
     }
-    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
-    if (!rolePolicyCheck.ok || rolePolicyCheck.spec.codexSandboxMode === null) {
+    const allowV02Tester = input.allowV02TesterRole === true && profile.role === "tester";
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile, undefined, {
+      allowV02TesterRole: allowV02Tester,
+    });
+    const effectiveCodexSandboxMode =
+      rolePolicyCheck.ok
+        ? allowV02Tester
+          ? "read-only"
+          : rolePolicyCheck.spec.codexSandboxMode
+        : null;
+    if (!rolePolicyCheck.ok || effectiveCodexSandboxMode === null) {
       return buildUnlaunchedResult(
         "failed",
         profile.tool.executable,
@@ -1957,7 +1944,7 @@ export class CodexCliAdapter implements ExecutionAdapter {
           : `Role "${profile.role}" does not have a supported Codex CLI sandbox mode in V01-C1.`,
       );
     }
-    const sandboxMode = rolePolicyCheck.spec.codexSandboxMode;
+    const sandboxMode = effectiveCodexSandboxMode;
     if (profile.policy.isolationMode === "strict_isolated") {
       return buildUnlaunchedResult(
         "failed",

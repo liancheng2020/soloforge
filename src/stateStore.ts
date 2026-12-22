@@ -97,6 +97,8 @@ export type AcquireWorkspaceLeaseResult =
 
 export interface StateStoreOptions {
   readonly dbPath: string;
+  /** Inspect an existing database without creating or migrating it. */
+  readonly readOnly?: boolean;
   readonly busyTimeoutMs?: number;
   readonly extraSecrets?: readonly string[];
 }
@@ -993,7 +995,7 @@ function parseV02CUsageRow(row: SqlRow): V02CUsageLedgerEntry {
     role: roleRaw,
     category,
     units: asNumber(row, "units"),
-    modelApiRequests: asNumber(row, "model_api_requests"),
+    modelApiRequests: row["model_api_requests"] === -1 ? null : asNumber(row, "model_api_requests"),
     safeRetry: asBooleanInt(row, "safe_retry"),
     logicalRound: asNullableNumber(row, "logical_round"),
     startedAt: asString(row, "started_at"),
@@ -1133,6 +1135,11 @@ export class SqliteStateStore {
     this.dbPath = options.dbPath === ":memory:" ? ":memory:" : path.resolve(options.dbPath);
     this.extraSecrets = options.extraSecrets ?? [];
     this.busyTimeoutMs = Math.max(100, Math.floor(options.busyTimeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS));
+    if (options.readOnly) {
+      this.db = new DatabaseSync(this.dbPath, { readOnly: true });
+      this.db.exec("PRAGMA query_only = ON;");
+      return;
+    }
     if (this.dbPath !== ":memory:") {
       mkdirSync(path.dirname(this.dbPath), { recursive: true });
     }
@@ -2513,7 +2520,7 @@ export class SqliteStateStore {
     readonly role?: NodeRole | null;
     readonly category: V02CUsageLedgerEntry["category"];
     readonly units?: number;
-    readonly modelApiRequests?: number;
+    readonly modelApiRequests?: number | null;
     readonly safeRetry?: boolean;
     readonly logicalRound?: number | null;
     readonly startedAt: string;
@@ -2538,7 +2545,8 @@ export class SqliteStateStore {
         input.role ?? null,
         input.category,
         input.units ?? 1,
-        input.modelApiRequests ?? 0,
+        // Existing V02-C databases require a NOT NULL integer. Reserve -1 for unknown.
+        input.modelApiRequests === null ? -1 : input.modelApiRequests ?? 0,
         input.safeRetry === true ? 1 : 0,
         input.logicalRound ?? null,
         input.startedAt,

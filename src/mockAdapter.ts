@@ -106,7 +106,9 @@ export class MockAdapter implements ExecutionAdapter {
       };
     }
 
-    const rolePolicyCheck = validateRoleExecutionPolicy(profile);
+    const rolePolicyCheck = validateRoleExecutionPolicy(profile, undefined, {
+      allowV02TesterRole: options?.allowV02TesterRole === true,
+    });
     if (!rolePolicyCheck.ok) {
       return {
         adapterName: "mock",
@@ -244,7 +246,9 @@ export class MockAdapter implements ExecutionAdapter {
   }
 
   async execute(input: AdapterExecutionInput): Promise<AdapterExecutionOutput> {
-    const rolePolicyCheck = validateRoleExecutionPolicy(input.profile);
+    const rolePolicyCheck = validateRoleExecutionPolicy(input.profile, undefined, {
+      allowV02TesterRole: input.allowV02TesterRole === true,
+    });
     if (!rolePolicyCheck.ok) {
       return buildUnlaunchedAdapterOutput({
         adapterName: "mock",

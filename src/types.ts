@@ -1801,6 +1801,7 @@ export interface StructuredReviewOutput {
 }
 
 export interface RoleParticipantSummary {
+  readonly retrySummary?: CliRetryDiagnosticsSummary | null;
   readonly role: AgentRole;
   readonly runId: string;
   readonly adapterName: AdapterName;
@@ -2014,8 +2015,8 @@ export function isStructuredReviewOutput(value: unknown): value is StructuredRev
   return true;
 }
 
-function isRoleParticipantSummary(value: unknown): value is RoleParticipantSummary {
-  if (!isRecord(value)) {
+export function isRoleParticipantSummary(value: unknown): value is RoleParticipantSummary {
+  if (!isRecord(value) || (value["retrySummary"] != null && !isCliRetryDiagnosticsSummary(value["retrySummary"]))) {
     return false;
   }
   const role = value["role"];

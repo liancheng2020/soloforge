@@ -109,6 +109,7 @@ export interface AdapterPreflightOptions {
   readonly envSource?: NodeJS.ProcessEnv;
   readonly evidenceBaseDir?: string;
   readonly internalHooks?: AdapterInternalHooks;
+  readonly allowV02TesterRole?: boolean;
 }
 
 /**
@@ -145,6 +146,7 @@ export interface AdapterExecutionInput {
   readonly preflightResult?: AdapterPreflightResult;
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly internalHooks?: AdapterInternalHooks;
+  readonly allowV02TesterRole?: boolean;
 }
 
 export type AdapterOutcome =

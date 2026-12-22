@@ -795,7 +795,7 @@ export interface SanitizedConfigSnapshotInput {
   readonly allowDiagnosticReviewOnBlockedDeveloper?: boolean;
 }
 
-function computeConnectionIdentity(profile: ExecutionProfile, env: NodeJS.ProcessEnv): string {
+export function computeConnectionIdentity(profile: ExecutionProfile, env: NodeJS.ProcessEnv): string {
   const { connection, tool } = profile;
   const sessionHomeEnvVar = connection.sessionHomeEnvVar?.trim() ?? null;
   const provider = connection.providerConfig;

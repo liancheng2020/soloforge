@@ -50,7 +50,12 @@ export interface V02CDemoSummary {
 
 export function formatV02CFourRoleReportHuman(report: V02CFourRoleReport): string {
   const lines = [
-    "=== SoloForge V02-C Offline Disagreement, Local Decision & Limits Report (SIMULATED / MOCK) ===",
+    report.executionMode === "mock"
+      ? "=== SoloForge V02-C Offline Disagreement, Local Decision & Limits Report (SIMULATED / MOCK) ==="
+      : "=== SoloForge V02-C Four-Role Report (" + (report.simulated ? "SIMULATED / FAKE CLI" : "REAL CLI") + ") ===",
+    ...(report.requestedIndependencePolicy === "independent_session"
+      ? ["Evidence scope:      DIAGNOSTIC ONLY | local eligibility is not strict cross-model acceptance."]
+      : []),
     `Task ID:             ${report.taskId}`,
     `Report ID:           ${report.collabId} (${report.reportPath})`,
     `Workflow / Source:   ${report.workflowMode} | simulated=${String(report.simulated)} | executionMode=${report.executionMode} | verifierIsAgent=${String(report.verifierIsAgent)}`,
@@ -60,10 +65,13 @@ export function formatV02CFourRoleReportHuman(report: V02CFourRoleReport): strin
     `Stop Reason:         ${redactText(report.stopReason)}`,
     `Requirement / Plan:  v${String(report.requirementVersion)} | plan=${report.verificationPlanVersion ?? "(none)"} | independence=${report.requestedIndependencePolicy} (${report.independence?.effectiveLevel ?? "n/a"})`,
     `Limits Usage:        roles=${String(report.usage.roleStarts)}/${String(report.usage.limits.maxRoleStarts)} | rework=${String(report.developerReworkRounds)}/${String(report.usage.limits.maxReworkRounds)} | verifications=${String(report.usage.programmaticVerifications)} | safeRetries=${String(report.usage.safeRetryAttempts)}/${String(report.usage.limits.maxSafeRetries)} | elapsedMs=${String(report.usage.elapsedExecutionMs)}/${String(report.usage.limits.maxTaskMs)}`,
-    `Accounting:          programmaticVerifications=${String(report.usage.programmaticVerifications)} | roleStarts=${String(report.usage.roleStarts)} | modelApiRequests=${String(report.usage.modelApiRequests)} (offline mock, no API calls) | cost=${report.usage.costBasis} (${String(report.usage.costUsd)})`,
+    `Accounting:          programmaticVerifications=${String(report.usage.programmaticVerifications)} | roleStarts=${String(report.usage.roleStarts)} | modelApiRequests=${String(report.usage.modelApiRequests ?? "unknown")}${report.executionMode === "mock" ? " (offline mock, no API calls)" : ""} | cost=${report.usage.costBasis} (${String(report.usage.costUsd)})`,
     `Progress Queries:    ${String(report.progressQueryCount)} (event/human wait driven; no model polling)`,
     `Decision:            ${redactText(report.orchestratorDecision)}`,
   ];
+  for (const p of report.participants ?? []) {
+    lines.push(redactText(`${p.role}: ${p.adapterName} (${p.cliVersion ?? "unknown"}) ${p.billingMode ?? "unknown"} requested=${p.model.requestedModel} returned=${p.model.returnedModel ?? "unknown"} verified=${p.model.verificationStatus} tokens=${p.usage.totalTokens ?? "unknown"} cacheRead=${p.usage.cacheReadInputTokens ?? "unknown"}`));
+  }
   if (report.pendingDecisionId !== null) {
     const pending = report.decisions.find((item) => item.decisionId === report.pendingDecisionId);
     lines.push("", "--- Pending Local Decision ---");

@@ -163,7 +163,7 @@ export interface V02CUsageLedgerEntry {
   readonly role: NodeRole | null;
   readonly category: "role_start" | "programmatic_verify";
   readonly units: number;
-  readonly modelApiRequests: number;
+  readonly modelApiRequests: number | null;
   readonly safeRetry: boolean;
   readonly logicalRound: number | null;
   readonly startedAt: string;
@@ -179,7 +179,7 @@ export interface V02CUsageSummary {
   readonly developerReworkRounds: number;
   readonly programmaticVerifications: number;
   readonly safeRetryAttempts: number;
-  readonly modelApiRequests: number;
+  readonly modelApiRequests: number | null;
   readonly elapsedExecutionMs: number;
   readonly costUsd: null;
   readonly costBasis: "unknown";
@@ -278,6 +278,7 @@ export interface V02CClock {
 }
 
 export interface V02CRunOptions {
+  readonly external?: import("./v02Roles.js").ExternalOptions;
   readonly taskId?: string;
   readonly resumeOnly?: boolean;
   readonly evidenceBaseDir?: string;
@@ -328,8 +329,9 @@ export interface V02CFourRoleReport {
   readonly workflowMode: "four_role_v02c";
   readonly collabId: string;
   readonly taskId: string;
-  readonly simulated: true;
-  readonly executionMode: "mock";
+  readonly simulated: boolean;
+  readonly executionMode: "mock" | "fake_cli" | "real_cli";
+  readonly participants?: readonly import("./types.js").RoleParticipantSummary[];
   readonly verifierIsAgent: false;
   readonly scenario: V02CScenario;
   readonly stateDbPath: string;

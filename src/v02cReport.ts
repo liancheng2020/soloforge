@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { evaluateCrossModelIndependence, resolveParticipantCanonicalFamily } from "./crossModelIndependence.js";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { redactText, resolveEvidencePath } from "./redaction.js";
@@ -7,6 +9,7 @@ import { isCandidateStatus, isTaskStatus } from "./stateTypes.js";
 import { deriveV02BIndependenceOutcome } from "./v02bContracts.js";
 import {
   isCrossModelIndependenceReport,
+  isRoleParticipantSummary,
   isIndependencePolicy,
   isRecord,
   isSafeRelativePosixPath,
@@ -136,7 +139,7 @@ function isUsage(value: unknown): boolean {
     "developerReworkRounds",
     "programmaticVerifications",
     "safeRetryAttempts",
-    "modelApiRequests",
+    ...(value["modelApiRequests"] === null ? [] : ["modelApiRequests"]),
     "elapsedExecutionMs",
   ];
   const limitFields: readonly string[] = [
@@ -256,8 +259,8 @@ export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleRepor
   if (
     value["schemaVersion"] !== "v02c-four-role-report.1" ||
     value["workflowMode"] !== "four_role_v02c" ||
-    value["simulated"] !== true ||
-    value["executionMode"] !== "mock" ||
+    value["simulated"] !== (value["executionMode"] !== "real_cli") ||
+    (value["executionMode"] !== "mock" && value["executionMode"] !== "fake_cli" && value["executionMode"] !== "real_cli") ||
     value["verifierIsAgent"] !== false ||
     !nonEmptyString(value["collabId"]) ||
     !nonEmptyString(value["taskId"]) ||
@@ -312,6 +315,27 @@ export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleRepor
     return false;
   }
   const independence = value["independence"];
+  const participants = value["participants"];
+  const usage = value["usage"] as V02CFourRoleReport["usage"];
+  if (value["executionMode"] === "real_cli" ? usage.modelApiRequests !== null : usage.modelApiRequests !== 0) return false;
+  if (value["executionMode"] === "mock") {
+    if (participants !== undefined) return false;
+  } else {
+    if (!Array.isArray(participants) || !participants.every(isRoleParticipantSummary) ||
+        participants.some(p => p.executionMode !== value["executionMode"] ||
+          p.canonicalModelFamily !== resolveParticipantCanonicalFamily(p.model)) ||
+        new Set(participants.map(p => p.runId)).size !== participants.length) return false;
+    if (value["status"] === "passed") {
+      for (const role of ["designer", "tester", "developer", "reviewer"] as const) {
+        const count = participants.filter(p => p.role === role).length;
+        if (!count || count !== usage.roleStartsByRole[role]) return false;
+      }
+      const dev = participants.filter(p => p.role === "developer").at(-1);
+      const rev = participants.filter(p => p.role === "reviewer").at(-1);
+      if (!dev || !rev || !isDeepStrictEqual(independence,
+          evaluateCrossModelIndependence(dev, rev, value["requestedIndependencePolicy"]))) return false;
+    }
+  }
   if (independence !== null && !isCrossModelIndependenceReport(independence)) return false;
   if (value["status"] === "waiting_decision") {
     const pendingId = value["pendingDecisionId"];

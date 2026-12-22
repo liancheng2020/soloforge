@@ -83,11 +83,16 @@ export interface V02CCreateTaskInput {
   readonly limits: V02CLimits;
 }
 
+const MOCK_TELEMETRY = {
+  requestedModel: "mock-deterministic", modelVerificationStatus: "simulated_unverified",
+  usageSource: "not_applicable", billingMode: "not_applicable", cliLaunchCount: 0, costUsd: null,
+} as const;
+
 export interface V02CStartAttemptInput {
   readonly taskId: string;
   readonly nodeId: string;
   readonly executorKind: string;
-  readonly executionMode: "mock" | "programmatic";
+  readonly executionMode: "mock" | "fake_cli" | "real_cli" | "programmatic";
   readonly workspaceLeaseToken: string;
 }
 
@@ -356,7 +361,10 @@ export class V02COrchestrator {
 
   getUsage(taskId: string): V02CUsageSummary {
     const policy = this.getPolicy(taskId);
-    return summarizeV02CUsage(this.store.listV02CUsage(taskId), limitsFromPolicy(policy));
+    const usage = summarizeV02CUsage(this.store.listV02CUsage(taskId), limitsFromPolicy(policy));
+    return this.store.getTask(taskId)?.configSnapshot["sourceMode"] === "real_cli"
+      ? { ...usage, modelApiRequests: null, costNote: "Actual API requests and aggregate billing are unverified." }
+      : usage;
   }
 
   acquireWorkspaceLease(input: {
@@ -930,7 +938,7 @@ export class V02COrchestrator {
         role: node.role,
         category,
         units: 1,
-        modelApiRequests: 0,
+        modelApiRequests: input.executionMode === "real_cli" ? null : 0,
         safeRetry,
         logicalRound: node.round,
         startedAt: nowIso,
@@ -955,7 +963,7 @@ export class V02COrchestrator {
           executionMode: input.executionMode,
           quotaCategory: category,
           safeRetry,
-          modelApiRequests: 0,
+          modelApiRequests: input.executionMode === "real_cli" ? null : 0,
         },
         createdAt: nowIso,
       });
@@ -1037,7 +1045,7 @@ export class V02COrchestrator {
     }
   }
 
-  private expectedReworkHandoffForCommit(
+  resolveReworkHandoff(
     taskId: string,
     requirementVersion: number,
     round: number,
@@ -1048,7 +1056,31 @@ export class V02COrchestrator {
       .filter((item) => item.developerRound === round - 1)
       .at(-1);
     if (prior === undefined) {
-      throw new Error(`Completion rejected: rework round ${String(round)} has no prior failure observation.`);
+      // A green verifier may still be followed by a reviewer rejection. Never invent
+      // a failed program assertion for that path: bind the handoff to the sealed review.
+      const rejection = this.store.listV02CDisagreements(taskId).find(item =>
+        item.requirementVersion === requirementVersion && item.round === round - 1 &&
+        item.category === "implementation_defect" && item.nextAction === "rework_developer_if_quota_allows");
+      const candidate = rejection?.candidateId ? this.store.getCandidate(rejection.candidateId) : null;
+      const review = this.store.listEvidences(taskId).find(ev =>
+        ev.valid && ev.evidenceType === "review_report" && ev.requirementVersion === requirementVersion &&
+        ev.attemptId === rejection?.attemptId && ev.nodeId === rejection?.nodeId &&
+        ev.candidateId === candidate?.candidateId && ev.candidateDigest === candidate?.candidateDigest &&
+        ev.summary["disposition"] === "implementation_defect");
+      if (!rejection || !candidate || candidate.round !== round - 1 || !review?.verificationPlanVersion ||
+          !evidenceDiskOk(this.evidenceBaseDir, review)) throw new Error("Missing or changed reviewer rejection.");
+      const parsed = readJsonRecordSync(this.evidenceBaseDir, review.filePath);
+      if (!parsed.ok || parsed.record["candidateDigest"] !== candidate.candidateDigest ||
+          parsed.record["summary"] !== rejection.reason || parsed.record["deliveryEligible"] !== false ||
+          parsed.record["verificationPlanVersion"] !== review.verificationPlanVersion ||
+          !rejection.criterionIds.length) throw new Error("Reviewer handoff binding mismatch.");
+      return {
+        previousCandidateId: candidate.candidateId, previousCandidateDigest: candidate.candidateDigest,
+        previousRound: candidate.round, verificationPlanVersion: review.verificationPlanVersion,
+        failedCriteria: rejection.criterionIds, minimalRepro: "Independent review: " + rejection.criterionIds.join(", "),
+        expected: "Meet the frozen acceptance criteria", actual: rejection.reason,
+        evidenceRefs: [review.filePath], includesTestSourceCode: false,
+      };
     }
     const priorCandidate = this.store.getCandidate(prior.candidateId);
     if (priorCandidate === null) {
@@ -1149,7 +1181,7 @@ export class V02COrchestrator {
       ...(input.telemetry?.cliLaunchCount !== undefined ? { cliLaunchCount: input.telemetry.cliLaunchCount } : {}),
       ...(input.telemetry?.totalTokens !== undefined ? { totalTokens: input.telemetry.totalTokens } : {}),
       ...(input.telemetry?.costUsd !== undefined ? { costUsd: input.telemetry.costUsd } : {}),
-      ...(input.telemetry?.artifactRefs !== undefined ? { artifactRefs: input.telemetry.artifactRefs } : {}),
+      ...(input.telemetry?.artifactRefs !== undefined ? { artifactRefs: { ...attempt.artifactRefs, ...input.telemetry.artifactRefs } } : {}),
     });
     this.store.completeV02CUsage(attempt.attemptId, input.elapsedMs, nowIso);
     const evidences: EvidenceRecord[] = [];
@@ -1456,6 +1488,7 @@ export class V02COrchestrator {
     const task = this.store.getTask(taskId);
     if (req === null || task === null) return null;
     const validated = validateV02BSealedTestPlanContent(parsed.record, {
+      sourceMode: task.configSnapshot["sourceMode"],
       taskId,
       requirementVersion,
       requirementDigest: req.requirementDigest,
@@ -1646,6 +1679,7 @@ export class V02COrchestrator {
       const parsedDesign = readJsonRecordSync(this.evidenceBaseDir, input.evidence.filePath);
       if (!parsedDesign.ok) throw new Error(`Completion rejected: ${parsedDesign.reason}`);
       const designCheck = validateV02BDesignReportContent(parsedDesign.record, {
+        sourceMode: context.task.configSnapshot["sourceMode"],
         taskId: context.task.taskId,
         requirementVersion: context.node.requirementVersion,
         baselineRef: context.task.baselineRef,
@@ -1671,12 +1705,7 @@ export class V02COrchestrator {
         resultSummary: input.resultSummary,
         evidences: [input.evidence],
         telemetry: {
-          requestedModel: "mock-deterministic",
-          modelVerificationStatus: "simulated_unverified",
-          usageSource: "not_applicable",
-          billingMode: "not_applicable",
-          cliLaunchCount: 0,
-          costUsd: null,
+          ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
           artifactRefs: { reportPath: input.evidence.filePath },
         },
       });
@@ -1743,6 +1772,7 @@ export class V02COrchestrator {
       const parsedPlan = readJsonRecordSync(this.evidenceBaseDir, input.planRelPath);
       if (!parsedPlan.ok) throw new Error(`Completion rejected: ${parsedPlan.reason}`);
       const planCheck = validateV02BSealedTestPlanContent(parsedPlan.record, {
+        sourceMode: task.configSnapshot["sourceMode"],
         taskId: task.taskId,
         requirementVersion: context.node.requirementVersion,
         requirementDigest: requirement.requirementDigest,
@@ -1790,6 +1820,7 @@ export class V02COrchestrator {
         const oldParsed = readJsonRecordSync(this.evidenceBaseDir, oldEvidence.filePath);
         if (!oldParsed.ok) throw new Error(oldParsed.reason);
         const oldPlanValidation = validateV02BSealedTestPlanContent(oldParsed.record, {
+          sourceMode: task.configSnapshot["sourceMode"],
           taskId: task.taskId,
           requirementVersion: input.node.requirementVersion,
           expectedPlanVersion: previous.verificationPlanVersion,
@@ -1847,12 +1878,7 @@ export class V02COrchestrator {
         elapsedMs: input.elapsedMs,
         resultSummary: input.resultSummary,
         telemetry: {
-          requestedModel: "mock-deterministic",
-          modelVerificationStatus: "simulated_unverified",
-          usageSource: "not_applicable",
-          billingMode: "not_applicable",
-          cliLaunchCount: 0,
-          costUsd: null,
+          ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
           artifactRefs: { planPath: input.planRelPath, casesScriptPath: input.casesRelPath },
         },
         evidences: [
@@ -1978,7 +2004,7 @@ export class V02COrchestrator {
       );
       const parsedDeveloper = readJsonRecordSync(this.evidenceBaseDir, input.developerReportPath);
       if (!parsedDeveloper.ok) throw new Error(`Completion rejected: ${parsedDeveloper.reason}`);
-      const expectedHandoff = this.expectedReworkHandoffForCommit(
+      const expectedHandoff = this.resolveReworkHandoff(
         context.task.taskId,
         context.node.requirementVersion,
         context.node.round,
@@ -1987,6 +2013,7 @@ export class V02COrchestrator {
         throw new Error("Completion rejected: developer evidence diff digest contradicts the candidate payload.");
       }
       const developerCheck = validateV02BDeveloperReportContent(parsedDeveloper.record, {
+        sourceMode: context.task.configSnapshot["sourceMode"],
         taskId: context.task.taskId,
         requirementVersion: context.node.requirementVersion,
         round: context.node.round,
@@ -2014,12 +2041,7 @@ export class V02COrchestrator {
         resultSummary: input.resultSummary,
         candidate: input.candidate,
         telemetry: {
-          requestedModel: "mock-deterministic",
-          modelVerificationStatus: "simulated_unverified",
-          usageSource: "not_applicable",
-          billingMode: "not_applicable",
-          cliLaunchCount: 0,
-          costUsd: null,
+          ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
           artifactRefs: {
             reportPath: input.developerReportPath,
             diffPath: input.candidate.diffPath,
@@ -2551,12 +2573,13 @@ export class V02COrchestrator {
       }
       const parsedDeveloper = readJsonRecordSync(this.evidenceBaseDir, developerEvidence.filePath);
       if (!parsedDeveloper.ok) throw new Error(`Completion rejected: ${parsedDeveloper.reason}`);
-      const expectedHandoff = this.expectedReworkHandoffForCommit(
+      const expectedHandoff = this.resolveReworkHandoff(
         task.taskId,
         node.requirementVersion,
         storedCandidate.round,
       );
       const developerCheck = validateV02BDeveloperReportContent(parsedDeveloper.record, {
+        sourceMode: task.configSnapshot["sourceMode"],
         taskId: task.taskId,
         requirementVersion: node.requirementVersion,
         round: storedCandidate.round,
@@ -2581,6 +2604,7 @@ export class V02COrchestrator {
       if (!parsedReview.ok) throw new Error(`Completion rejected: ${parsedReview.reason}`);
       const claimedDelivery = disposition === "approve";
       const reviewCheck = validateV02BReviewReportContent(parsedReview.record, {
+        sourceMode: task.configSnapshot["sourceMode"],
         taskId: task.taskId,
         candidate: storedCandidate,
         frozenReq,
@@ -2653,12 +2677,7 @@ export class V02COrchestrator {
         artifactSealed: true,
         elapsedMs: input.elapsedMs,
         telemetry: {
-          requestedModel: "mock-deterministic",
-          modelVerificationStatus: "simulated_unverified",
-          usageSource: "not_applicable",
-          billingMode: "not_applicable",
-          cliLaunchCount: 0,
-          costUsd: null,
+          ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
           artifactRefs: { reportPath: input.reportRelPath },
         },
         evidences: [
@@ -2760,7 +2779,7 @@ export class V02COrchestrator {
         return { kind: "waiting_decision", decision: decisionRes.decision };
       }
       if (disposition === "insufficient_evidence") {
-        const reason = `Reviewer marked evidence insufficient on [${(input.requestedCriteriaIds ?? ["AC-3"]).join(", ")}]; Tester will supplement a new plan version without restarting Developer.`;
+        const reason = input.reviewSessionReason ?? `Reviewer marked evidence insufficient on [${(input.requestedCriteriaIds ?? ["AC-3"]).join(", ")}]; Tester will supplement a new plan version without restarting Developer.`;
         this.recordDisagreement({
           taskId: node.taskId,
           requirementVersion: node.requirementVersion,
@@ -3024,6 +3043,7 @@ export class V02COrchestrator {
     const parsedDesign = readJsonRecordSync(this.evidenceBaseDir, designEv.filePath);
     if (!parsedDesign.ok) return deny("candidate_evidence_mismatch", parsedDesign.reason);
     const designCheck = validateV02BDesignReportContent(parsedDesign.record, {
+      sourceMode: task.configSnapshot["sourceMode"],
       taskId,
       requirementVersion: task.currentRequirementVersion,
       baselineRef: task.baselineRef,
@@ -3124,40 +3144,14 @@ export class V02COrchestrator {
     }
     const parsedDeveloper = readJsonRecordSync(this.evidenceBaseDir, developerEvidence.filePath);
     if (!parsedDeveloper.ok) return deny("candidate_evidence_mismatch", parsedDeveloper.reason);
-    let expectedHandoff: V02BMinimalFailureHandoff | null = null;
-    if (candidate.round > 1) {
-      const priorObservation = this.store
-        .listV02CFailureObservations(taskId, task.currentRequirementVersion)
-        .filter((item) => item.developerRound === candidate.round - 1)
-        .at(-1);
-      if (priorObservation === undefined) {
-        return deny("evidence_missing", "Rework candidate lacks a prior persisted failure observation.");
-      }
-      const priorEv = evidences.find(
-        (ev) =>
-          ev.valid &&
-          ev.evidenceType === "verification_report" &&
-          ev.nodeId === priorObservation.verificationNodeId &&
-          ev.attemptId === priorObservation.verificationAttemptId,
-      );
-      const priorCandidate = this.store.getCandidate(priorObservation.candidateId);
-      if (priorEv === undefined || priorCandidate === null || !evidenceDiskOk(this.evidenceBaseDir, priorEv)) {
-        return deny("evidence_missing", "Prior failed verification evidence for rework handoff is missing or tampered.");
-      }
-      const priorParsed = readJsonRecordSync(this.evidenceBaseDir, priorEv.filePath);
-      if (!priorParsed.ok) return deny("candidate_evidence_mismatch", priorParsed.reason);
-      const handoffCheck = validateV02BMinimalFailureHandoff(
-        priorParsed.record["minimalFailureHandoff"],
-        priorCandidate,
-        priorObservation.verificationPlanVersion,
-        priorEv.filePath,
-      );
-      if (!handoffCheck.ok || handoffCheck.handoff === undefined) {
-        return deny(handoffCheck.ok ? "candidate_evidence_mismatch" : handoffCheck.failureCode, handoffCheck.ok ? "Prior minimal failure handoff is missing." : handoffCheck.reason);
-      }
-      expectedHandoff = handoffCheck.handoff;
+    let expectedHandoff: V02BMinimalFailureHandoff | null;
+    try {
+      expectedHandoff = this.resolveReworkHandoff(taskId, task.currentRequirementVersion, candidate.round);
+    } catch {
+      return deny("evidence_missing", "Rework handoff lacks an intact prior verification or reviewer rejection.");
     }
     const devReportCheck = validateV02BDeveloperReportContent(parsedDeveloper.record, {
+      sourceMode: task.configSnapshot["sourceMode"],
       taskId,
       requirementVersion: candidate.requirementVersion,
       round: candidate.round,
@@ -3208,6 +3202,7 @@ export class V02COrchestrator {
     const independence = this.persistedIndependenceFacts(task, developerAttempt, reviewAttempt);
     if (!independence.ok) return deny("candidate_evidence_mismatch", independence.reason);
     const reviewCheck = validateV02BReviewReportContent(parsedReview.record, {
+      sourceMode: task.configSnapshot["sourceMode"],
       taskId,
       candidate,
       frozenReq,

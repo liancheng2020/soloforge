@@ -140,13 +140,14 @@ export function summarizeV02CUsage(
   let developerReworkRounds = 0;
   let programmaticVerifications = 0;
   let safeRetryAttempts = 0;
-  let modelApiRequests = 0;
+  let modelApiRequests: number | null = 0;
   let elapsedExecutionMs = 0;
   for (const entry of entries) {
     elapsedExecutionMs += Math.max(0, entry.elapsedMs);
     if (entry.category === "role_start") {
       roleStarts += entry.units;
-      modelApiRequests += entry.modelApiRequests;
+      if (entry.modelApiRequests === null) modelApiRequests = null;
+      else if (modelApiRequests !== null) modelApiRequests += entry.modelApiRequests;
       if (entry.role !== null) {
         byRole[entry.role] += entry.units;
       }
@@ -170,7 +171,8 @@ export function summarizeV02CUsage(
     elapsedExecutionMs,
     costUsd: null,
     costBasis: "unknown",
-    costNote: "Offline mock/programmatic runs expose no verified monetary usage; cost is unknown and is never reported as zero.",
+    costNote: modelApiRequests === null ? "Actual API requests and aggregate billing are unverified."
+      : "Offline mock/programmatic runs expose no verified monetary usage; cost is unknown and is never reported as zero.",
     limits,
     remaining: {
       taskExecutionMs: Math.max(0, limits.maxTaskMs - elapsedExecutionMs),
@@ -286,6 +288,24 @@ export function isConsecutiveNoProgress(
   return prior.developerRound === current.developerRound - 1 && prior.signature === current.signature;
 }
 
+export function forbiddenCandidateMarkers(diffText: string): readonly string[] {
+  const addedLines = diffText
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
+    .map((line) => line.slice(1));
+  const forbiddenPatterns: readonly { readonly id: string; readonly regex: RegExp }[] = [
+    { id: "sender_call", regex: /\b(?:sendDeliveryMessage|resendDeliveryMessage)\s*\(/ },
+    { id: "sender_import", regex: /\bfrom\s+["']\.?\/?sender\.mjs["']/ },
+    { id: "process_spawn", regex: /\b(?:child_process|execSync|spawnSync|execFileSync)\b/ },
+    { id: "dynamic_execution", regex: /\b(?:eval|Function|import|require)\s*\(|\bprocess\s*(?:\.|\[)/ },
+    { id: "node_builtin", regex: /\b(?:node:|from\s*["'](?:fs|net|http|https|tls|dgram|vm)\b)/ },
+    { id: "network_fetch", regex: /\bfetch\s*\(|\bXMLHttpRequest\b/ },
+  ];
+  return forbiddenPatterns
+    .filter((pattern) => addedLines.some((line) => pattern.regex.test(line)))
+    .map((pattern) => pattern.id);
+}
+
 export function inspectV02CHardChecks(params: {
   readonly candidate: CandidateRecord;
   readonly diffText: string;
@@ -295,19 +315,7 @@ export function inspectV02CHardChecks(params: {
   const allowed = new Set(DELIVERY_FIXTURE_ALLOWED_PATHS);
   const allowedPathsOk =
     candidate.changedFiles.length > 0 && candidate.changedFiles.every((item) => allowed.has(item));
-  const addedLines = diffText
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
-    .map((line) => line.slice(1));
-  const forbiddenPatterns: readonly { readonly id: string; readonly regex: RegExp }[] = [
-    { id: "sender_call", regex: /\b(?:sendDeliveryMessage|resendDeliveryMessage)\s*\(/ },
-    { id: "sender_import", regex: /\bfrom\s+["']\.?\/?sender\.mjs["']/ },
-    { id: "process_spawn", regex: /\b(?:child_process|execSync|spawnSync|execFileSync)\b/ },
-    { id: "network_fetch", regex: /\bfetch\s*\(|\bXMLHttpRequest\b/ },
-  ];
-  const forbiddenHits = forbiddenPatterns
-    .filter((pattern) => addedLines.some((line) => pattern.regex.test(line)))
-    .map((pattern) => pattern.id);
+  const forbiddenHits = forbiddenCandidateMarkers(diffText);
   return [
     {
       id: "allowed_paths_only",

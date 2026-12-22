@@ -170,9 +170,15 @@ function parseExpectedCase(value: unknown): V02BTestPlanExpectedCase | null {
   return { caseId, criterionId, title, expectedBehavior };
 }
 
+function matchesRoleSource(record: Readonly<Record<string, unknown>>, mode: unknown = "mock"): boolean {
+  return (mode === "mock" || mode === "fake_cli" || mode === "real_cli") &&
+    record["executionMode"] === mode && record["simulated"] === (mode !== "real_cli");
+}
+
 export function validateV02BSealedTestPlanContent(
   parsed: Readonly<Record<string, unknown>>,
   expected: {
+    readonly sourceMode?: unknown;
     readonly taskId: string;
     readonly requirementVersion: number;
     readonly requirementDigest?: string | null;
@@ -184,7 +190,7 @@ export function validateV02BSealedTestPlanContent(
   if (parsed["schemaVersion"] !== "v02b-test-plan.1") {
     return fail("candidate_evidence_mismatch", "Sealed test plan schemaVersion must be v02b-test-plan.1.");
   }
-  if (parsed["simulated"] !== true || parsed["executionMode"] !== "mock" || parsed["role"] !== "tester") {
+  if (!matchesRoleSource(parsed, expected.sourceMode) || parsed["role"] !== "tester") {
     return fail("candidate_evidence_mismatch", "Sealed test plan source markers are invalid.");
   }
   if (
@@ -476,7 +482,7 @@ export function validateV02BVerificationReportContent(
   if (
     parsed["executionMode"] !== "programmatic" ||
     parsed["verifierIsAgent"] !== false ||
-    parsed["simulatedSubject"] !== true
+    parsed["simulatedSubject"] !== plan.simulated
   ) {
     return fail("candidate_evidence_mismatch", "V02-B verification report source markers are invalid.");
   }
@@ -648,6 +654,7 @@ export function validateV02BVerificationReportContent(
 export function validateV02BReviewReportContent(
   parsed: Readonly<Record<string, unknown>>,
   params: {
+    readonly sourceMode?: unknown;
     readonly taskId: string;
     readonly candidate: CandidateRecord;
     readonly frozenReq: RequirementVersionRecord;
@@ -667,7 +674,7 @@ export function validateV02BReviewReportContent(
   if (parsed["schemaVersion"] !== "v02b-review-report.1") {
     return fail("candidate_evidence_mismatch", "V02-B review report must use strict schemaVersion v02b-review-report.1.");
   }
-  if (parsed["simulated"] !== true || parsed["executionMode"] !== "mock" || parsed["role"] !== "reviewer") {
+  if (!matchesRoleSource(parsed, params.sourceMode) || parsed["role"] !== "reviewer") {
     return fail("candidate_evidence_mismatch", "V02-B review report source markers are invalid.");
   }
   if (
@@ -826,6 +833,7 @@ export function validateV02BReviewReportContent(
 export function validateV02BDesignReportContent(
   parsed: Readonly<Record<string, unknown>>,
   expected: {
+    readonly sourceMode?: unknown;
     readonly taskId: string;
     readonly requirementVersion: number;
     readonly baselineRef: string;
@@ -838,7 +846,7 @@ export function validateV02BDesignReportContent(
   if (parsed["schemaVersion"] !== "v02b-design-report.1") {
     return fail("candidate_evidence_mismatch", "V02-B design report must use strict schemaVersion v02b-design-report.1.");
   }
-  if (parsed["simulated"] !== true || parsed["executionMode"] !== "mock" || parsed["role"] !== "designer") {
+  if (!matchesRoleSource(parsed, expected.sourceMode) || parsed["role"] !== "designer") {
     return fail("candidate_evidence_mismatch", "V02-B design report source markers are invalid.");
   }
   if (
@@ -878,6 +886,7 @@ export function validateV02BDesignReportContent(
 export function validateV02BDeveloperReportContent(
   parsed: Readonly<Record<string, unknown>>,
   expected: {
+    readonly sourceMode?: unknown;
     readonly taskId: string;
     readonly requirementVersion: number;
     readonly round: number;
@@ -894,7 +903,7 @@ export function validateV02BDeveloperReportContent(
   if (parsed["schemaVersion"] !== "v02b-developer-report.1") {
     return fail("candidate_evidence_mismatch", "V02-B developer report must use strict schemaVersion v02b-developer-report.1.");
   }
-  if (parsed["simulated"] !== true || parsed["executionMode"] !== "mock" || parsed["role"] !== "developer") {
+  if (!matchesRoleSource(parsed, expected.sourceMode) || parsed["role"] !== "developer") {
     return fail("candidate_evidence_mismatch", "V02-B developer report source markers are invalid.");
   }
   if (

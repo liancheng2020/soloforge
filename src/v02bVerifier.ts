@@ -33,8 +33,9 @@ export interface V02BTestPlanExpectedCase {
 
 export interface V02BSealedTestPlan {
   readonly schemaVersion: "v02b-test-plan.1";
-  readonly simulated: true;
-  readonly executionMode: "mock";
+  readonly simulated: boolean;
+  readonly executionMode: "mock" | "real_cli" | "fake_cli";
+  readonly scenarios?: readonly DeliveryScenario[];
   readonly role: "tester";
   readonly testerSessionId: string;
   readonly createdAt: string;
@@ -91,7 +92,7 @@ export interface V02BVerificationReport {
   readonly schemaVersion: "v02b-verification-report.1";
   readonly executionMode: "programmatic";
   readonly verifierIsAgent: false;
-  readonly simulatedSubject: true;
+  readonly simulatedSubject: boolean;
   readonly verifyId: string;
   readonly taskId: string;
   readonly requirementVersion: number;
@@ -333,6 +334,38 @@ function buildIndependentCasesScript(
   return lines.join("\n");
 }
 
+// The tester supplies data, never executable source or an oracle. Mandatory cases stay intact.
+export interface DeliveryScenario {
+  readonly criterionId: string;
+  readonly statuses: readonly string[];
+}
+
+function addTesterScenarios(script: string, scenarios: readonly DeliveryScenario[]): string {
+  const marker = "const passedTests = cases.filter((c) => c.passed).length;";
+  if (!script.includes(marker)) throw new Error("Missing trusted test harness.");
+  const additions = `
+for (const [i, test] of ${JSON.stringify(scenarios)}.entries()) {
+  const { criterionId, statuses } = test;
+  const records = statuses.map((status, index) => ({ id: 'extra-' + index, status, channel: 'local', title: 'test' }));
+  const expected = records.filter(r => criterionId === 'AC-3' || r.status === 'uncertain').map(r => r.id);
+  const storage = createMemoryStorage();
+  const ctrl = createDeliveryLogController({ records, storage, initialUrl: '/deliveries' });
+  ctrl.setFilter('uncertain');
+  if (criterionId === 'AC-3') ctrl.clearFilter();
+  const url = ctrl.getCurrentUrl();
+  const reload = createDeliveryLogController({ records, storage, initialUrl: url });
+  const ids = (criterionId === 'AC-1' ? ctrl.getVisibleRecords() : reload.refresh()).map(r => r.id);
+  const sends = getSendStats().totalCalls;
+  const passed = sends === 0 && JSON.stringify(ids) === JSON.stringify(expected)
+    && (criterionId !== 'AC-2' || new URL(url, 'https://fixture.invalid').searchParams.get('status') === 'uncertain');
+  cases.push({caseId:'tester-' + i, criterionId, name: 'Independent ' + criterionId,
+    minimalRepro: JSON.stringify(test), expected: JSON.stringify({ids:expected, sends:0}),
+    actual: JSON.stringify({ids, sends}), passed, message:passed ? null : 'Unexpected filtered records or side effects'});
+}
+`;
+  return script.replace(marker, () => additions + marker);
+}
+
 export async function generateSealedIndependentTestPlan(params: {
   readonly taskId: string;
   readonly requirement: RequirementVersionRecord;
@@ -343,6 +376,9 @@ export async function generateSealedIndependentTestPlan(params: {
   readonly planRevision?: number;
   readonly previousPlanVersion?: string | null;
   readonly changeReason?: string;
+  readonly sourceMode?: "fake_cli" | "real_cli";
+  readonly scenarios?: readonly DeliveryScenario[];
+  readonly preservedCaseIds?: readonly string[];
   readonly supplementalCases?: readonly V02CSupplementalCase[];
   readonly correctedCaseIds?: readonly string[];
 }): Promise<{
@@ -356,7 +392,8 @@ export async function generateSealedIndependentTestPlan(params: {
 
   const planRevision = params.planRevision ?? 1;
   const supplementalCases = params.supplementalCases ?? [];
-  const casesScript = buildIndependentCasesScript(supplementalCases);
+  const base = buildIndependentCasesScript(supplementalCases);
+  const casesScript = params.scenarios ? addTesterScenarios(base, params.scenarios) : base;
   const casesSha256 = sha256Text(casesScript);
   const casesRelPath = toRelativeEvidencePath(params.planDirName, "independent-cases.mjs");
   await writeFile(path.join(planDirAbs, "independent-cases.mjs"), casesScript, "utf8");
@@ -427,10 +464,18 @@ export async function generateSealedIndependentTestPlan(params: {
     });
   }
 
+  for (const [index, scenario] of (params.scenarios ?? []).entries()) {
+    expectedCases.push({
+      caseId: "tester-" + index, criterionId: scenario.criterionId,
+      title: "Independent " + scenario.criterionId, expectedBehavior: JSON.stringify(scenario),
+    });
+  }
+
   const plan: V02BSealedTestPlan = {
     schemaVersion: "v02b-test-plan.1",
-    simulated: true,
-    executionMode: "mock",
+    simulated: params.sourceMode !== "real_cli",
+    executionMode: params.sourceMode ?? "mock",
+    ...(params.scenarios ? { scenarios: params.scenarios } : {}),
     role: "tester",
     testerSessionId: params.testerSessionId,
     createdAt: new Date().toISOString(),
@@ -448,7 +493,7 @@ export async function generateSealedIndependentTestPlan(params: {
       ? {
           planRevision,
           previousPlanVersion: params.previousPlanVersion ?? null,
-          preservedCaseIds: expectedCases.slice(0, 4).map((item) => item.caseId),
+          preservedCaseIds: params.preservedCaseIds ?? expectedCases.slice(0, 4).map((item) => item.caseId),
           changeReason: params.changeReason ?? "Tester supplemental verification plan revision.",
           ...((params.correctedCaseIds?.length ?? 0) > 0
             ? { correctedCaseIds: [...new Set(params.correctedCaseIds)].sort() }
@@ -554,6 +599,7 @@ function parseVerifierOutput(rawStdout: string): {
 }
 
 export async function runV02BProgrammaticVerification(params: {
+  readonly sourceMode?: V02BSealedTestPlan["executionMode"];
   readonly verifyId: string;
   readonly taskId: string;
   readonly candidate: CandidateRecord;
@@ -637,7 +683,7 @@ export async function runV02BProgrammaticVerification(params: {
       schemaVersion: "v02b-verification-report.1",
       executionMode: "programmatic",
       verifierIsAgent: false,
-      simulatedSubject: true,
+      simulatedSubject: params.sourceMode !== "real_cli",
       verifyId: params.verifyId,
       taskId: params.taskId,
       requirementVersion: params.candidate.requirementVersion,
@@ -786,6 +832,7 @@ export async function runV02BProgrammaticVerification(params: {
     );
   }
   const planValidation = validateV02BSealedTestPlanContent(parsedPlan, {
+    sourceMode: params.sourceMode,
     taskId: params.taskId,
     requirementVersion: params.candidate.requirementVersion,
     ...(params.expectedRequirementDigest !== undefined
@@ -1029,7 +1076,10 @@ export async function runV02BProgrammaticVerification(params: {
     }
 
     // 3. Execute sealed independent test script in isolated child process
-    const args: string[] = [casesAbs, "--workspace", cleanFixture.rootDir];
+    const external = plan.executionMode !== "mock";
+    const args: string[] = external
+      ? ["--permission", "--allow-fs-read=" + cleanFixture.rootDir, "--input-type=module", "-", "--workspace", cleanFixture.rootDir]
+      : [casesAbs, "--workspace", cleanFixture.rootDir];
     if (params.simulateZeroTests === true) {
       args.push("--simulate-zero-tests");
     }
@@ -1040,6 +1090,7 @@ export async function runV02BProgrammaticVerification(params: {
       executable: process.execPath,
       args,
       cwd: cleanFixture.rootDir,
+      ...(external ? { env: {}, stdin: casesRaw } : {}),
       timeoutMs: params.timeoutMs ?? 15_000,
       ...(params.killGraceMs !== undefined ? { killGraceMs: params.killGraceMs } : {}),
       ...(params.confirmExitTimeoutMs !== undefined

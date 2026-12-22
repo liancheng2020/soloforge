@@ -116,8 +116,8 @@ export interface V02BRunOptions {
 
 export interface V02BDesignReport {
   readonly schemaVersion: "v02b-design-report.1";
-  readonly simulated: true;
-  readonly executionMode: "mock";
+  readonly simulated: boolean;
+  readonly executionMode: "mock" | "fake_cli" | "real_cli";
   readonly role: "designer";
   readonly designerSessionId: string;
   readonly designId: string;
@@ -140,8 +140,8 @@ export interface V02BDesignReport {
 
 export interface V02BDeveloperReport {
   readonly schemaVersion: "v02b-developer-report.1";
-  readonly simulated: true;
-  readonly executionMode: "mock";
+  readonly simulated: boolean;
+  readonly executionMode: "mock" | "fake_cli" | "real_cli";
   readonly role: "developer";
   readonly developerSessionId: string;
   readonly runId: string;
@@ -176,8 +176,8 @@ export interface V02BReviewCriterionResult {
 
 export interface V02BReviewReport {
   readonly schemaVersion: "v02b-review-report.1";
-  readonly simulated: true;
-  readonly executionMode: "mock";
+  readonly simulated: boolean;
+  readonly executionMode: "mock" | "fake_cli" | "real_cli";
   readonly role: "reviewer";
   readonly reviewId: string;
   readonly reviewerSessionId: string;
