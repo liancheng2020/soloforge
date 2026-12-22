@@ -8,18 +8,32 @@
     "node": ">=22.12.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run build:backend && npm run build:web",
+    "typecheck": "tsc -p tsconfig.json --noEmit && vue-tsc -p web/tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/test/*.test.js",
     "demo": "npm run build && node dist/src/cli.js demo",
     "demo:v02a": "npm run build && node dist/src/cli.js task demo",
     "demo:v02b": "npm run build && node dist/src/cli.js task demo-v02b",
     "demo:v02c": "npm run build && node dist/src/cli.js task demo-v02c",
     "preflight": "npm run build && node dist/src/cli.js preflight",
-    "soloforge": "node dist/src/cli.js"
+    "soloforge": "node dist/src/cli.js",
+    "build:backend": "tsc -p tsconfig.json",
+    "build:web": "vite build --config web/vite.config.ts",
+    "build:workbench": "npm run build && node dist/src/cli.js workbench",
+    "workbench": "node dist/src/cli.js workbench",
+    "dev:web": "vite --config web/vite.config.ts",
+    "test:web": "node --test dist/test/workbench.test.js"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "@types/node": "^22.15.0",
-    "typescript": "^5.8.0"
+    "@vitejs/plugin-vue": "^6.1.2",
+    "playwright": "^1.66.1",
+    "typescript": "^5.8.0",
+    "vite": "^7.3.8",
+    "vue-tsc": "^3.4.4"
+  },
+  "dependencies": {
+    "vue": "^3.5.48"
   }
 }

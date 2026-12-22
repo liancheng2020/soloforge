@@ -70,6 +70,7 @@ import { auditV02Identity } from "./v02IdentityAudit.js";
 import { listV02CReportIds, readV02CReport } from "./v02cReport.js";
 import type { V02CScenario } from "./v02cTypes.js";
 import { loadV02RealRoleProfiles, runV02RealPreflightAndDisclosure } from "./v02RealExecution.js";
+import { startWorkbenchServer } from "./workbench.js";
 
 let activeRuntimeSecrets: readonly string[] = [];
 
@@ -117,6 +118,13 @@ Run / Preflight / Design / Review / Collab / Task options:
   --simulate-zero-tests          Simulate verifier exiting 0 with 0 assertions
   --json                         Output structured JSON
 `;
+
+const WORKBENCH_USAGE = `SoloForge V03-A1 Local Workbench
+
+Usage:
+  node dist/src/cli.js workbench [--port 4317] [--db <workbench.sqlite>] [--web-dist <dir>]
+
+Security: listens on 127.0.0.1 only, issues an HttpOnly same-site session cookie, requires exact Origin on writes, and never launches a registered repository's scripts.`;
 
 interface ParsedFlags {
   readonly configPath?: string;
@@ -1018,6 +1026,27 @@ async function main(): Promise<void> {
 
   if (command === undefined || command === "--help" || command === "-h") {
     process.stdout.write(USAGE);
+    return;
+  }
+
+  if (command === "workbench") {
+    const post = argv.slice(1);
+    let port = 4317;
+    let dbPath: string | undefined;
+    let webDistDir: string | undefined;
+    for (let i = 0; i < post.length; i += 1) {
+      const token = post[i];
+      const next = post[i + 1];
+      if (token === "--help" || token === "-h") { process.stdout.write(`${WORKBENCH_USAGE}\n`); return; }
+      if (token === "--port") { const value = next === undefined ? Number.NaN : Number.parseInt(next, 10); if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error("Invalid --port value."); port = value; i += 1; }
+      else if (token === "--db") { if (next === undefined || next.trim().length === 0) throw new Error("Missing --db value."); dbPath = next; i += 1; }
+      else if (token === "--web-dist") { if (next === undefined || next.trim().length === 0) throw new Error("Missing --web-dist value."); webDistDir = next; i += 1; }
+      else throw new Error(`Unknown workbench option: ${String(token)}`);
+    }
+    const handle = await startWorkbenchServer({ host: "127.0.0.1", port, ...(dbPath !== undefined ? { dbPath } : {}), ...(webDistDir !== undefined ? { webDistDir } : {}) });
+    let closing = false;
+    const shutdown = (): void => { if (closing) return; closing = true; void handle.close().then(() => { process.exitCode = 0; }); };
+    process.once("SIGINT", shutdown); process.once("SIGTERM", shutdown);
     return;
   }
 

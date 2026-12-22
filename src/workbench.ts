@@ -1,0 +1,1211 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { constants, mkdirSync } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import path from "node:path";
+import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import { executeProcess } from "./processExecutor.js";
+import { redactText, sanitizeThrownError } from "./redaction.js";
+
+export interface GitChangedEntry {
+  readonly path: string;
+  readonly originalPath: string | null;
+  readonly indexStatus: string;
+  readonly worktreeStatus: string;
+  readonly rawStatus: string;
+}
+
+export interface GitInspection {
+  readonly rootPath: string;
+  readonly branch: string | null;
+  readonly headSha: string | null;
+  readonly detachedHead: boolean;
+  readonly emptyRepository: boolean;
+  readonly dirty: boolean;
+  readonly changedFileCount: number;
+  readonly stagedCount: number;
+  readonly unstagedCount: number;
+  readonly untrackedCount: number;
+  readonly changedFiles: readonly string[];
+  readonly changedEntries: readonly GitChangedEntry[];
+}
+
+export interface ProjectCommands {
+  readonly typecheck: string | null;
+  readonly test: string | null;
+  readonly build: string | null;
+}
+
+export interface ProjectEnvironment {
+  readonly runtime: {
+    readonly node: string | null;
+    readonly packageManager: string | null;
+    readonly nvmrc: string | null;
+    readonly nodeVersionFile: string | null;
+    readonly declaredEngines: Readonly<Record<string, string>>;
+  };
+  readonly techStack: readonly string[];
+  readonly packageManager: "npm" | "pnpm" | "yarn" | "bun" | "ambiguous" | "unknown";
+  readonly lockfiles: readonly string[];
+  readonly manifestPath: string | null;
+  readonly hasTsConfig: boolean;
+  readonly detectedAt: string;
+}
+
+export interface ProjectHardLimits {
+  readonly allowOutboundRepoContent: false;
+  readonly allowDependencyInstall: false;
+  readonly allowRepositoryScriptExecution: false;
+  readonly protectedPaths: readonly string[];
+}
+
+export interface RepositoryIdentityEntry {
+  readonly path: string;
+  readonly device: string;
+  readonly inode: string;
+  readonly birthtimeNs: string;
+}
+
+export interface RepositoryIdentity {
+  readonly schemaVersion: 1;
+  readonly worktreeRoot: RepositoryIdentityEntry;
+  readonly gitDir: RepositoryIdentityEntry;
+  readonly commonDir: RepositoryIdentityEntry;
+}
+
+export interface ProjectRecord {
+  readonly id: string;
+  readonly schemaVersion: 1;
+  readonly configVersion: number;
+  readonly name: string;
+  readonly path: string;
+  readonly git: GitInspection;
+  readonly environment: ProjectEnvironment;
+  readonly commands: ProjectCommands;
+  readonly suggestedCommands: ProjectCommands;
+  readonly allowedPaths: readonly string[];
+  readonly forbiddenPaths: readonly string[];
+  readonly outboundContentPolicy: "deny";
+  readonly notes: string | null;
+  readonly hardLimits: ProjectHardLimits;
+  readonly repositoryIdentity: RepositoryIdentity | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface RepositoryInspection {
+  readonly path: string;
+  readonly git: GitInspection;
+  readonly environment: ProjectEnvironment;
+  readonly suggestedCommands: ProjectCommands;
+  readonly repositoryIdentity: RepositoryIdentity;
+}
+
+export interface GitCommandResult {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number | null;
+  readonly timedOut: boolean;
+  readonly outputTruncated: boolean;
+  readonly exitConfirmed: boolean;
+}
+
+export type GitCommandRunner = (cwd: string, args: readonly string[]) => Promise<GitCommandResult>;
+
+export class WorkbenchError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly code: string,
+    message: string,
+    readonly details?: Readonly<Record<string, unknown>>,
+  ) {
+    super(message);
+  }
+}
+
+type Row = Record<string, SQLOutputValue>;
+type KnownPackageManager = "npm" | "pnpm" | "yarn" | "bun";
+const SAFE_GIT_CONFIG = [
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "core.fsmonitor=false",
+  "-c", "core.pager=cat",
+  "-c", "protocol.file.allow=never",
+] as const;
+const MAX_MANIFEST_BYTES = 256 * 1024;
+const MAX_VERSION_FILE_BYTES = 4 * 1024;
+const MAX_STATIC_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_GIT_OUTPUT_BYTES = 48 * 1024;
+const LOCKFILE_MANAGERS: Readonly<Record<string, KnownPackageManager>> = {
+  "package-lock.json": "npm",
+  "npm-shrinkwrap.json": "npm",
+  "pnpm-lock.yaml": "pnpm",
+  "yarn.lock": "yarn",
+  "bun.lock": "bun",
+  "bun.lockb": "bun",
+};
+
+function isKnownPackageManager(value: string): value is KnownPackageManager {
+  return value === "npm" || value === "pnpm" || value === "yarn" || value === "bun";
+}
+
+async function runGit(cwd: string, args: readonly string[]): Promise<GitCommandResult> {
+  const result = await executeProcess({
+    executable: "git",
+    args: ["--no-optional-locks", ...SAFE_GIT_CONFIG, ...args],
+    cwd,
+    env: {
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+      GIT_TERMINAL_PROMPT: "0",
+      LC_ALL: "C",
+      LANG: "C",
+    },
+    timeoutMs: 3_000,
+    maxOutputBytes: MAX_GIT_OUTPUT_BYTES,
+  });
+  const summary = result.summary;
+  return {
+    ok: summary.exitConfirmed && !summary.timedOut && !summary.outputTruncated && summary.exitCode === 0,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    code: summary.exitCode,
+    timedOut: summary.timedOut,
+    outputTruncated: summary.outputTruncated,
+    exitConfirmed: summary.exitConfirmed,
+  };
+}
+
+function errnoCode(error: unknown): string | null {
+  if (typeof error !== "object" || error === null || !("code" in error)) return null;
+  const code: unknown = Reflect.get(error, "code");
+  return typeof code === "string" ? code : null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+type BoundaryFailure = "missing" | "permission" | "outside" | "symlink" | "not_regular" | "too_large" | "changed" | "invalid";
+
+class FileBoundaryError extends Error {
+  constructor(readonly kind: BoundaryFailure) {
+    super(kind);
+  }
+}
+
+function isInside(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative.length > 0 && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+async function readContainedFile(rootDir: string, relativeName: string, maxBytes: number): Promise<Buffer> {
+  if (
+    relativeName.length === 0 ||
+    relativeName.includes("\0") ||
+    path.isAbsolute(relativeName) ||
+    relativeName.split(/[\\/]/).some((part) => part === ".." || part === ".")
+  ) throw new FileBoundaryError("invalid");
+
+  let root: string;
+  try { root = await realpath(rootDir); } catch (error: unknown) {
+    const code = errnoCode(error);
+    throw new FileBoundaryError(code === "ENOENT" || code === "ENOTDIR" ? "missing" : code === "EACCES" || code === "EPERM" ? "permission" : "invalid");
+  }
+  const candidate = path.resolve(root, relativeName);
+  if (!isInside(root, candidate)) throw new FileBoundaryError("outside");
+
+  let resolved: string;
+  try { resolved = await realpath(candidate); } catch (error: unknown) {
+    const code = errnoCode(error);
+    throw new FileBoundaryError(code === "ENOENT" || code === "ENOTDIR" ? "missing" : code === "EACCES" || code === "EPERM" ? "permission" : "invalid");
+  }
+  if (resolved !== candidate) throw new FileBoundaryError("symlink");
+  if (!isInside(root, resolved)) throw new FileBoundaryError("outside");
+
+  let before;
+  try { before = await lstat(candidate); } catch (error: unknown) {
+    const code = errnoCode(error);
+    throw new FileBoundaryError(code === "EACCES" || code === "EPERM" ? "permission" : "missing");
+  }
+  if (!before.isFile()) throw new FileBoundaryError("not_regular");
+  if (before.size > maxBytes) throw new FileBoundaryError("too_large");
+
+  let handle;
+  try { handle = await open(candidate, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)); } catch (error: unknown) {
+    const code = errnoCode(error);
+    if (code === "ELOOP") throw new FileBoundaryError("symlink");
+    throw new FileBoundaryError(code === "EACCES" || code === "EPERM" ? "permission" : "missing");
+  }
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile()) throw new FileBoundaryError("not_regular");
+    if (opened.dev !== before.dev || opened.ino !== before.ino) throw new FileBoundaryError("changed");
+    if (opened.size > maxBytes) throw new FileBoundaryError("too_large");
+
+    const afterOpen = await realpath(candidate);
+    if (afterOpen !== candidate) throw new FileBoundaryError("changed");
+    if (!isInside(root, afterOpen)) throw new FileBoundaryError("outside");
+
+    const buffer = Buffer.allocUnsafe(maxBytes + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) throw new FileBoundaryError("too_large");
+    const after = await handle.stat();
+    if (!after.isFile() || after.size > maxBytes || after.size !== before.size || after.dev !== opened.dev || after.ino !== opened.ino) {
+      throw new FileBoundaryError("changed");
+    }
+    return buffer.subarray(0, total);
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readOptionalRepoFile(rootPath: string, name: string, maxBytes: number): Promise<Buffer | null> {
+  try {
+    return await readContainedFile(rootPath, name, maxBytes);
+  } catch (error: unknown) {
+    if (error instanceof FileBoundaryError) return null;
+    throw error;
+  }
+}
+
+function gitInspectionFailure(reason: string): WorkbenchError {
+  return new WorkbenchError(503, "git_inspection_failed", "无法完整读取 Git 仓库状态，请检查查询超时、输出限制与仓库权限。", { reason });
+}
+
+function isAbnormalGitResult(result: GitCommandResult): boolean {
+  return result.timedOut || result.outputTruncated || !result.exitConfirmed;
+}
+
+function safeGitPath(raw: string): string {
+  if (raw.length === 0 || raw.startsWith("/") || raw.split("/").includes("..") || raw.includes("\0")) {
+    throw gitInspectionFailure("invalid_status_path");
+  }
+  return raw;
+}
+
+function parsePorcelainZ(raw: string): readonly GitChangedEntry[] {
+  if (raw.length === 0) return [];
+  const tokens = raw.split("\0");
+  if (tokens.at(-1) === "") tokens.pop();
+  const entries: GitChangedEntry[] = [];
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index] ?? "";
+    if (token.length < 4 || token[2] !== " " || !/^[ MADRCUT?!]{2}$/.test(token.slice(0, 2))) {
+      throw gitInspectionFailure("malformed_status_output");
+    }
+    const rawStatus = token.slice(0, 2);
+    const relativePath = safeGitPath(token.slice(3));
+    let originalPath: string | null = null;
+    if (rawStatus.includes("R") || rawStatus.includes("C")) {
+      index += 1;
+      const original = tokens[index];
+      if (original === undefined) throw gitInspectionFailure("truncated_rename_record");
+      originalPath = safeGitPath(original);
+    }
+    entries.push({
+      path: relativePath,
+      originalPath,
+      indexStatus: rawStatus[0] ?? " ",
+      worktreeStatus: rawStatus[1] ?? " ",
+      rawStatus,
+    });
+  }
+  return entries;
+}
+
+function parsePackageManager(raw: unknown): { readonly raw: string; readonly name: string } | null {
+  if (typeof raw !== "string" || !/^[a-z][a-z0-9-]*@[A-Za-z0-9.+_:/=-]{1,128}$/.test(raw)) return null;
+  const at = raw.indexOf("@");
+  return { raw, name: raw.slice(0, at) };
+}
+
+function parseRepositoryIdentityEntry(value: unknown): RepositoryIdentityEntry | null {
+  if (!isRecord(value)) return null;
+  const candidatePath = value["path"];
+  const device = value["device"];
+  const inode = value["inode"];
+  const birthtimeNs = value["birthtimeNs"];
+  if (
+    typeof candidatePath !== "string" || candidatePath.length === 0 || candidatePath.length > 4096 || !path.isAbsolute(candidatePath) ||
+    typeof device !== "string" || !/^-?[0-9]+$/.test(device) ||
+    typeof inode !== "string" || !/^-?[0-9]+$/.test(inode) ||
+    typeof birthtimeNs !== "string" || !/^-?[0-9]+$/.test(birthtimeNs)
+  ) return null;
+  return { path: candidatePath, device, inode, birthtimeNs };
+}
+
+function parseRepositoryIdentity(value: unknown): RepositoryIdentity | null {
+  if (!isRecord(value) || value["schemaVersion"] !== 1) return null;
+  const worktreeRoot = parseRepositoryIdentityEntry(value["worktreeRoot"]);
+  const gitDir = parseRepositoryIdentityEntry(value["gitDir"]);
+  const commonDir = parseRepositoryIdentityEntry(value["commonDir"]);
+  if (worktreeRoot === null || gitDir === null || commonDir === null) return null;
+  return { schemaVersion: 1, worktreeRoot, gitDir, commonDir };
+}
+
+function sameRepositoryIdentityEntry(left: RepositoryIdentityEntry, right: RepositoryIdentityEntry): boolean {
+  return left.path === right.path && left.device === right.device && left.inode === right.inode && left.birthtimeNs === right.birthtimeNs;
+}
+
+function sameRepositoryIdentity(left: RepositoryIdentity, right: RepositoryIdentity): boolean {
+  return left.schemaVersion === right.schemaVersion &&
+    sameRepositoryIdentityEntry(left.worktreeRoot, right.worktreeRoot) &&
+    sameRepositoryIdentityEntry(left.gitDir, right.gitDir) &&
+    sameRepositoryIdentityEntry(left.commonDir, right.commonDir);
+}
+
+async function localDirectoryIdentity(inputPath: string): Promise<RepositoryIdentityEntry> {
+  let canonicalPath: string;
+  try { canonicalPath = await realpath(inputPath); } catch { throw gitInspectionFailure("git_directory_unavailable"); }
+  let metadata;
+  try { metadata = await lstat(canonicalPath, { bigint: true }); } catch { throw gitInspectionFailure("git_directory_unavailable"); }
+  if (!metadata.isDirectory()) throw gitInspectionFailure("git_directory_not_directory");
+  return {
+    path: canonicalPath,
+    device: metadata.dev.toString(),
+    inode: metadata.ino.toString(),
+    birthtimeNs: metadata.birthtimeNs.toString(),
+  };
+}
+
+async function resolveGitDirectoryIdentity(
+  result: GitCommandResult,
+  rootPath: string,
+  label: "git_dir" | "common_dir",
+): Promise<RepositoryIdentityEntry> {
+  if (isAbnormalGitResult(result)) {
+    throw gitInspectionFailure(`${label}_${result.timedOut ? "timeout" : result.outputTruncated ? "output_truncated" : "exit_unconfirmed"}`);
+  }
+  const rawPath = result.stdout.trim();
+  if (!result.ok || rawPath.length === 0) throw gitInspectionFailure(`${label}_query_failed`);
+  const absolutePath = path.isAbsolute(rawPath) ? rawPath : path.resolve(rootPath, rawPath);
+  return localDirectoryIdentity(absolutePath);
+}
+
+export async function inspectLocalRepository(
+  inputPath: string,
+  options: { readonly gitRunner?: GitCommandRunner } = {},
+): Promise<RepositoryInspection> {
+  const trimmed = inputPath.trim();
+  if (trimmed.length === 0 || trimmed.length > 4096) throw new WorkbenchError(400, "invalid_path", "请输入有效的本地仓库路径。");
+  let canonicalInput: string;
+  try { canonicalInput = await realpath(path.resolve(trimmed)); } catch {
+    throw new WorkbenchError(400, "path_not_found", "本地路径不存在或无法访问。");
+  }
+  let pathStat;
+  try { pathStat = await lstat(canonicalInput); } catch { throw new WorkbenchError(403, "permission_denied", "无法读取该路径。"); }
+  if (!pathStat.isDirectory()) throw new WorkbenchError(400, "not_directory", "登记路径必须是目录。");
+
+  const gitRunner = options.gitRunner ?? runGit;
+  const top = await gitRunner(canonicalInput, ["rev-parse", "--show-toplevel"]);
+  if (isAbnormalGitResult(top)) {
+    throw gitInspectionFailure(top.timedOut ? "timeout" : top.outputTruncated ? "output_truncated" : "exit_unconfirmed");
+  }
+  if (!top.ok || top.stdout.trim().length === 0) {
+    throw new WorkbenchError(400, "not_git_repository", "该目录不是 Git 仓库，或其上级目录不是可识别的 Git 根目录。");
+  }
+  let rootPath: string;
+  try { rootPath = await realpath(top.stdout.trim()); } catch {
+    throw new WorkbenchError(400, "not_git_repository", "Git 根目录无法解析。");
+  }
+  if (path.resolve(rootPath) !== rootPath) throw new WorkbenchError(400, "git_root_invalid", "Git 根目录不是规范化绝对路径。");
+
+  const [branchResult, headResult, statusResult, gitDirResult, commonDirResult] = await Promise.all([
+    gitRunner(rootPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+    gitRunner(rootPath, ["rev-parse", "--verify", "HEAD"]),
+    gitRunner(rootPath, ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]),
+    gitRunner(rootPath, ["rev-parse", "--absolute-git-dir"]),
+    gitRunner(rootPath, ["rev-parse", "--git-common-dir"]),
+  ]);
+  for (const [name, result] of [
+    ["branch", branchResult], ["head", headResult], ["status", statusResult], ["git_dir", gitDirResult], ["common_dir", commonDirResult],
+  ] as const) {
+    if (isAbnormalGitResult(result)) {
+      throw gitInspectionFailure(`${name}_${result.timedOut ? "timeout" : result.outputTruncated ? "output_truncated" : "exit_unconfirmed"}`);
+    }
+  }
+
+  let branch: string | null = null;
+  let branchQuerySucceeded = false;
+  if (branchResult.ok) {
+    const value = branchResult.stdout.trim();
+    if (value.length === 0) throw gitInspectionFailure("empty_branch_ref");
+    branch = value;
+    branchQuerySucceeded = true;
+  } else if (branchResult.code !== 1 || branchResult.stdout.trim().length > 0 || branchResult.stderr.trim().length > 0) {
+    throw gitInspectionFailure(`branch_query_failed_${branchResult.code === null ? "unknown" : String(branchResult.code)}`);
+  }
+
+  const headValue = headResult.stdout.trim();
+  let headSha: string | null = null;
+  let emptyRepository = false;
+  if (headResult.ok) {
+    if (!/^[0-9a-f]{40,64}$/i.test(headValue)) throw gitInspectionFailure("invalid_head_sha");
+    headSha = headValue;
+  } else {
+    const stderr = headResult.stderr.trim();
+    const isUnborn = branchQuerySucceeded && (headResult.code === 1 || headResult.code === 128) &&
+      /Needed a single revision|ambiguous argument 'HEAD'|unknown revision|Not a valid object name/i.test(stderr);
+    if (!isUnborn) throw gitInspectionFailure("head_query_failed");
+    emptyRepository = true;
+  }
+  if (!statusResult.ok) throw gitInspectionFailure("status_query_failed");
+  const [worktreeRoot, gitDir, commonDir] = await Promise.all([
+    localDirectoryIdentity(rootPath),
+    resolveGitDirectoryIdentity(gitDirResult, rootPath, "git_dir"),
+    resolveGitDirectoryIdentity(commonDirResult, rootPath, "common_dir"),
+  ]);
+  const repositoryIdentity: RepositoryIdentity = { schemaVersion: 1, worktreeRoot, gitDir, commonDir };
+
+  const changedEntries = parsePorcelainZ(statusResult.stdout);
+  const stagedCount = changedEntries.filter((entry) => entry.indexStatus !== " " && entry.indexStatus !== "?" && entry.indexStatus !== "!").length;
+  const unstagedCount = changedEntries.filter((entry) => entry.worktreeStatus !== " " && entry.worktreeStatus !== "?" && entry.worktreeStatus !== "!").length;
+  const untrackedCount = changedEntries.filter((entry) => entry.rawStatus === "??").length;
+  const git: GitInspection = {
+    rootPath,
+    branch,
+    headSha,
+    detachedHead: !emptyRepository && !branchQuerySucceeded,
+    emptyRepository,
+    dirty: changedEntries.length > 0,
+    changedFileCount: changedEntries.length,
+    stagedCount,
+    unstagedCount,
+    untrackedCount,
+    changedFiles: changedEntries.slice(0, 200).map((entry) => entry.path),
+    changedEntries: changedEntries.slice(0, 200),
+  };
+
+  let entries;
+  try { entries = await readdir(rootPath, { withFileTypes: true }); } catch {
+    throw new WorkbenchError(403, "permission_denied", "无法列出仓库根目录。");
+  }
+  const regularRootFiles = new Set(entries.filter((entry) => entry.isFile()).map((entry) => entry.name));
+
+  let pkg: Record<string, unknown> | null = null;
+  const packageBytes = await readOptionalRepoFile(rootPath, "package.json", MAX_MANIFEST_BYTES);
+  if (packageBytes !== null) {
+    try {
+      const parsed: unknown = JSON.parse(packageBytes.toString("utf8"));
+      if (isRecord(parsed)) pkg = parsed;
+    } catch { pkg = null; }
+  }
+  const decodedPackageManager = parsePackageManager(pkg?.["packageManager"]);
+  const lockfiles = Object.keys(LOCKFILE_MANAGERS).filter((name) => regularRootFiles.has(name));
+  const lockManagers = [...new Set(lockfiles.map((name) => LOCKFILE_MANAGERS[name]).filter((value): value is KnownPackageManager => value !== undefined))];
+  const declaredManagerName = decodedPackageManager?.name ?? null;
+  let packageManager: ProjectEnvironment["packageManager"];
+  if (
+    (declaredManagerName !== null && !isKnownPackageManager(declaredManagerName)) ||
+    lockManagers.length > 1 ||
+    (declaredManagerName !== null && isKnownPackageManager(declaredManagerName) && lockManagers.length === 1 && lockManagers[0] !== declaredManagerName)
+  ) {
+    packageManager = "ambiguous";
+  } else if (declaredManagerName !== null && isKnownPackageManager(declaredManagerName)) {
+    packageManager = declaredManagerName;
+  } else if (lockManagers.length === 1) {
+    packageManager = lockManagers[0] ?? "unknown";
+  } else {
+    packageManager = "unknown";
+  }
+
+  const readVersionFile = async (name: string): Promise<string | null> => {
+    const bytes = await readOptionalRepoFile(rootPath, name, MAX_VERSION_FILE_BYTES);
+    if (bytes === null) return null;
+    const value = bytes.toString("utf8").trim();
+    return value.length > 0 && value.length <= 512 && !value.includes("\0") ? value : null;
+  };
+  const [nvmrc, nodeVersionFile] = await Promise.all([readVersionFile(".nvmrc"), readVersionFile(".node-version")]);
+  const enginesRaw = pkg !== null && isRecord(pkg["engines"]) ? pkg["engines"] : {};
+  const declaredEngines: Record<string, string> = {};
+  for (const [key, value] of Object.entries(enginesRaw)) {
+    if (typeof value === "string" && /^[A-Za-z0-9 ._^~<>=|*-]{1,80}$/.test(value)) declaredEngines[key] = value;
+  }
+  const declaredNode = declaredEngines["node"];
+  const runtimeNode = declaredNode ?? nvmrc ?? nodeVersionFile;
+  const dependencies = pkg !== null && isRecord(pkg["dependencies"]) ? Object.keys(pkg["dependencies"]) : [];
+  const devDependencies = pkg !== null && isRecord(pkg["devDependencies"]) ? Object.keys(pkg["devDependencies"]) : [];
+  const hasTsConfig = regularRootFiles.has("tsconfig.json");
+  const techStack = pkg === null ? (hasTsConfig ? ["typescript"] : ["unknown"]) : dependencies.concat(devDependencies).includes("typescript") || hasTsConfig ? ["nodejs", "typescript"] : ["nodejs"];
+  const scripts = pkg !== null && isRecord(pkg["scripts"]) ? pkg["scripts"] : {};
+  const runner = packageManager === "ambiguous" || packageManager === "unknown" ? null : packageManager;
+  const commandFor = (key: "typecheck" | "test" | "build"): string | null => {
+    const script = scripts[key];
+    if (runner === null || typeof script !== "string" || script.trim().length === 0 || script.length > 256 || /[\r\n\0]/.test(script)) return null;
+    return `${runner} run ${key}`;
+  };
+  return {
+    path: rootPath,
+    git,
+    environment: {
+      runtime: {
+        node: runtimeNode,
+        packageManager: decodedPackageManager?.raw ?? null,
+        nvmrc,
+        nodeVersionFile,
+        declaredEngines,
+      },
+      techStack,
+      packageManager,
+      lockfiles,
+      manifestPath: pkg !== null ? "package.json" : null,
+      hasTsConfig,
+      detectedAt: new Date().toISOString(),
+    },
+    suggestedCommands: { typecheck: commandFor("typecheck"), test: commandFor("test"), build: commandFor("build") },
+    repositoryIdentity,
+  };
+}
+
+export class WorkbenchStore {
+  private readonly db: DatabaseSync;
+
+  constructor(readonly dbPath: string) {
+    dbPath = dbPath === ":memory:" ? dbPath : path.resolve(dbPath);
+    if (dbPath !== ":memory:") mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS workbench_projects (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_path TEXT NOT NULL UNIQUE,
+      schema_version INTEGER NOT NULL, config_version INTEGER NOT NULL, payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+    ); CREATE TABLE IF NOT EXISTS workbench_meta (key TEXT PRIMARY KEY, value TEXT);`);
+  }
+
+  close(): void { this.db.close(); }
+
+  private parse(row: Row): ProjectRecord {
+    const parsed: unknown = JSON.parse(String(row["payload_json"]));
+    if (!isRecord(parsed) || !isRecord(parsed["git"])) throw new Error("Corrupted workbench project payload");
+    const record = parsed as unknown as ProjectRecord;
+    const repositoryIdentity = parseRepositoryIdentity(Reflect.get(parsed, "repositoryIdentity"));
+    const normalizedRecord: ProjectRecord = { ...record, repositoryIdentity };
+    const existingEntries: unknown = Reflect.get(record.git, "changedEntries");
+    if (Array.isArray(existingEntries)) return normalizedRecord;
+    const changedFiles = Array.isArray(record.git.changedFiles) ? record.git.changedFiles : [];
+    const legacyEntries: GitChangedEntry[] = changedFiles.map((file) => ({
+      path: file,
+      originalPath: null,
+      indexStatus: "?",
+      worktreeStatus: "?",
+      rawStatus: "??",
+    }));
+    return { ...normalizedRecord, git: { ...record.git, changedEntries: legacyEntries } };
+  }
+
+  private withTransaction<T>(operation: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error: unknown) {
+      try { this.db.exec("ROLLBACK"); } catch { /* Preserve the original failure. */ }
+      throw error;
+    }
+  }
+
+  private setCurrentRaw(id: string | null): void {
+    this.db.prepare("INSERT INTO workbench_meta(key,value) VALUES('current_project_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(id);
+  }
+
+  private getCurrentIdRaw(): string | null {
+    const row = this.db.prepare("SELECT value FROM workbench_meta WHERE key='current_project_id'").get() as Row | undefined;
+    return row === undefined || row["value"] === null ? null : String(row["value"]);
+  }
+
+  list(): readonly ProjectRecord[] {
+    return (this.db.prepare("SELECT * FROM workbench_projects ORDER BY updated_at DESC, id DESC").all() as Row[]).map((row) => this.parse(row));
+  }
+
+  get(id: string): ProjectRecord | null {
+    const row = this.db.prepare("SELECT * FROM workbench_projects WHERE id=?").get(id) as Row | undefined;
+    return row === undefined ? null : this.parse(row);
+  }
+
+  getCurrentId(): string | null { return this.getCurrentIdRaw(); }
+  setCurrent(id: string | null): void { this.setCurrentRaw(id); }
+
+  insert(record: ProjectRecord): ProjectRecord {
+    try {
+      return this.withTransaction(() => {
+        this.db.prepare("INSERT INTO workbench_projects(id,name,canonical_path,schema_version,config_version,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)")
+          .run(record.id, record.name, record.path, record.schemaVersion, record.configVersion, JSON.stringify(record), record.createdAt, record.updatedAt);
+        this.setCurrentRaw(record.id);
+        return record;
+      });
+    } catch (error: unknown) {
+      if (String(Reflect.get(Object(error), "message")).includes("UNIQUE")) {
+        throw new WorkbenchError(409, "duplicate_project_path", "该仓库路径已经登记，不能通过相对路径、符号链接或尾部分隔符重复添加。");
+      }
+      throw error;
+    }
+  }
+
+  mutate(id: string, build: (current: ProjectRecord) => ProjectRecord): ProjectRecord {
+    return this.withTransaction(() => {
+      const current = this.get(id);
+      if (current === null) throw new WorkbenchError(404, "project_not_found", "项目档案不存在。");
+      const next = build(current);
+      if (next.id !== id || !Number.isSafeInteger(next.configVersion) || next.configVersion <= current.configVersion) {
+        throw new WorkbenchError(409, "config_version_conflict", "项目配置版本冲突，请重新读取后重试。", { currentConfigVersion: current.configVersion });
+      }
+      const changes = Number(this.db.prepare("UPDATE workbench_projects SET name=?,config_version=?,payload_json=?,updated_at=? WHERE id=? AND config_version=?")
+        .run(next.name, next.configVersion, JSON.stringify(next), next.updatedAt, id, current.configVersion).changes);
+      if (changes !== 1) {
+        throw new WorkbenchError(409, "config_version_conflict", "项目配置版本冲突，请重新读取后重试。", { currentConfigVersion: current.configVersion });
+      }
+      return next;
+    });
+  }
+
+  update(record: ProjectRecord, expectedConfigVersion?: number): ProjectRecord {
+    return this.mutate(record.id, (current) => {
+      if (expectedConfigVersion !== undefined && current.configVersion !== expectedConfigVersion) {
+        throw new WorkbenchError(409, "config_version_conflict", "项目配置已被其他操作更新，请重新读取后再保存。", { expectedConfigVersion, currentConfigVersion: current.configVersion });
+      }
+      return record;
+    });
+  }
+
+  delete(id: string, expectedConfigVersion?: number): boolean {
+    return this.withTransaction(() => {
+      const row = this.db.prepare("SELECT config_version FROM workbench_projects WHERE id=?").get(id) as Row | undefined;
+      if (row === undefined) throw new WorkbenchError(404, "project_not_found", "项目档案不存在。");
+      const currentVersion = Number(row["config_version"]);
+      if (expectedConfigVersion !== undefined && currentVersion !== expectedConfigVersion) {
+        throw new WorkbenchError(409, "config_version_conflict", "项目配置已被其他操作更新，请重新读取后再移除。", { expectedConfigVersion, currentConfigVersion: currentVersion });
+      }
+      const changes = Number(this.db.prepare("DELETE FROM workbench_projects WHERE id=? AND config_version=?").run(id, currentVersion).changes);
+      if (changes !== 1) throw new WorkbenchError(409, "config_version_conflict", "项目配置版本冲突，请重新读取后重试。", { currentConfigVersion: currentVersion });
+      if (this.getCurrentIdRaw() === id) {
+        const next = this.db.prepare("SELECT id FROM workbench_projects ORDER BY updated_at DESC, id DESC LIMIT 1").get() as Row | undefined;
+        this.setCurrentRaw(next === undefined ? null : String(next["id"]));
+      }
+      return true;
+    });
+  }
+}
+
+const HARD_LIMITS: ProjectHardLimits = {
+  allowOutboundRepoContent: false,
+  allowDependencyInstall: false,
+  allowRepositoryScriptExecution: false,
+  protectedPaths: [".git/**", ".env", ".env.*", "**/*.pem", "**/id_rsa"],
+};
+const EMPTY_COMMANDS: ProjectCommands = { typecheck: null, test: null, build: null };
+
+function cleanString(value: unknown, field: string, max = 200): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > max) {
+    throw new WorkbenchError(400, "validation_error", `${field} 必须是非空字符串且不超过 ${String(max)} 个字符。`);
+  }
+  return value.trim();
+}
+
+function cleanPathList(value: unknown, field: string): readonly string[] {
+  if (!Array.isArray(value) || value.length > 100) throw new WorkbenchError(400, "validation_error", `${field} 必须是字符串数组。`);
+  const out: string[] = [];
+  for (const item of value) {
+    if (
+      typeof item !== "string" || item.length === 0 || item.length > 240 ||
+      item !== item.trim() || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(item)
+    ) {
+      throw new WorkbenchError(400, "validation_error", `${field} 含非法路径。`);
+    }
+    const normalized = item.replace(/\\/g, "/");
+    if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized) || normalized.split("/").includes("..")) {
+      throw new WorkbenchError(400, "validation_error", `${field} 含非法路径。`);
+    }
+    out.push(normalized);
+  }
+  return [...new Set(out)];
+}
+
+function cleanNullableCommand(value: unknown, field: string): string | null {
+  if (value === null) return null;
+  if (typeof value === "string" && value.length <= 256 && !/[\r\n\0]/.test(value)) return value.trim() || null;
+  throw new WorkbenchError(400, "validation_error", `commands.${field} 无效。`);
+}
+
+function cleanCommands(value: unknown): ProjectCommands {
+  if (value === undefined) return EMPTY_COMMANDS;
+  if (!isRecord(value)) throw new WorkbenchError(400, "validation_error", "commands 结构无效。");
+  for (const key of Object.keys(value)) {
+    if (key !== "typecheck" && key !== "test" && key !== "build") throw new WorkbenchError(400, "validation_error", "commands 含未知字段。");
+  }
+  return {
+    typecheck: value["typecheck"] === undefined ? null : cleanNullableCommand(value["typecheck"], "typecheck"),
+    test: value["test"] === undefined ? null : cleanNullableCommand(value["test"], "test"),
+    build: value["build"] === undefined ? null : cleanNullableCommand(value["build"], "build"),
+  };
+}
+
+function cleanCommandsPatch(value: unknown): Partial<ProjectCommands> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw new WorkbenchError(400, "validation_error", "commands 结构无效。");
+  for (const key of Object.keys(value)) {
+    if (key !== "typecheck" && key !== "test" && key !== "build") throw new WorkbenchError(400, "validation_error", "commands 含未知字段。");
+  }
+  const typecheck = Object.hasOwn(value, "typecheck") ? cleanNullableCommand(value["typecheck"], "typecheck") : undefined;
+  const test = Object.hasOwn(value, "test") ? cleanNullableCommand(value["test"], "test") : undefined;
+  const build = Object.hasOwn(value, "build") ? cleanNullableCommand(value["build"], "build") : undefined;
+  return {
+    ...(typecheck !== undefined ? { typecheck } : {}),
+    ...(test !== undefined ? { test } : {}),
+    ...(build !== undefined ? { build } : {}),
+  };
+}
+
+function cleanNotes(value: unknown): string | null {
+  if (value === null) return null;
+  if (typeof value !== "string" || value.length > 1000) throw new WorkbenchError(400, "validation_error", "notes 无效。");
+  return value;
+}
+
+export function parseExpectedConfigVersion(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new WorkbenchError(400, "validation_error", "expectedConfigVersion 必须是正整数。");
+  }
+  return value;
+}
+
+interface ProjectServiceOptions {
+  readonly inspect?: (inputPath: string) => Promise<RepositoryInspection>;
+  readonly now?: () => Date;
+}
+
+export class ProjectService {
+  private readonly inspectRepository: (inputPath: string) => Promise<RepositoryInspection>;
+  private readonly now: () => Date;
+
+  constructor(private readonly store: WorkbenchStore, options: ProjectServiceOptions = {}) {
+    this.inspectRepository = options.inspect ?? inspectLocalRepository;
+    this.now = options.now ?? (() => new Date());
+  }
+
+  list(): readonly ProjectRecord[] { return this.store.list(); }
+
+  get(id: string): ProjectRecord {
+    const found = this.store.get(id);
+    if (found === null) throw new WorkbenchError(404, "project_not_found", "项目档案不存在。");
+    return found;
+  }
+
+  async inspect(inputPath: string): Promise<RepositoryInspection> { return this.inspectRepository(inputPath); }
+
+  async create(raw: Record<string, unknown>): Promise<ProjectRecord> {
+    const requestedPath = cleanString(raw["path"], "path", 4096);
+    const expectedPath = raw["expectedPath"] === undefined ? undefined : cleanString(raw["expectedPath"], "expectedPath", 4096);
+    const expectedGitRoot = raw["expectedGitRoot"] === undefined ? undefined : cleanString(raw["expectedGitRoot"], "expectedGitRoot", 4096);
+    let expectedRepositoryIdentity: RepositoryIdentity | undefined;
+    if (raw["expectedRepositoryIdentity"] !== undefined) {
+      const parsedIdentity = parseRepositoryIdentity(raw["expectedRepositoryIdentity"]);
+      if (parsedIdentity === null) throw new WorkbenchError(400, "validation_error", "expectedRepositoryIdentity 无效。");
+      expectedRepositoryIdentity = parsedIdentity;
+    }
+    const inspected = await this.inspectRepository(requestedPath);
+    if (
+      (expectedPath !== undefined && inspected.path !== expectedPath) ||
+      (expectedGitRoot !== undefined && inspected.git.rootPath !== expectedGitRoot) ||
+      (expectedPath !== undefined && expectedGitRoot !== undefined && expectedPath !== expectedGitRoot) ||
+      (expectedRepositoryIdentity !== undefined && !sameRepositoryIdentity(inspected.repositoryIdentity, expectedRepositoryIdentity))
+    ) {
+      throw new WorkbenchError(409, "inspection_stale", "仓库检查结果已失效，请确认当前路径后重新执行只读检查。");
+    }
+    let name: string;
+    if (raw["name"] === undefined || (typeof raw["name"] === "string" && raw["name"].trim().length === 0)) {
+      name = path.basename(inspected.path);
+    } else {
+      name = cleanString(raw["name"], "name", 120);
+    }
+    const now = this.now().toISOString();
+    const allowedPaths = raw["allowedPaths"] === undefined ? [] : cleanPathList(raw["allowedPaths"], "allowedPaths");
+    const forbiddenPaths = raw["forbiddenPaths"] === undefined ? [] : cleanPathList(raw["forbiddenPaths"], "forbiddenPaths");
+    const commands = cleanCommands(raw["commands"]);
+    const notes = raw["notes"] === undefined ? null : cleanNotes(raw["notes"]);
+    const record: ProjectRecord = {
+      id: `prj-${randomUUID()}`,
+      schemaVersion: 1,
+      configVersion: 1,
+      name,
+      path: inspected.path,
+      git: inspected.git,
+      environment: inspected.environment,
+      commands,
+      suggestedCommands: inspected.suggestedCommands,
+      allowedPaths,
+      forbiddenPaths,
+      outboundContentPolicy: "deny",
+      notes,
+      hardLimits: HARD_LIMITS,
+      repositoryIdentity: inspected.repositoryIdentity,
+      createdAt: now,
+      updatedAt: now,
+    };
+    return this.store.insert(record);
+  }
+
+  async refresh(id: string): Promise<ProjectRecord> {
+    const initial = this.get(id);
+    const initialIdentity = initial.repositoryIdentity;
+    if (initialIdentity === null) {
+      throw new WorkbenchError(
+        409,
+        "repository_identity_unverified",
+        "该历史档案缺少本地仓库实体身份，无法自动刷新或继承原授权；请移除登记后重新只读检查并登记。",
+      );
+    }
+    if (initial.git.rootPath !== initial.path) {
+      throw new WorkbenchError(409, "repository_identity_mismatch", "登记档案的路径与 Git 根目录不一致，已保留原档案且未刷新。");
+    }
+    let inspected: RepositoryInspection;
+    try {
+      inspected = await this.inspectRepository(initial.path);
+    } catch (error: unknown) {
+      if (error instanceof WorkbenchError) {
+        if (error.code === "path_not_found" || error.code === "not_directory") {
+          throw new WorkbenchError(409, "project_moved_or_missing", "项目路径已移动、删除或不可访问；登记信息保留，未修改真实仓库。");
+        }
+        if (error.code === "not_git_repository" || error.code === "git_root_invalid") {
+          throw new WorkbenchError(409, "repository_identity_mismatch", "原登记路径已不再指向同一 Git 仓库，已保留原档案且未刷新。");
+        }
+      }
+      throw error;
+    }
+    if (
+      inspected.path !== initial.path ||
+      inspected.git.rootPath !== inspected.path ||
+      inspected.git.rootPath !== initial.git.rootPath ||
+      !sameRepositoryIdentity(inspected.repositoryIdentity, initialIdentity)
+    ) {
+      throw new WorkbenchError(409, "repository_identity_mismatch", "项目路径或 Git 根目录已漂移，已保留原档案且未写入其他仓库的检测结果。");
+    }
+    try {
+      return this.store.mutate(id, (current) => {
+        if (
+          current.repositoryIdentity === null ||
+          current.path !== initial.path ||
+          current.git.rootPath !== initial.git.rootPath ||
+          !sameRepositoryIdentity(current.repositoryIdentity, inspected.repositoryIdentity) ||
+          !sameRepositoryIdentity(current.repositoryIdentity, initialIdentity)
+        ) {
+          throw new WorkbenchError(409, "repository_identity_mismatch", "项目身份在刷新期间发生变化，已保留原档案且未刷新。");
+        }
+        return {
+          ...current,
+          git: inspected.git,
+          environment: inspected.environment,
+          suggestedCommands: inspected.suggestedCommands,
+          configVersion: current.configVersion + 1,
+          updatedAt: this.now().toISOString(),
+        };
+      });
+    } catch (error: unknown) {
+      if (error instanceof WorkbenchError && error.code === "project_not_found") {
+        throw new WorkbenchError(409, "project_removed_during_refresh", "项目在只读检查期间已被移除，未恢复登记或更新其他项目。");
+      }
+      throw error;
+    }
+  }
+
+  update(id: string, raw: Record<string, unknown>): ProjectRecord {
+    const expectedConfigVersion = parseExpectedConfigVersion(raw["expectedConfigVersion"]);
+    const name = raw["name"] === undefined ? undefined : cleanString(raw["name"], "name", 120);
+    const commandsPatch = cleanCommandsPatch(raw["commands"]);
+    const allowedPaths = raw["allowedPaths"] === undefined ? undefined : cleanPathList(raw["allowedPaths"], "allowedPaths");
+    const forbiddenPaths = raw["forbiddenPaths"] === undefined ? undefined : cleanPathList(raw["forbiddenPaths"], "forbiddenPaths");
+    if (raw["outboundContentPolicy"] !== undefined && raw["outboundContentPolicy"] !== "deny") {
+      throw new WorkbenchError(403, "hard_limit_override_forbidden", "项目硬性外发限制必须保持拒绝。");
+    }
+    const notes = raw["notes"] === undefined ? undefined : cleanNotes(raw["notes"]);
+    return this.store.mutate(id, (current) => {
+      if (expectedConfigVersion !== undefined && current.configVersion !== expectedConfigVersion) {
+        throw new WorkbenchError(409, "config_version_conflict", "项目配置已被其他操作更新，请重新读取后再保存。", {
+          expectedConfigVersion,
+          currentConfigVersion: current.configVersion,
+        });
+      }
+      return {
+        ...current,
+        name: name ?? current.name,
+        commands: { ...current.commands, ...commandsPatch },
+        allowedPaths: allowedPaths ?? current.allowedPaths,
+        forbiddenPaths: forbiddenPaths ?? current.forbiddenPaths,
+        outboundContentPolicy: "deny",
+        notes: notes === undefined ? current.notes : notes,
+        hardLimits: HARD_LIMITS,
+        configVersion: current.configVersion + 1,
+        updatedAt: this.now().toISOString(),
+      };
+    });
+  }
+
+  remove(id: string, expectedConfigVersion?: number): void {
+    this.store.delete(id, parseExpectedConfigVersion(expectedConfigVersion));
+  }
+
+  select(id: string): ProjectRecord {
+    const project = this.get(id);
+    this.store.setCurrent(id);
+    return project;
+  }
+
+  current(): ProjectRecord | null {
+    const id = this.store.getCurrentId();
+    return id === null ? null : this.store.get(id);
+  }
+}
+
+interface ServerOptions {
+  readonly host?: string;
+  readonly port?: number;
+  readonly dbPath?: string;
+  readonly webDistDir?: string;
+  readonly quiet?: boolean;
+}
+
+export interface WorkbenchServerHandle {
+  readonly server: http.Server;
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly store: WorkbenchStore;
+  close(): Promise<void>;
+}
+
+const MIME: Readonly<Record<string, string>> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+  ".ico": "image/x-icon",
+};
+
+function sendJson(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string | string[]> = {}): void {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    ...headers,
+  });
+  res.end(body);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const type = req.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+  if (type !== "application/json") throw new WorkbenchError(415, "unsupported_media_type", "写请求必须使用 application/json。");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > 256 * 1024) throw new WorkbenchError(413, "payload_too_large", "请求体超过 256KB 限制。");
+    chunks.push(buffer);
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {
+    throw new WorkbenchError(400, "invalid_json", "请求体不是有效 JSON。");
+  }
+  if (!isRecord(parsed)) throw new WorkbenchError(400, "validation_error", "请求体必须是 JSON 对象。");
+  return parsed;
+}
+
+function boundaryToWorkbenchError(error: unknown): WorkbenchError {
+  if (error instanceof WorkbenchError) return error;
+  if (error instanceof FileBoundaryError) {
+    if (error.kind === "missing") return new WorkbenchError(404, "static_not_found", "静态资源不存在。");
+    if (error.kind === "too_large") return new WorkbenchError(413, "static_file_too_large", "静态资源超过 5MB 限制。");
+    if (error.kind === "permission") return new WorkbenchError(403, "static_permission_denied", "无法读取静态资源。");
+    return new WorkbenchError(403, "static_path_forbidden", "静态资源不在允许的构建目录内，或其文件类型无效。");
+  }
+  throw error;
+}
+
+async function resolveStaticAsset(webDistDir: string, requested: string): Promise<{ readonly rel: string; readonly bytes: Buffer }> {
+  const rel = requested === "" ? "index.html" : requested;
+  try {
+    return { rel, bytes: await readContainedFile(webDistDir, rel, MAX_STATIC_FILE_BYTES) };
+  } catch (error: unknown) {
+    if (error instanceof FileBoundaryError && error.kind === "missing" && rel !== "index.html" && path.posix.extname(rel).length === 0) {
+      try {
+        return { rel: "index.html", bytes: await readContainedFile(webDistDir, "index.html", MAX_STATIC_FILE_BYTES) };
+      } catch (fallbackError: unknown) {
+        throw boundaryToWorkbenchError(fallbackError);
+      }
+    }
+    throw boundaryToWorkbenchError(error);
+  }
+}
+
+function parseVersionQuery(url: URL): number | undefined {
+  const value = url.searchParams.get("expectedConfigVersion");
+  if (value === null) return undefined;
+  if (!/^[1-9][0-9]*$/.test(value)) throw new WorkbenchError(400, "validation_error", "expectedConfigVersion 必须是正整数。");
+  return parseExpectedConfigVersion(Number(value));
+}
+
+export async function startWorkbenchServer(options: ServerOptions = {}): Promise<WorkbenchServerHandle> {
+  const host = options.host ?? "127.0.0.1";
+  if (!["127.0.0.1", "::1", "localhost"].includes(host)) {
+    throw new WorkbenchError(400, "non_loopback_host", "工作台只允许监听回环地址。");
+  }
+  const requestedPort = options.port ?? 4317;
+  const dbPath = path.resolve(options.dbPath ?? path.join(process.cwd(), ".soloforge", "workbench.sqlite"));
+  const store = new WorkbenchStore(dbPath);
+  const service = new ProjectService(store);
+  const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
+  const sessionToken = randomBytes(32).toString("base64url");
+  const cookieName = "soloforge_session";
+  let actualPort = requestedPort;
+  const startedAt = Date.now();
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      try {
+        const rawHost = req.headers.host ?? "";
+        const allowedHostPattern = new RegExp(`^(127\\.0\\.0\\.1|localhost|\\[::1\\]):${String(actualPort)}$`);
+        if (!allowedHostPattern.test(rawHost)) throw new WorkbenchError(403, "invalid_host", "拒绝非本机 Host 请求。");
+        const url = new URL(req.url ?? "/", `http://${rawHost}`);
+        const method = req.method ?? "GET";
+        if (url.pathname === "/api/health" && method === "GET") {
+          sendJson(res, 200, { status: "ok", service: "soloforge-workbench", version: "0.1.0", uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), loopbackOnly: true });
+          return;
+        }
+        if (url.pathname === "/api/session/bootstrap" && method === "GET") {
+          sendJson(res, 200, { status: "ready", loopbackOnly: true }, { "Set-Cookie": `${cookieName}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` });
+          return;
+        }
+        if (url.pathname.startsWith("/api/")) {
+          if (method !== "GET" && method !== "HEAD") {
+            const origin = req.headers.origin;
+            if (origin !== `http://${rawHost}` || (req.headers["sec-fetch-site"] !== undefined && req.headers["sec-fetch-site"] !== "same-origin")) {
+              throw new WorkbenchError(403, "invalid_origin", "写请求来源校验失败。");
+            }
+          }
+          const cookies = Object.fromEntries((req.headers.cookie ?? "").split(";").map((item) => item.trim().split("=", 2)).filter((pair) => pair.length === 2));
+          if (cookies[cookieName] !== sessionToken) throw new WorkbenchError(401, "session_required", "缺少有效的本机工作台会话，请刷新页面。");
+          if (url.pathname === "/api/session" && method === "GET") {
+            sendJson(res, 200, { status: "authenticated", loopbackOnly: true });
+            return;
+          }
+          if (url.pathname === "/api/projects" && method === "GET") {
+            sendJson(res, 200, { projects: service.list(), currentProjectId: store.getCurrentId() });
+            return;
+          }
+          if (url.pathname === "/api/projects" && method === "POST") {
+            const body = await readJsonBody(req);
+            const project = await service.create(body);
+            sendJson(res, 201, { project, currentProjectId: store.getCurrentId() });
+            return;
+          }
+          if (url.pathname === "/api/projects/inspect" && method === "POST") {
+            const body = await readJsonBody(req);
+            const inspected = await service.inspect(cleanString(body["path"], "path", 4096));
+            sendJson(res, 200, { inspection: inspected });
+            return;
+          }
+          if (url.pathname === "/api/projects/current" && method === "GET") {
+            sendJson(res, 200, { project: service.current() });
+            return;
+          }
+          const match = /^\/api\/projects\/([a-zA-Z0-9-]+)(?:\/(select|refresh))?$/.exec(url.pathname);
+          if (match !== null) {
+            const id = match[1]!;
+            const action = match[2];
+            if (method === "GET" && action === undefined) { sendJson(res, 200, { project: service.get(id) }); return; }
+            if (method === "PATCH" && action === undefined) {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, { project: service.update(id, body) });
+              return;
+            }
+            if (method === "DELETE" && action === undefined) {
+              const expectedConfigVersion = parseVersionQuery(url);
+              service.remove(id, expectedConfigVersion);
+              sendJson(res, 200, { removed: true, currentProjectId: store.getCurrentId() });
+              return;
+            }
+            if (method === "POST" && action === "select") {
+              const project = service.select(id);
+              sendJson(res, 200, { project, currentProjectId: id });
+              return;
+            }
+            if (method === "POST" && action === "refresh") {
+              const project = await service.refresh(id);
+              sendJson(res, 200, { project });
+              return;
+            }
+          }
+          throw new WorkbenchError(404, "not_found", "API 路径不存在。");
+        }
+        if (method !== "GET" && method !== "HEAD") throw new WorkbenchError(405, "method_not_allowed", "静态资源只支持 GET。");
+        let decoded: string;
+        try { decoded = url.pathname === "/" ? "" : decodeURIComponent(url.pathname.slice(1)); } catch {
+          throw new WorkbenchError(400, "invalid_path", "非法静态资源路径。");
+        }
+        if (decoded.includes("..") || decoded.includes("\\") || decoded.startsWith("/") || decoded.includes("\0")) {
+          throw new WorkbenchError(400, "invalid_path", "非法静态资源路径。");
+        }
+        const asset = await resolveStaticAsset(webDistDir, decoded);
+        const headers: Record<string, string | string[]> = {
+          "Content-Type": MIME[path.extname(asset.rel)] ?? "application/octet-stream",
+          "Cache-Control": asset.rel === "index.html" ? "no-store" : "public, max-age=31536000, immutable",
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        };
+        if (asset.rel === "index.html" || url.pathname === "/") {
+          headers["Set-Cookie"] = `${cookieName}=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`;
+        }
+        res.writeHead(200, { ...headers, "Content-Length": asset.bytes.length });
+        res.end(method === "HEAD" ? undefined : asset.bytes);
+      } catch (error: unknown) {
+        if (res.headersSent) { res.destroy(); return; }
+        if (error instanceof WorkbenchError) {
+          sendJson(res, error.statusCode, { error: { code: error.code, message: redactText(error.message), ...(error.details !== undefined ? { details: error.details } : {}) } });
+        } else {
+          const safe = sanitizeThrownError(error);
+          sendJson(res, 500, { error: { code: "internal_error", message: "服务暂时不可用，请检查本地配置。" } });
+          if (!options.quiet) process.stderr.write(`[workbench] ${redactText(safe.message)}\n`);
+        }
+      }
+    })();
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", (error: NodeJS.ErrnoException) => {
+      store.close();
+      reject(error.code === "EADDRINUSE" ? new WorkbenchError(409, "port_in_use", `端口 ${String(requestedPort)} 已被占用，请使用 --port 指定其他端口。`) : error);
+    });
+    server.listen(requestedPort, host, () => {
+      const address = server.address();
+      if (address !== null && typeof address !== "string") actualPort = address.port;
+      resolve();
+    });
+  });
+  const displayHost = host === "::1" ? "[::1]" : host;
+  const url = `http://${displayHost}:${String(actualPort)}`;
+  if (!options.quiet) process.stdout.write(`SoloForge workbench listening on ${url} (loopback only)\n`);
+  return {
+    server,
+    host,
+    port: actualPort,
+    url,
+    store,
+    close: async () => {
+      await new Promise<void>((resolve) => { server.close(() => resolve()); });
+      store.close();
+    },
+  };
+}
