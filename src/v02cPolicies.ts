@@ -134,8 +134,20 @@ export function emptyRoleStarts(): Record<NodeRole, number> {
 export function summarizeV02CUsage(
   entries: readonly V02CUsageLedgerEntry[],
   limits: V02CLimits,
+  roleMaxLaunches?: Readonly<Partial<Record<NodeRole, number>>>,
 ): V02CUsageSummary {
   const byRole = emptyRoleStarts();
+  const roleLaunchLimits: Record<NodeRole, number | null> = {
+    designer: null,
+    developer: null,
+    tester: null,
+    reviewer: null,
+    verifier: null,
+  };
+  for (const role of ["designer", "developer", "tester", "reviewer"] as const) {
+    const limit = roleMaxLaunches?.[role];
+    if (limit !== undefined && Number.isSafeInteger(limit) && limit > 0) roleLaunchLimits[role] = limit;
+  }
   let roleStarts = 0;
   let developerReworkRounds = 0;
   let programmaticVerifications = 0;
@@ -164,6 +176,14 @@ export function summarizeV02CUsage(
   return {
     roleStarts,
     roleStartsByRole: byRole,
+    roleLaunchLimits,
+    remainingRoleLaunches: {
+      designer: roleLaunchLimits.designer === null ? null : Math.max(0, roleLaunchLimits.designer - byRole.designer),
+      developer: roleLaunchLimits.developer === null ? null : Math.max(0, roleLaunchLimits.developer - byRole.developer),
+      tester: roleLaunchLimits.tester === null ? null : Math.max(0, roleLaunchLimits.tester - byRole.tester),
+      reviewer: roleLaunchLimits.reviewer === null ? null : Math.max(0, roleLaunchLimits.reviewer - byRole.reviewer),
+      verifier: null,
+    },
     developerReworkRounds,
     programmaticVerifications,
     safeRetryAttempts,
@@ -192,6 +212,7 @@ export function checkV02CDispatchQuota(params: {
   readonly category: "role_start" | "programmatic_verify";
   readonly usage: V02CUsageSummary;
   readonly role?: NodeRole;
+  readonly roleLimit?: number | null;
   readonly logicalRound?: number;
   readonly safeRetry: boolean;
 }): V02CDispatchQuotaDenial | null {
@@ -207,6 +228,17 @@ export function checkV02CDispatchQuota(params: {
       return {
         failureCode: "execution_limit_exceeded",
         reason: `Role start quota exhausted (${String(usage.roleStarts)}/${String(usage.limits.maxRoleStarts)}); refusing to dispatch ${params.role ?? "role"}.`,
+      };
+    }
+    if (
+      params.role !== undefined &&
+      params.role !== "verifier" &&
+      params.roleLimit !== undefined && params.roleLimit !== null &&
+      usage.roleStartsByRole[params.role] >= params.roleLimit
+    ) {
+      return {
+        failureCode: "execution_limit_exceeded",
+        reason: `Role ${params.role} launch quota exhausted (${String(usage.roleStartsByRole[params.role])}/${String(params.roleLimit)}); refusing to dispatch ${params.role}.`,
       };
     }
     if (

@@ -620,6 +620,7 @@ export async function runV02BProgrammaticVerification(params: {
   readonly extraSecrets?: readonly string[];
   readonly simulateZeroTests?: boolean;
   readonly simulateVerifierError?: boolean;
+  readonly tempWorkspaceParent?: string;
 }): Promise<{
   readonly report: V02BVerificationReport;
   readonly reportRelPath: string;
@@ -935,7 +936,7 @@ export async function runV02BProgrammaticVerification(params: {
   }
 
   // 2. Create a fresh clean disposable copy and replay candidate's sealed diff
-  const cleanFixture = await createDeliveryRecordsFixture();
+  const cleanFixture = await createDeliveryRecordsFixture(params.tempWorkspaceParent);
   try {
     const diffAbs = resolveEvidencePath(params.evidenceBaseDir, params.candidate.diffPath);
     const diffText = await readFile(diffAbs, "utf8");

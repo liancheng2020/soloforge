@@ -1,0 +1,187 @@
+import type { AgentRole, IndependencePolicy, RoleConfigPatch, RoleResolution } from "./configurationTypes";
+
+export interface TaskProjectBinding {
+  id: string;
+  name: string;
+  path: string;
+  rootPath: string;
+  configVersion: number;
+  branch: string | null;
+  headSha: string;
+  detachedHead: boolean;
+  dirty: boolean;
+  changedFileCount: number;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  changedFiles: string[];
+  commands: { typecheck: string | null; test: string | null; build: string | null };
+  allowedPaths: string[];
+  forbiddenPaths: string[];
+  hardLimits: {
+    allowOutboundRepoContent: false;
+    allowDependencyInstall: false;
+    allowRepositoryScriptExecution: false;
+    protectedPaths: string[];
+  };
+  repositoryIdentity: unknown;
+}
+
+export interface TaskBudgets {
+  limits: {
+    maxStageMs: number;
+    maxTaskMs: number;
+    maxReworkRounds: number;
+    maxRoleStarts: number;
+    maxSafeRetries: number;
+    decisionTtlMs: number;
+  };
+  roleMaxLaunches: Record<AgentRole, number>;
+  accounting: {
+    cliLaunches: { value: number; source: string; note: string };
+    modelApiRequests: { value: number; source: string; note: string };
+    tokenUsage: { value: null; source: string; note: string };
+    cost: { totalUsd: null; currency: "USD"; source: string; note: string };
+    programmaticVerifications: { source: string; note: string };
+  };
+}
+
+export interface TaskExecutionDisclosure {
+  mode: "offline_mock_fixture";
+  label: string;
+  fixtureKind: "fictional_delivery_records";
+  fixtureRequirement: string;
+  touchesRegisteredRepository: false;
+  startsRealCli: false;
+  callsRealModel: false;
+  realDeliveryAuthorized: false;
+  description: string;
+}
+
+export interface TaskPreview {
+  schemaVersion: "v03b1.task-preview.1";
+  previewDigest: string;
+  project: TaskProjectBinding;
+  request: { title: string; requirement: string; constraints: string | null };
+  configuration: RoleResolution;
+  budgets: TaskBudgets;
+  execution: TaskExecutionDisclosure;
+  checks: { canCreate: boolean; blockers: string[]; warnings: string[] };
+}
+
+export interface TaskBinding {
+  schemaVersion: "v03b1.offline-task-binding.1";
+  taskId: string;
+  title: string;
+  requirement: string;
+  requirementDigest: string;
+  constraints: string | null;
+  executionMode: "offline_mock_fixture";
+  fixture: {
+    kind: "fictional_delivery_records";
+    rawRequirement: string;
+    baselineRef: string;
+    acceptanceCriteria: { id: string; description: string; verificationMethod?: string }[];
+  };
+  project: TaskProjectBinding;
+  configuration: {
+    snapshotId: string;
+    snapshotHash: string;
+    previewDigest: string;
+    independencePolicy: IndependencePolicy;
+  };
+  budgets: {
+    limits: TaskBudgets["limits"];
+    roleMaxLaunches: Record<AgentRole, number>;
+  };
+  authorization: {
+    offlineFixtureExecution: true;
+    realExecution: false;
+    registeredRepositoryModification: false;
+    realDelivery: false;
+  };
+}
+
+export interface TaskView {
+  taskId: string;
+  title: string;
+  status: string;
+  failureCode: string | null;
+  statusReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+  currentRequirementVersion: number;
+  stateVersion: number;
+  executionMode: "offline_mock_fixture";
+  bindingIntegrity: "valid" | "missing" | "invalid";
+  binding: TaskBinding | null;
+  configuration: {
+    valid: boolean;
+    snapshotId: string | null;
+    independencePolicy: IndependencePolicy | "unknown";
+    resolution: RoleResolution | null;
+    diagnostic: Record<string, unknown> | null;
+  };
+  progress: {
+    totalNodes: number;
+    completedNodes: number;
+    currentNode: {
+      nodeId: string;
+      nodeKey: string;
+      nodeType: string;
+      role: string;
+      round: number;
+      status: string;
+    } | null;
+    nodes: {
+      nodeId: string;
+      nodeKey: string;
+      nodeType: string;
+      role: string;
+      round: number;
+      status: string;
+      resultSummary: string | null;
+      failureCode: string | null;
+    }[];
+  };
+  usage: {
+    roleStarts: number;
+    roleStartsByRole: Record<string, number>;
+    roleLaunchLimits: Record<string, number | null>;
+    remainingRoleLaunches: Record<string, number | null>;
+    developerReworkRounds: number;
+    programmaticVerifications: number;
+    safeRetryAttempts: number;
+    modelApiRequests: number | null;
+    elapsedExecutionMs: number;
+    costUsd: number | null;
+    costBasis: string;
+    costNote: string;
+    limits: TaskBudgets["limits"];
+    remaining: { taskExecutionMs: number; reworkRounds: number; roleStarts: number; safeRetries: number };
+  } | null;
+  result: {
+    available: boolean;
+    integrityValid: boolean;
+    simulated: true;
+    fixtureStatus: string | null;
+    fixtureDeliveryEligible: boolean;
+    realDeliveryAuthorized: false;
+    reportEvidenceId: string | null;
+    reportPath: string | null;
+    diagnostic: {
+      code: string;
+      message: string;
+      failureCode?: string;
+    } | null;
+  };
+  evidence: {
+    total: number;
+    valid: number;
+    invalid: number;
+    diagnostics: { evidenceId: string; evidenceType: string; filePath: string; reason: string }[];
+  };
+  recovery: { inFlight: boolean; viewOnlyAfterRestart: boolean; notice: string | null };
+}
+
+export type TaskOverrideDraft = Partial<Record<AgentRole, RoleConfigPatch>>;

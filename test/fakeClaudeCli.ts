@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
-import { symlink, writeFile } from "node:fs/promises";
+import { rename, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+
+async function writePidFileAtomically(pidFile: string, payload: string): Promise<void> {
+  const temporary = `${pidFile}.${String(process.pid)}.tmp`;
+  await writeFile(temporary, payload, "utf8");
+  await rename(temporary, pidFile);
+}
 
 const FIXED_TAGS_MJS = [
   "export function removeEmptyTags(tags) {",
@@ -94,10 +100,9 @@ async function hangWithGrandchild(pidFile: string): Promise<void> {
     stdio: "ignore",
   });
   if (grandchild.pid !== undefined) {
-    await writeFile(
+    await writePidFileAtomically(
       pidFile,
       `${JSON.stringify({ actorPid: process.pid, childPid: grandchild.pid })}\n`,
-      "utf8",
     );
   }
   await new Promise<void>(() => {
@@ -589,10 +594,9 @@ async function main(): Promise<void> {
       });
       const childPidFile = process.env["SOLOFORGE_TEST_CHILD_PID_FILE"];
       if (childPidFile !== undefined && childPidFile.length > 0 && grandchild.pid !== undefined) {
-        await writeFile(
+        await writePidFileAtomically(
           childPidFile,
           `${JSON.stringify({ actorPid: process.pid, childPid: grandchild.pid })}\n`,
-          "utf8",
         );
       }
       await new Promise<void>(() => {

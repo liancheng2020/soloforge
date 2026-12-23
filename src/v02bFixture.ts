@@ -541,8 +541,10 @@ export function computeBaselineSenderSha256(): string {
   return createHash("sha256").update(BASELINE_SENDER_MJS, "utf8").digest("hex");
 }
 
-export async function createDeliveryRecordsFixture(): Promise<DisposableFixture> {
-  const tmpRoot = await realpath(os.tmpdir());
+export async function createDeliveryRecordsFixture(parentDir?: string): Promise<DisposableFixture> {
+  const requestedParent = parentDir === undefined ? os.tmpdir() : path.resolve(parentDir);
+  await mkdir(requestedParent, { recursive: true });
+  const tmpRoot = await realpath(requestedParent);
   const rootDir = await mkdtemp(path.join(tmpRoot, TEMP_PREFIX));
 
   if (await hasGitDirectoryInAncestors(rootDir)) {

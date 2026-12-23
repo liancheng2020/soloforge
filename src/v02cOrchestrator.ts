@@ -110,6 +110,31 @@ export type V02CStartAttemptResult =
       readonly quotaDenied: boolean;
     };
 
+type StoredRoleLaunchLimits = Readonly<Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>>>;
+
+function parseStoredRoleLaunchLimits(value: unknown): StoredRoleLaunchLimits | null {
+  if (!isRecord(value)) return null;
+  const result: Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>> = {};
+  for (const role of ["designer", "tester", "developer", "reviewer"] as const) {
+    const item = value[role];
+    if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1 || item > 4) return null;
+    result[role] = item;
+  }
+  return result;
+}
+
+function storedRoleLaunchLimits(task: TaskRecord | null): StoredRoleLaunchLimits | undefined {
+  if (task === null) return undefined;
+  const rawV02c = task.configSnapshot["v02c"];
+  const fromV02c = isRecord(rawV02c) ? parseStoredRoleLaunchLimits(rawV02c["roleMaxLaunches"]) : null;
+  if (fromV02c !== null) return fromV02c;
+  const rawBinding = task.configSnapshot["v03b1"];
+  if (!isRecord(rawBinding)) return undefined;
+  const budgets = rawBinding["budgets"];
+  const limits = isRecord(budgets) ? parseStoredRoleLaunchLimits(budgets["roleMaxLaunches"]) : null;
+  return limits ?? undefined;
+}
+
 export interface V02CCandidateInput {
   readonly candidateId: string;
   readonly sourceRunId: string;
@@ -361,8 +386,13 @@ export class V02COrchestrator {
 
   getUsage(taskId: string): V02CUsageSummary {
     const policy = this.getPolicy(taskId);
-    const usage = summarizeV02CUsage(this.store.listV02CUsage(taskId), limitsFromPolicy(policy));
-    return this.store.getTask(taskId)?.configSnapshot["sourceMode"] === "real_cli"
+    const task = this.store.getTask(taskId);
+    const usage = summarizeV02CUsage(
+      this.store.listV02CUsage(taskId),
+      limitsFromPolicy(policy),
+      storedRoleLaunchLimits(task),
+    );
+    return task?.configSnapshot["sourceMode"] === "real_cli"
       ? { ...usage, modelApiRequests: null, costNote: "Actual API requests and aggregate billing are unverified." }
       : usage;
   }
@@ -835,7 +865,12 @@ export class V02COrchestrator {
         return { started: false, failureCode: "writer_lease_busy", reason: `Workspace ${task.workspaceKey} is not held by task ${task.taskId} under the supplied token.`, quotaDenied: false };
       }
       const policy = this.getPolicy(task.taskId);
-      const usage = summarizeV02CUsage(this.store.listV02CUsage(task.taskId), limitsFromPolicy(policy));
+      const roleMaxLaunches = storedRoleLaunchLimits(task);
+      const usage = summarizeV02CUsage(
+        this.store.listV02CUsage(task.taskId),
+        limitsFromPolicy(policy),
+        roleMaxLaunches,
+      );
       const category = node.role === "verifier" ? "programmatic_verify" : "role_start";
       const previousProgrammatic = this.store
         .listV02CUsage(task.taskId)
@@ -845,6 +880,9 @@ export class V02COrchestrator {
         category,
         usage,
         ...(category === "role_start" ? { role: node.role } : {}),
+        ...(category === "role_start" && node.role !== "verifier" && roleMaxLaunches?.[node.role] !== undefined
+          ? { roleLimit: roleMaxLaunches[node.role] }
+          : {}),
         logicalRound: node.round,
         safeRetry,
       });

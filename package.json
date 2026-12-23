@@ -10,7 +10,7 @@
   "scripts": {
     "build": "npm run build:backend && npm run build:web",
     "typecheck": "tsc -p tsconfig.json --noEmit && vue-tsc -p web/tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "test": "npm run build && node --test --test-concurrency=3 dist/test/*.test.js",
     "demo": "npm run build && node dist/src/cli.js demo",
     "demo:v02a": "npm run build && node dist/src/cli.js task demo",
     "demo:v02b": "npm run build && node dist/src/cli.js task demo-v02b",

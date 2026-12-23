@@ -1,0 +1,1555 @@
+import { createHash } from "node:crypto";
+import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { buildV02CConfigSnapshot, runV02CFourRoleTask } from "./v02cRunner.js";
+import { V02COrchestrator } from "./v02cOrchestrator.js";
+import { resolveV02CLimits } from "./v02cPolicies.js";
+import { V02C_LIMIT_DEFAULTS, type V02CLimits, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
+import {
+  computeDeliveryRecordsBaselineRef,
+  V02B_FROZEN_ACCEPTANCE_CRITERIA,
+  V02B_DEFAULT_RAW_REQUIREMENT,
+} from "./v02bFixture.js";
+import { RoleConfigError, type ConfigurationSnapshotRecord, type RoleConfigurationResolution } from "./roleConfigTypes.js";
+import type { RoleConfigService } from "./roleConfigService.js";
+import { insertSnapshotRecord } from "./roleConfigStore.js";
+import type { SqliteStateStore } from "./stateStore.js";
+import type {
+  EvidenceRecord,
+  ExecutionNodeRecord,
+  TaskDetailSnapshot,
+  TaskRecord,
+} from "./stateTypes.js";
+import type { AgentRole } from "./types.js";
+import { isRecord, type NumberedAcceptanceCriterion } from "./types.js";
+import type {
+  ProjectCommands,
+  ProjectHardLimits,
+  ProjectRecord,
+  RepositoryIdentity,
+  RepositoryInspection,
+  WorkbenchStore,
+} from "./workbench.js";
+import { redactText, redactUnknown, sanitizeThrownError } from "./redaction.js";
+import { normalizeTaskOptionalText, normalizeTaskRequiredText } from "../shared/taskIntent.js";
+
+export const V03B1_TASK_SCHEMA = "v03b1.offline-task-binding.1" as const;
+export const V03B1_PREVIEW_SCHEMA = "v03b1.task-preview.1" as const;
+export const V03B1_EXECUTION_MODE = "offline_mock_fixture" as const;
+const V03B1_BINDING_DIGEST_SCHEMA = "v03b1.task-binding-digest.1" as const;
+
+const ROLE_KEYS: readonly AgentRole[] = ["designer", "developer", "tester", "reviewer"];
+const SENSITIVE_FIELD_PATTERN = /(api.?key|token|secret|cookie|password|authorization|credentialvalue)/i;
+const DEFAULT_BUDGETS: V02CLimits = { ...V02C_LIMIT_DEFAULTS };
+
+export class WorkbenchTaskError extends Error {
+  constructor(
+    readonly statusCode: number,
+    readonly code: string,
+    message: string,
+    readonly details?: Readonly<Record<string, unknown>>,
+  ) {
+    super(message);
+  }
+}
+
+export interface WorkbenchTaskServiceOptions {
+  readonly store: WorkbenchStore;
+  readonly roleConfigService: RoleConfigService;
+  readonly stateStore: SqliteStateStore;
+  readonly stateDbPath: string;
+  readonly evidenceBaseDir: string;
+  readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
+  readonly testHooks?: {
+    readonly afterSnapshotInserted?: () => void;
+  };
+}
+
+interface RuntimePathIsolationIssue {
+  readonly runtimeLabel: string;
+  readonly runtimePath: string;
+  readonly repositoryPath: string;
+}
+
+interface TaskRequestInput {
+  readonly projectId: string;
+  readonly title: string;
+  readonly requirement: string;
+  readonly constraints: string | null;
+  readonly expectedProjectConfigVersion?: number;
+  readonly expectedProjectHeadSha?: string;
+  readonly expectedRepositoryIdentity?: RepositoryIdentity;
+  readonly overrides: Readonly<Partial<Record<AgentRole, Readonly<Record<string, unknown>>>>>;
+  readonly budgets: V02CLimits;
+  readonly executionMode: typeof V03B1_EXECUTION_MODE;
+  readonly expectedPreviewDigest?: string;
+}
+
+interface ProjectBindingView {
+  readonly id: string;
+  readonly name: string;
+  readonly path: string;
+  readonly rootPath: string;
+  readonly configVersion: number;
+  readonly branch: string | null;
+  readonly headSha: string;
+  readonly detachedHead: boolean;
+  readonly dirty: boolean;
+  readonly changedFileCount: number;
+  readonly stagedCount: number;
+  readonly unstagedCount: number;
+  readonly untrackedCount: number;
+  readonly changedFiles: readonly string[];
+  readonly commands: ProjectCommands;
+  readonly allowedPaths: readonly string[];
+  readonly forbiddenPaths: readonly string[];
+  readonly hardLimits: ProjectHardLimits;
+  readonly repositoryIdentity: RepositoryIdentity;
+}
+
+interface TaskPreview {
+  readonly schemaVersion: typeof V03B1_PREVIEW_SCHEMA;
+  readonly previewDigest: string;
+  readonly project: ProjectBindingView;
+  readonly request: {
+    readonly title: string;
+    readonly requirement: string;
+    readonly constraints: string | null;
+  };
+  readonly configuration: RoleConfigurationResolution;
+  readonly budgets: ReturnType<typeof budgetProjection>;
+  readonly execution: ReturnType<typeof executionProjection>;
+  readonly checks: {
+    readonly canCreate: boolean;
+    readonly blockers: readonly string[];
+    readonly warnings: readonly string[];
+  };
+}
+
+interface Evaluation {
+  readonly input: TaskRequestInput;
+  readonly project: ProjectBindingView;
+  readonly resolution: RoleConfigurationResolution;
+  readonly previewDigest: string;
+  readonly canCreate: boolean;
+  readonly blockers: readonly string[];
+  readonly warnings: readonly string[];
+  readonly pathIsolationIssues: readonly RuntimePathIsolationIssue[];
+}
+
+export interface TaskResultDiagnostic {
+  readonly code: string;
+  readonly message: string;
+  readonly failureCode?: string;
+}
+
+export interface StoredTaskBinding {
+  readonly schemaVersion: typeof V03B1_TASK_SCHEMA;
+  readonly taskId: string;
+  readonly title: string;
+  readonly requirement: string;
+  readonly requirementDigest: string;
+  readonly constraints: string | null;
+  readonly executionMode: typeof V03B1_EXECUTION_MODE;
+  readonly fixture: {
+    readonly kind: "fictional_delivery_records";
+    readonly rawRequirement: string;
+    readonly baselineRef: string;
+    readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
+  };
+  readonly project: ProjectBindingView;
+  readonly configuration: {
+    readonly snapshotId: string;
+    readonly snapshotHash: string;
+    readonly previewDigest: string;
+    readonly independencePolicy: "independent_session";
+  };
+  readonly budgets: {
+    readonly limits: V02CLimits;
+    readonly roleMaxLaunches: Readonly<Record<AgentRole, number>>;
+  };
+  readonly idempotency: {
+    readonly keyHash: string;
+    readonly requestDigest: string;
+  };
+  readonly authorization: {
+    readonly offlineFixtureExecution: true;
+    readonly realExecution: false;
+    readonly registeredRepositoryModification: false;
+    readonly realDelivery: false;
+  };
+}
+
+export interface WorkbenchTaskView {
+  readonly taskId: string;
+  readonly title: string;
+  readonly status: TaskRecord["status"];
+  readonly failureCode: string | null;
+  readonly statusReason: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly currentRequirementVersion: number;
+  readonly stateVersion: number;
+  readonly executionMode: typeof V03B1_EXECUTION_MODE;
+  readonly bindingIntegrity: "valid" | "missing" | "invalid";
+  readonly binding: StoredTaskBinding | null;
+  readonly configuration: {
+    readonly valid: boolean;
+    readonly snapshotId: string | null;
+    readonly independencePolicy: "independent_session" | "unknown";
+    readonly resolution: RoleConfigurationResolution | null;
+    readonly diagnostic: Readonly<Record<string, unknown>> | null;
+  };
+  readonly progress: {
+    readonly totalNodes: number;
+    readonly completedNodes: number;
+    readonly currentNode: {
+      readonly nodeId: string;
+      readonly nodeKey: string;
+      readonly nodeType: string;
+      readonly role: string;
+      readonly round: number;
+      readonly status: string;
+    } | null;
+    readonly nodes: readonly {
+      readonly nodeId: string;
+      readonly nodeKey: string;
+      readonly nodeType: string;
+      readonly role: string;
+      readonly round: number;
+      readonly status: string;
+      readonly resultSummary: string | null;
+      readonly failureCode: string | null;
+    }[];
+  };
+  readonly usage: V02CUsageSummary | null;
+  readonly result: {
+    readonly available: boolean;
+    readonly integrityValid: boolean;
+    readonly simulated: true;
+    readonly fixtureStatus: string | null;
+    readonly fixtureDeliveryEligible: boolean;
+    readonly realDeliveryAuthorized: false;
+    readonly reportEvidenceId: string | null;
+    readonly reportPath: string | null;
+    readonly diagnostic: TaskResultDiagnostic | null;
+  };
+  readonly evidence: {
+    readonly total: number;
+    readonly valid: number;
+    readonly invalid: number;
+    readonly diagnostics: readonly {
+      readonly evidenceId: string;
+      readonly evidenceType: string;
+      readonly filePath: string;
+      readonly reason: string;
+    }[];
+  };
+  readonly recovery: {
+    readonly inFlight: boolean;
+    readonly viewOnlyAfterRestart: boolean;
+    readonly notice: string | null;
+  };
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  if (!isRecord(value)) return "null";
+  const entries = Object.entries(value)
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => left.localeCompare(right));
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
+}
+
+function computeStoredBindingDigest(value: unknown): string {
+  return sha256(canonicalJson({ schemaVersion: V03B1_BINDING_DIGEST_SCHEMA, binding: value }));
+}
+
+function canonicalFilesystemPath(input: string): string {
+  let current = path.resolve(input);
+  const missingSuffix: string[] = [];
+  for (let hops = 0; hops < 64; hops += 1) {
+    try {
+      return path.join(realpathSync(current), ...missingSuffix);
+    } catch {
+      // The path may not exist yet, may be a dangling symlink, or may contain an
+      // unresolved symlink in one of its ancestors. Resolve each part manually.
+    }
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        const target = readlinkSync(current);
+        current = path.resolve(path.dirname(current), target);
+        continue;
+      }
+    } catch {
+      // Missing leaf: keep the suffix and continue from its nearest existing parent.
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    missingSuffix.unshift(path.basename(current));
+    current = parent;
+  }
+  return path.resolve(input);
+}
+
+function comparableFilesystemPath(input: string): string {
+  const canonical = canonicalFilesystemPath(input);
+  return process.platform === "darwin" || process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+function comparableStoredPath(input: string): string {
+  const resolved = path.resolve(input);
+  return process.platform === "darwin" || process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function pathContains(parentPath: string, childPath: string): boolean {
+  const parent = comparableFilesystemPath(parentPath);
+  const relative = path.relative(parent, comparableFilesystemPath(childPath));
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function pathsOverlap(left: string, right: string): boolean {
+  return pathContains(left, right) || pathContains(right, left);
+}
+
+function taskWorkspaceParent(taskId: string): string {
+  return path.join(os.tmpdir(), "soloforge-v03b1-workspaces", taskId);
+}
+
+function cleanRequiredText(value: unknown, field: string, max: number, allowNewlines = false): string {
+  if (typeof value !== "string") {
+    throw new WorkbenchTaskError(400, "validation_error", `${field} 必须是字符串。`);
+  }
+  const normalized = normalizeTaskRequiredText(value);
+  if (normalized.length === 0 || normalized.length > max) {
+    throw new WorkbenchTaskError(400, "validation_error", `${field} 不能为空且不能超过 ${String(max)} 个字符。`);
+  }
+  const controlPattern = allowNewlines ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/;
+  if (controlPattern.test(normalized)) {
+    throw new WorkbenchTaskError(400, "validation_error", `${field} 包含非法控制字符。`);
+  }
+  return normalized;
+}
+
+function cleanOptionalText(value: unknown, field: string, max: number): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new WorkbenchTaskError(400, "validation_error", `${field} 必须是字符串或 null。`);
+  }
+  const normalized = normalizeTaskOptionalText(value);
+  if (normalized === null) return null;
+  if (normalized.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(normalized)) {
+    throw new WorkbenchTaskError(400, "validation_error", `${field} 超过长度限制或包含非法控制字符。`);
+  }
+  return normalized;
+}
+
+function cleanPositiveInteger(value: unknown, field: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+    throw new WorkbenchTaskError(400, "validation_error", `${field} 必须是正整数。`);
+  }
+  return value;
+}
+
+function cleanRepositoryIdentity(value: unknown): RepositoryIdentity | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || value["schemaVersion"] !== 1) {
+    throw new WorkbenchTaskError(400, "validation_error", "expectedRepositoryIdentity 无效。");
+  }
+  const parseEntry = (entry: unknown): RepositoryIdentity["worktreeRoot"] | null => {
+    if (!isRecord(entry)) return null;
+    const pathValue = entry["path"];
+    const device = entry["device"];
+    const inode = entry["inode"];
+    const birthtimeNs = entry["birthtimeNs"];
+    if (
+      typeof pathValue !== "string" || pathValue.length === 0 || pathValue.length > 4096 ||
+      typeof device !== "string" || !/^\d+$/.test(device) ||
+      typeof inode !== "string" || !/^\d+$/.test(inode) ||
+      typeof birthtimeNs !== "string" || !/^\d+$/.test(birthtimeNs)
+    ) return null;
+    return { path: pathValue, device, inode, birthtimeNs };
+  };
+  const worktreeRoot = parseEntry(value["worktreeRoot"]);
+  const gitDir = parseEntry(value["gitDir"]);
+  const commonDir = parseEntry(value["commonDir"]);
+  if (worktreeRoot === null || gitDir === null || commonDir === null) {
+    throw new WorkbenchTaskError(400, "validation_error", "expectedRepositoryIdentity 结构无效。");
+  }
+  return { schemaVersion: 1, worktreeRoot, gitDir, commonDir };
+}
+
+function sameIdentityEntry(left: RepositoryIdentity["worktreeRoot"], right: RepositoryIdentity["worktreeRoot"]): boolean {
+  return left.path === right.path && left.device === right.device && left.inode === right.inode && left.birthtimeNs === right.birthtimeNs;
+}
+
+function sameIdentity(left: RepositoryIdentity, right: RepositoryIdentity): boolean {
+  return left.schemaVersion === right.schemaVersion &&
+    sameIdentityEntry(left.worktreeRoot, right.worktreeRoot) &&
+    sameIdentityEntry(left.gitDir, right.gitDir) &&
+    sameIdentityEntry(left.commonDir, right.commonDir);
+}
+
+function cleanBudgets(value: unknown): V02CLimits {
+  if (value === undefined || value === null) return { ...DEFAULT_BUDGETS };
+  if (!isRecord(value)) throw new WorkbenchTaskError(400, "validation_error", "budgets 必须是对象。");
+  const allowed = new Set(Object.keys(DEFAULT_BUDGETS));
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) throw new WorkbenchTaskError(400, "validation_error", `budgets 含未知字段：${key}。`);
+  }
+  const merged: Record<keyof V02CLimits, number> = { ...DEFAULT_BUDGETS };
+  for (const key of Object.keys(DEFAULT_BUDGETS) as (keyof V02CLimits)[]) {
+    const raw = value[key];
+    if (raw === undefined) continue;
+    if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+      throw new WorkbenchTaskError(400, "budget_invalid", `预算 ${key} 必须是正整数。`);
+    }
+    if (raw > DEFAULT_BUDGETS[key]) {
+      throw new WorkbenchTaskError(400, "budget_exceeds_default", `预算 ${key} 不能超过默认上限 ${String(DEFAULT_BUDGETS[key])}；任务只能进一步收紧。`);
+    }
+    merged[key] = raw;
+  }
+  const resolved = resolveV02CLimits(merged);
+  if (!resolved.ok) throw new WorkbenchTaskError(400, "budget_invalid", resolved.reason);
+  return resolved.limits;
+}
+
+function cleanOverrides(value: unknown): Readonly<Partial<Record<AgentRole, Readonly<Record<string, unknown>>>>> {
+  if (value === undefined || value === null) return {};
+  if (!isRecord(value)) throw new WorkbenchTaskError(400, "validation_error", "overrides 必须是对象。");
+  const result: Partial<Record<AgentRole, Readonly<Record<string, unknown>>>> = {};
+  for (const [role, patch] of Object.entries(value)) {
+    if (!ROLE_KEYS.includes(role as AgentRole)) {
+      throw new WorkbenchTaskError(400, "validation_error", `overrides 含未知角色：${role}。`);
+    }
+    if (!isRecord(patch)) throw new WorkbenchTaskError(400, "validation_error", `overrides.${role} 必须是对象。`);
+    result[role as AgentRole] = { ...patch };
+  }
+  return result;
+}
+
+function cleanTaskInput(raw: unknown, requireExpectations: boolean): TaskRequestInput {
+  if (!isRecord(raw)) throw new WorkbenchTaskError(400, "validation_error", "任务请求必须是 JSON 对象。");
+  const allowed = new Set([
+    "projectId", "title", "requirement", "constraints", "projectConfigVersion", "projectHeadSha",
+    "repositoryIdentity", "overrides", "budgets", "executionMode", "expectedPreviewDigest",
+  ]);
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) {
+      throw new WorkbenchTaskError(400, "validation_error", SENSITIVE_FIELD_PATTERN.test(key)
+        ? "任务请求不接受凭据、密钥或未知字段。"
+        : `任务请求含未知字段：${key}。`);
+    }
+  }
+  const projectId = cleanRequiredText(raw["projectId"], "projectId", 80);
+  const title = cleanRequiredText(raw["title"], "title", 120);
+  const requirement = cleanRequiredText(raw["requirement"], "requirement", 8000, true);
+  const constraints = cleanOptionalText(raw["constraints"], "constraints", 4000);
+  const projectConfigVersion = cleanPositiveInteger(raw["projectConfigVersion"], "projectConfigVersion");
+  const rawHead = raw["projectHeadSha"];
+  let projectHeadSha: string | undefined;
+  if (rawHead !== undefined) {
+    if (typeof rawHead !== "string" || !/^[0-9a-fA-F]{7,64}$/.test(rawHead)) {
+      throw new WorkbenchTaskError(400, "validation_error", "projectHeadSha 无效。");
+    }
+    projectHeadSha = rawHead.toLowerCase();
+  }
+  const repositoryIdentity = cleanRepositoryIdentity(raw["repositoryIdentity"]);
+  const executionModeValue = raw["executionMode"] ?? V03B1_EXECUTION_MODE;
+  if (executionModeValue !== V03B1_EXECUTION_MODE) {
+    throw new WorkbenchTaskError(403, "execution_mode_forbidden", "V03-B1 只允许明确标识的离线 Mock 固定样例演练，不授权真实仓库或真实模型执行。");
+  }
+  const digestValue = raw["expectedPreviewDigest"];
+  let expectedPreviewDigest: string | undefined;
+  if (digestValue !== undefined) {
+    if (typeof digestValue !== "string" || !/^[0-9a-f]{64}$/.test(digestValue)) {
+      throw new WorkbenchTaskError(400, "validation_error", "expectedPreviewDigest 无效。");
+    }
+    expectedPreviewDigest = digestValue;
+  }
+  if (requireExpectations) {
+    if (projectConfigVersion === undefined || projectHeadSha === undefined || repositoryIdentity === undefined || expectedPreviewDigest === undefined) {
+      throw new WorkbenchTaskError(400, "preview_required", "启动任务前必须提交当前项目版本、基线、仓库身份及服务端预览摘要。");
+    }
+  }
+  return {
+    projectId,
+    title,
+    requirement,
+    constraints,
+    ...(projectConfigVersion !== undefined ? { expectedProjectConfigVersion: projectConfigVersion } : {}),
+    ...(projectHeadSha !== undefined ? { expectedProjectHeadSha: projectHeadSha } : {}),
+    ...(repositoryIdentity !== undefined ? { expectedRepositoryIdentity: repositoryIdentity } : {}),
+    overrides: cleanOverrides(raw["overrides"]),
+    budgets: cleanBudgets(raw["budgets"]),
+    executionMode: V03B1_EXECUTION_MODE,
+    ...(expectedPreviewDigest !== undefined ? { expectedPreviewDigest } : {}),
+  };
+}
+
+function projectBindingFrom(project: ProjectRecord, inspected: RepositoryInspection): ProjectBindingView {
+  if (project.repositoryIdentity === null || inspected.git.headSha === null) {
+    throw new WorkbenchTaskError(409, "project_baseline_missing", "项目缺少可信仓库身份或基线提交，不能创建任务。");
+  }
+  return {
+    id: project.id,
+    name: project.name,
+    path: project.path,
+    rootPath: inspected.git.rootPath,
+    configVersion: project.configVersion,
+    branch: inspected.git.branch,
+    headSha: inspected.git.headSha,
+    detachedHead: inspected.git.detachedHead,
+    dirty: inspected.git.dirty,
+    changedFileCount: inspected.git.changedFileCount,
+    stagedCount: inspected.git.stagedCount,
+    unstagedCount: inspected.git.unstagedCount,
+    untrackedCount: inspected.git.untrackedCount,
+    changedFiles: [...inspected.git.changedFiles],
+    commands: { ...project.commands },
+    allowedPaths: [...project.allowedPaths],
+    forbiddenPaths: [...project.forbiddenPaths],
+    hardLimits: { ...project.hardLimits, protectedPaths: [...project.hardLimits.protectedPaths] },
+    repositoryIdentity: project.repositoryIdentity,
+  };
+}
+
+function taskPreviewDigest(input: TaskRequestInput, project: ProjectBindingView, resolution: RoleConfigurationResolution, limits: V02CLimits): string {
+  return sha256(canonicalJson({
+    schemaVersion: V03B1_PREVIEW_SCHEMA,
+    project,
+    request: { title: input.title, requirement: input.requirement, constraints: input.constraints },
+    configurationPreviewDigest: resolution.previewDigest,
+    independencePolicy: resolution.independencePolicy,
+    budgets: limits,
+    executionMode: input.executionMode,
+  }));
+}
+
+function taskRequestDigest(input: TaskRequestInput): string {
+  return sha256(canonicalJson({ schemaVersion: V03B1_TASK_SCHEMA, request: input }));
+}
+
+function budgetProjection(limits: V02CLimits, resolution: RoleConfigurationResolution) {
+  return {
+    limits,
+    roleMaxLaunches: {
+      designer: resolution.roles.designer.config.maxLaunches,
+      developer: resolution.roles.developer.config.maxLaunches,
+      tester: resolution.roles.tester.config.maxLaunches,
+      reviewer: resolution.roles.reviewer.config.maxLaunches,
+    } satisfies Readonly<Record<AgentRole, number>>,
+    accounting: {
+      cliLaunches: { value: 0, source: "offline_mock_fixture" as const, note: "离线 Mock 不启动真实 Codex/Claude CLI。" },
+      modelApiRequests: { value: 0, source: "offline_mock_fixture" as const, note: "离线 Mock 不调用模型或付费 API。" },
+      tokenUsage: { value: null, source: "unknown" as const, note: "未发生模型调用，不能虚构或记为零 Token。" },
+      cost: { totalUsd: null, currency: "USD" as const, source: "unknown" as const, note: "未知费用保持 unknown，不做金额估算。" },
+      programmaticVerifications: { source: "v02c_usage_ledger" as const, note: "程序验证次数单独记录，不计入角色启动或模型 API 请求。" },
+    },
+  };
+}
+
+function executionProjection() {
+  return {
+    mode: V03B1_EXECUTION_MODE,
+    label: "离线 Mock 固定样例演练",
+    fixtureKind: "fictional_delivery_records" as const,
+    fixtureRequirement: V02B_DEFAULT_RAW_REQUIREMENT,
+    touchesRegisteredRepository: false as const,
+    startsRealCli: false as const,
+    callsRealModel: false as const,
+    realDeliveryAuthorized: false as const,
+    description: "使用临时虚构 deliveryFilter 副本、现有 V02-C 编排器和 SQLite 证据链执行；登记项目只作为档案绑定，不读取或修改其业务文件。",
+  };
+}
+
+function errorCodeOf(error: unknown): string | null {
+  if (!isRecord(error) && typeof error !== "object") return null;
+  const value = Reflect.get(Object(error), "code");
+  return typeof value === "string" ? value : null;
+}
+
+function parseProjectBinding(value: unknown): ProjectBindingView | null {
+  if (!isRecord(value)) return null;
+  const hardLimits = value["hardLimits"];
+  const commands = value["commands"];
+  let identity: RepositoryIdentity | undefined;
+  try {
+    identity = cleanRepositoryIdentity(value["repositoryIdentity"]);
+  } catch {
+    return null;
+  }
+  const id = value["id"];
+  const name = value["name"];
+  const projectPath = value["path"];
+  const rootPath = value["rootPath"];
+  const headSha = value["headSha"];
+  const configVersion = value["configVersion"];
+  const allowedPaths = value["allowedPaths"];
+  const forbiddenPaths = value["forbiddenPaths"];
+  if (
+    typeof id !== "string" || typeof name !== "string" || typeof projectPath !== "string" || typeof rootPath !== "string" ||
+    typeof headSha !== "string" || typeof configVersion !== "number" || !Number.isSafeInteger(configVersion) ||
+    !Array.isArray(allowedPaths) || !allowedPaths.every((item) => typeof item === "string") ||
+    !Array.isArray(forbiddenPaths) || !forbiddenPaths.every((item) => typeof item === "string") ||
+    !isRecord(commands) || !isRecord(hardLimits) || identity === undefined
+  ) return null;
+  const nullableCommand = (item: unknown): item is string | null => item === null || typeof item === "string";
+  if (!nullableCommand(commands["typecheck"]) || !nullableCommand(commands["test"]) || !nullableCommand(commands["build"])) return null;
+  const protectedPaths = hardLimits["protectedPaths"];
+  if (
+    hardLimits["allowOutboundRepoContent"] !== false || hardLimits["allowDependencyInstall"] !== false ||
+    hardLimits["allowRepositoryScriptExecution"] !== false ||
+    !Array.isArray(protectedPaths) || !protectedPaths.every((item) => typeof item === "string")
+  ) return null;
+  const changedFiles = value["changedFiles"];
+  if (!Array.isArray(changedFiles) || !changedFiles.every((item) => typeof item === "string")) return null;
+  return {
+    id,
+    name,
+    path: projectPath,
+    rootPath,
+    configVersion,
+    branch: typeof value["branch"] === "string" ? value["branch"] : null,
+    headSha,
+    detachedHead: value["detachedHead"] === true,
+    dirty: value["dirty"] === true,
+    changedFileCount: typeof value["changedFileCount"] === "number" ? value["changedFileCount"] : 0,
+    stagedCount: typeof value["stagedCount"] === "number" ? value["stagedCount"] : 0,
+    unstagedCount: typeof value["unstagedCount"] === "number" ? value["unstagedCount"] : 0,
+    untrackedCount: typeof value["untrackedCount"] === "number" ? value["untrackedCount"] : 0,
+    changedFiles,
+    commands: { typecheck: commands["typecheck"], test: commands["test"], build: commands["build"] },
+    allowedPaths,
+    forbiddenPaths,
+    hardLimits: {
+      allowOutboundRepoContent: false,
+      allowDependencyInstall: false,
+      allowRepositoryScriptExecution: false,
+      protectedPaths,
+    },
+    repositoryIdentity: identity,
+  };
+}
+
+function parseLimits(value: unknown): V02CLimits | null {
+  if (!isRecord(value)) return null;
+  const maxStageMs = value["maxStageMs"];
+  const maxTaskMs = value["maxTaskMs"];
+  const maxReworkRounds = value["maxReworkRounds"];
+  const maxRoleStarts = value["maxRoleStarts"];
+  const maxSafeRetries = value["maxSafeRetries"];
+  const decisionTtlMs = value["decisionTtlMs"];
+  if (
+    typeof maxStageMs !== "number" || !Number.isSafeInteger(maxStageMs) || maxStageMs <= 0 ||
+    typeof maxTaskMs !== "number" || !Number.isSafeInteger(maxTaskMs) || maxTaskMs <= 0 ||
+    typeof maxReworkRounds !== "number" || !Number.isSafeInteger(maxReworkRounds) || maxReworkRounds <= 0 ||
+    typeof maxRoleStarts !== "number" || !Number.isSafeInteger(maxRoleStarts) || maxRoleStarts <= 0 ||
+    typeof maxSafeRetries !== "number" || !Number.isSafeInteger(maxSafeRetries) || maxSafeRetries <= 0 ||
+    typeof decisionTtlMs !== "number" || !Number.isSafeInteger(decisionTtlMs) || decisionTtlMs <= 0
+  ) return null;
+  const limits: V02CLimits = { maxStageMs, maxTaskMs, maxReworkRounds, maxRoleStarts, maxSafeRetries, decisionTtlMs };
+  if (!resolveV02CLimits(limits).ok) return null;
+  if ((Object.keys(DEFAULT_BUDGETS) as (keyof V02CLimits)[]).some((key) => limits[key] > DEFAULT_BUDGETS[key])) return null;
+  return limits;
+}
+
+function sameLimits(left: V02CLimits, right: V02CLimits): boolean {
+  return left.maxStageMs === right.maxStageMs &&
+    left.maxTaskMs === right.maxTaskMs &&
+    left.maxReworkRounds === right.maxReworkRounds &&
+    left.maxRoleStarts === right.maxRoleStarts &&
+    left.maxSafeRetries === right.maxSafeRetries &&
+    left.decisionTtlMs === right.decisionTtlMs;
+}
+
+function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPolicy | null): StoredTaskBinding | null {
+  if (!isRecord(value) || value["schemaVersion"] !== V03B1_TASK_SCHEMA || value["taskId"] !== task.taskId) return null;
+  const storedDigest = task.configSnapshot["v03b1BindingDigest"];
+  if (
+    typeof storedDigest !== "string" || !/^[0-9a-f]{64}$/.test(storedDigest) ||
+    storedDigest !== computeStoredBindingDigest(value)
+  ) return null;
+  if (value["executionMode"] !== V03B1_EXECUTION_MODE) return null;
+  const title = value["title"];
+  const requirement = value["requirement"];
+  const requirementDigest = value["requirementDigest"];
+  const constraints = value["constraints"];
+  const project = parseProjectBinding(value["project"]);
+  const fixture = value["fixture"];
+  const configuration = value["configuration"];
+  const budgets = value["budgets"];
+  const idempotency = value["idempotency"];
+  const authorization = value["authorization"];
+  if (
+    typeof title !== "string" || title.trim().length === 0 || title.length > 120 || title !== normalizeTaskRequiredText(title) ||
+    typeof requirement !== "string" || requirement.trim().length === 0 || requirement.length > 8000 || requirement !== normalizeTaskRequiredText(requirement) ||
+    typeof requirementDigest !== "string" || !/^[0-9a-f]{64}$/.test(requirementDigest) ||
+    requirementDigest !== sha256(requirement) ||
+    (constraints !== null && (typeof constraints !== "string" || constraints.length > 4000 || constraints !== normalizeTaskOptionalText(constraints))) || project === null ||
+    !isRecord(fixture) || fixture["kind"] !== "fictional_delivery_records" || typeof fixture["rawRequirement"] !== "string" ||
+    typeof fixture["baselineRef"] !== "string" || !Array.isArray(fixture["acceptanceCriteria"]) ||
+    !isRecord(configuration) || typeof configuration["snapshotId"] !== "string" || configuration["snapshotId"].length < 5 ||
+    typeof configuration["snapshotHash"] !== "string" || !/^[0-9a-f]{64}$/.test(configuration["snapshotHash"]) ||
+    typeof configuration["previewDigest"] !== "string" || !/^[0-9a-f]{64}$/.test(configuration["previewDigest"]) ||
+    configuration["independencePolicy"] !== "independent_session" ||
+    !isRecord(budgets) || !isRecord(budgets["roleMaxLaunches"]) ||
+    !isRecord(idempotency) || typeof idempotency["keyHash"] !== "string" || !/^[0-9a-f]{64}$/.test(idempotency["keyHash"]) ||
+    typeof idempotency["requestDigest"] !== "string" || !/^[0-9a-f]{64}$/.test(idempotency["requestDigest"]) ||
+    !isRecord(authorization) || authorization["offlineFixtureExecution"] !== true || authorization["realExecution"] !== false ||
+    authorization["registeredRepositoryModification"] !== false || authorization["realDelivery"] !== false
+  ) return null;
+  const rawKeyHash = idempotency["keyHash"];
+  if (typeof rawKeyHash !== "string" || task.taskId !== `task-v03b1-${rawKeyHash.slice(0, 24)}`) return null;
+  const limits = parseLimits(budgets["limits"]);
+  if (limits === null || policy === null || !sameLimits(limits, policy)) return null;
+  const rawRoles = budgets["roleMaxLaunches"];
+  const roleLaunches = (role: AgentRole): number | null => {
+    const item = rawRoles[role];
+    return typeof item === "number" && Number.isSafeInteger(item) && item >= 1 && item <= 4 ? item : null;
+  };
+  const designer = roleLaunches("designer");
+  const developer = roleLaunches("developer");
+  const tester = roleLaunches("tester");
+  const reviewer = roleLaunches("reviewer");
+  if (designer === null || developer === null || tester === null || reviewer === null) return null;
+  const acceptanceCriteria: NumberedAcceptanceCriterion[] = [];
+  for (const item of fixture["acceptanceCriteria"]) {
+    if (!isRecord(item) || typeof item["id"] !== "string" || typeof item["description"] !== "string") return null;
+    acceptanceCriteria.push({
+      id: item["id"],
+      description: item["description"],
+      ...(typeof item["verificationMethod"] === "string" ? { verificationMethod: item["verificationMethod"] } : {}),
+    });
+  }
+  const binding: StoredTaskBinding = {
+    schemaVersion: V03B1_TASK_SCHEMA,
+    taskId: task.taskId,
+    title,
+    requirement,
+    requirementDigest,
+    constraints,
+    executionMode: V03B1_EXECUTION_MODE,
+    fixture: {
+      kind: "fictional_delivery_records",
+      rawRequirement: fixture["rawRequirement"],
+      baselineRef: fixture["baselineRef"],
+      acceptanceCriteria,
+    },
+    project,
+    configuration: {
+      snapshotId: configuration["snapshotId"],
+      snapshotHash: configuration["snapshotHash"],
+      previewDigest: configuration["previewDigest"],
+      independencePolicy: "independent_session",
+    },
+    budgets: {
+      limits,
+      roleMaxLaunches: { designer, developer, tester, reviewer },
+    },
+    idempotency: { keyHash: idempotency["keyHash"], requestDigest: idempotency["requestDigest"] },
+    authorization: {
+      offlineFixtureExecution: true,
+      realExecution: false,
+      registeredRepositoryModification: false,
+      realDelivery: false,
+    },
+  };
+  if (binding.fixture.rawRequirement !== V02B_DEFAULT_RAW_REQUIREMENT) return null;
+  if (binding.fixture.baselineRef !== computeDeliveryRecordsBaselineRef() || binding.fixture.baselineRef !== task.baselineRef) return null;
+  if (canonicalJson(binding.fixture.acceptanceCriteria) !== canonicalJson(V02B_FROZEN_ACCEPTANCE_CRITERIA)) return null;
+  if (comparableStoredPath(binding.project.path) !== comparableStoredPath(binding.project.rootPath)) return null;
+  if (!/^[0-9a-fA-F]{7,64}$/.test(binding.project.headSha)) return null;
+
+  const expectedWorkspaceKey = `v03b1-offline-${task.taskId}`;
+  const persistedLimits = parseLimits((isRecord(task.configSnapshot["v02c"]) ? task.configSnapshot["v02c"]["limits"] : null));
+  const persistedEvidenceDir = task.configSnapshot["evidenceDir"];
+  const persistedBaseline = task.configSnapshot["baselineRef"];
+  const persistedWorkspaceKey = task.configSnapshot["workspaceKey"];
+  const persistedIndependence = task.configSnapshot["independencePolicy"];
+  if (
+    task.workflowMode !== "four_role_v02c" || task.workspaceKey !== expectedWorkspaceKey ||
+    task.configSnapshot["sourceMode"] !== "mock" || task.configSnapshot["simulated"] !== true ||
+    persistedWorkspaceKey !== expectedWorkspaceKey ||
+    typeof persistedEvidenceDir !== "string" || comparableStoredPath(persistedEvidenceDir) !== comparableStoredPath(task.evidenceDir) ||
+    persistedBaseline !== binding.fixture.baselineRef || persistedIndependence !== "independent_session" ||
+    persistedLimits === null || !sameLimits(persistedLimits, limits)
+  ) return null;
+  const rawV02c = task.configSnapshot["v02c"];
+  if (!isRecord(rawV02c) || rawV02c["scenario"] !== "normal") return null;
+  if (rawV02c["roleMaxLaunches"] !== undefined) {
+    const rawV02cRoleLimits = rawV02c["roleMaxLaunches"];
+    if (!isRecord(rawV02cRoleLimits)) return null;
+    for (const role of ROLE_KEYS) {
+      if (rawV02cRoleLimits[role] !== binding.budgets.roleMaxLaunches[role]) return null;
+    }
+  }
+  const persistedWorkspaceParent = task.configSnapshot["tempWorkspaceParent"];
+  if (
+    persistedWorkspaceParent !== undefined &&
+    (typeof persistedWorkspaceParent !== "string" || persistedWorkspaceParent.length === 0 ||
+      persistedWorkspaceParent.length > 4096 || !path.isAbsolute(persistedWorkspaceParent) ||
+      /[\u0000-\u001f\u007f]/.test(persistedWorkspaceParent))
+  ) return null;
+  const persistedTempRoot = task.configSnapshot["tempWorkspaceRoot"];
+  if (
+    persistedTempRoot !== undefined &&
+    (typeof persistedTempRoot !== "string" || persistedTempRoot.length === 0 || persistedTempRoot.length > 4096 ||
+      !path.isAbsolute(persistedTempRoot) || /[\u0000-\u001f\u007f]/.test(persistedTempRoot))
+  ) return null;
+  return binding;
+}
+
+export class WorkbenchTaskService {
+  private readonly store: WorkbenchStore;
+  private readonly roleConfigService: RoleConfigService;
+  private readonly stateStore: SqliteStateStore;
+  private readonly stateDbPath: string;
+  private readonly evidenceBaseDir: string;
+  private readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
+  private readonly testHooks: WorkbenchTaskServiceOptions["testHooks"];
+  private readonly inFlight = new Map<string, Promise<void>>();
+
+  constructor(options: WorkbenchTaskServiceOptions) {
+    this.store = options.store;
+    this.roleConfigService = options.roleConfigService;
+    this.stateStore = options.stateStore;
+    this.stateDbPath = path.resolve(options.stateDbPath);
+    this.evidenceBaseDir = path.resolve(options.evidenceBaseDir);
+    this.inspectProject = options.inspectProject;
+    this.testHooks = options.testHooks;
+  }
+
+  private pathIsolationIssues(project: ProjectBindingView, taskId: string): readonly RuntimePathIsolationIssue[] {
+    const repositoryPaths: string[] = [];
+    const seenRepositoryPaths = new Set<string>();
+    const addRepositoryPath = (candidate: string): void => {
+      const key = comparableFilesystemPath(candidate);
+      if (seenRepositoryPaths.has(key)) return;
+      seenRepositoryPaths.add(key);
+      repositoryPaths.push(candidate);
+    };
+    addRepositoryPath(project.path);
+    addRepositoryPath(project.rootPath);
+    addRepositoryPath(project.repositoryIdentity.worktreeRoot.path);
+    addRepositoryPath(project.repositoryIdentity.gitDir.path);
+    addRepositoryPath(project.repositoryIdentity.commonDir.path);
+    // A task may only write into runtime paths isolated from every registered
+    // project, not just the project selected for the task. Use the persisted
+    // registry and include worktree/git/common paths so linked worktrees and
+    // shared git directories are covered as well as aliases resolved above.
+    for (const registered of this.store.list()) {
+      addRepositoryPath(registered.path);
+      addRepositoryPath(registered.git.rootPath);
+      const identity = registered.repositoryIdentity;
+      if (identity !== null) {
+        addRepositoryPath(identity.worktreeRoot.path);
+        addRepositoryPath(identity.gitDir.path);
+        addRepositoryPath(identity.commonDir.path);
+      }
+    }
+    const taskEvidenceDir = path.join(this.evidenceBaseDir, taskId);
+    const workspaceParent = taskWorkspaceParent(taskId);
+    const runtimePaths: readonly { readonly label: string; readonly path: string }[] = [
+      { label: "状态数据库", path: this.stateDbPath },
+      { label: "证据目录", path: this.evidenceBaseDir },
+      { label: "任务证据目录", path: taskEvidenceDir },
+      { label: "临时工作区", path: workspaceParent },
+    ];
+    const issues: RuntimePathIsolationIssue[] = [];
+    for (const runtime of runtimePaths) {
+      for (const repositoryPath of repositoryPaths) {
+        if (pathsOverlap(runtime.path, repositoryPath)) {
+          issues.push({
+            runtimeLabel: runtime.label,
+            runtimePath: canonicalFilesystemPath(runtime.path),
+            repositoryPath: canonicalFilesystemPath(repositoryPath),
+          });
+          break;
+        }
+      }
+    }
+    return issues;
+  }
+
+  private runtimePathOverlapError(issues: readonly RuntimePathIsolationIssue[]): WorkbenchTaskError {
+    const summary = issues.map((item) => `${item.runtimeLabel}:${item.runtimePath}`).join("；");
+    return new WorkbenchTaskError(
+      409,
+      "runtime_path_overlap",
+      `运行数据路径与登记仓库重叠，无法保证只读隔离，已阻断任务且未写入仓库：${summary}。`,
+      { issues },
+    );
+  }
+
+  private mapInspectionError(error: unknown): WorkbenchTaskError {
+    const code = errorCodeOf(error);
+    const message = code === "path_not_found" || code === "not_directory"
+      ? "已登记项目路径不存在或不再是目录，任务已在创建前阻断。"
+      : code === "permission_denied"
+        ? "无法只读检查已登记项目，任务已在创建前阻断。"
+        : "已登记项目当前无法通过只读仓库检查，任务已在创建前阻断；原项目档案未被修改。";
+    return new WorkbenchTaskError(409, "project_unavailable", message, { sourceCode: code ?? "inspection_failed" });
+  }
+
+  private async resolveProject(projectId: string): Promise<{ readonly project: ProjectRecord; readonly inspected: RepositoryInspection }> {
+    const project = this.store.get(projectId);
+    if (project === null) throw new WorkbenchTaskError(404, "project_not_found", "项目档案不存在。");
+    if (project.repositoryIdentity === null) {
+      throw new WorkbenchTaskError(409, "project_identity_unverified", "该历史项目档案缺少本地仓库实体身份，不能作为新任务的授权项目；请重新只读检查并登记。");
+    }
+    if (project.git.emptyRepository || project.git.headSha === null) {
+      throw new WorkbenchTaskError(409, "project_baseline_missing", "空仓库没有可冻结的基线 HEAD，不能创建任务。请先创建提交并刷新项目档案。");
+    }
+    let inspected: RepositoryInspection;
+    try {
+      inspected = await this.inspectProject(project.path);
+    } catch (error: unknown) {
+      throw this.mapInspectionError(error);
+    }
+    if (
+      inspected.path !== project.path || inspected.git.rootPath !== project.path ||
+      !sameIdentity(inspected.repositoryIdentity, project.repositoryIdentity)
+    ) {
+      throw new WorkbenchTaskError(409, "repository_identity_mismatch", "项目路径、Git 根目录或仓库实体身份已经漂移；已阻断任务，原项目档案和真实仓库均未被修改。");
+    }
+    if (inspected.git.headSha !== project.git.headSha) {
+      throw new WorkbenchTaskError(409, "project_head_changed", "仓库当前 HEAD 与已登记基线不一致；请先刷新项目档案并重新确认，不能用旧基线创建任务。");
+    }
+    if (inspected.git.branch !== project.git.branch) {
+      throw new WorkbenchTaskError(409, "project_branch_changed", "仓库当前分支与已登记档案不一致；请先刷新项目档案并重新确认。");
+    }
+    return { project, inspected };
+  }
+
+  private async evaluate(input: TaskRequestInput): Promise<Evaluation> {
+    const { project, inspected } = await this.resolveProject(input.projectId);
+    if (
+      (input.expectedProjectConfigVersion !== undefined && input.expectedProjectConfigVersion !== project.configVersion) ||
+      (input.expectedProjectHeadSha !== undefined && input.expectedProjectHeadSha !== project.git.headSha) ||
+      (input.expectedRepositoryIdentity !== undefined && project.repositoryIdentity !== null && !sameIdentity(input.expectedRepositoryIdentity, project.repositoryIdentity))
+    ) {
+      throw new WorkbenchTaskError(409, "project_stale", "项目档案、基线或仓库身份在预览后发生变化，请重新加载项目并检查任务。", {
+        currentConfigVersion: project.configVersion,
+        currentHeadSha: project.git.headSha,
+      });
+    }
+    const projectBinding = projectBindingFrom(project, inspected);
+    const pathIsolationIssues = this.pathIsolationIssues(projectBinding, "preview");
+    const resolveRequest: Record<string, unknown> = { projectId: project.id };
+    if (Object.keys(input.overrides).length > 0) resolveRequest["overrides"] = input.overrides;
+    let resolution: RoleConfigurationResolution;
+    try {
+      resolution = this.roleConfigService.resolve(resolveRequest);
+    } catch (error: unknown) {
+      if (error instanceof RoleConfigError) throw error;
+      throw error;
+    }
+    const previewDigest = taskPreviewDigest(input, projectBinding, resolution, input.budgets);
+    const blockers: string[] = [];
+    const warnings: string[] = [...resolution.checks.warnings];
+    if (pathIsolationIssues.length > 0) {
+      blockers.push(`runtime_path_overlap: ${this.runtimePathOverlapError(pathIsolationIssues).message}`);
+    }
+    if (!resolution.checks.configurationValid || !resolution.checks.canFreeze) {
+      blockers.push(...(resolution.checks.blockers.length > 0 ? resolution.checks.blockers : ["configuration_invalid: 四角色配置未通过离线结构检查。"]));
+    }
+    if (resolution.independencePolicy === "strict_cross_model") {
+      blockers.push("offline_mock_strict_unsupported: strict_cross_model 需要可信实际模型核验；离线 Mock 不能伪造该证据，也不会自动降级为 independent_session。请绑定带独立会话策略的个人模板后再演练。");
+    }
+    warnings.push("V03-B1 只执行内置 deliveryFilter 虚构固定样例；本页输入的自然语言需求与补充约束会冻结为任务意图，不改变固定演练样例。");
+    warnings.push("independent_session 在这里只做配置结构检查；离线 Mock 不构成真实独立会话或跨模型核验证据。");
+    if (projectBinding.dirty) {
+      warnings.push("已登记项目当前有未提交修改；离线 Mock 不会清理、切换、重置或修改该仓库。");
+    }
+    return {
+      input,
+      project: projectBinding,
+      resolution,
+      previewDigest,
+      canCreate: blockers.length === 0,
+      blockers: [...new Set(blockers)],
+      warnings: [...new Set(warnings)],
+      pathIsolationIssues,
+    };
+  }
+
+  private previewFrom(evaluation: Evaluation): TaskPreview {
+    return {
+      schemaVersion: V03B1_PREVIEW_SCHEMA,
+      previewDigest: evaluation.previewDigest,
+      project: evaluation.project,
+      request: {
+        title: evaluation.input.title,
+        requirement: evaluation.input.requirement,
+        constraints: evaluation.input.constraints,
+      },
+      configuration: evaluation.resolution,
+      budgets: budgetProjection(evaluation.input.budgets, evaluation.resolution),
+      execution: executionProjection(),
+      checks: {
+        canCreate: evaluation.canCreate,
+        blockers: evaluation.blockers,
+        warnings: evaluation.warnings,
+      },
+    };
+  }
+
+  async preview(raw: unknown): Promise<TaskPreview> {
+    const input = cleanTaskInput(raw, false);
+    return this.previewFrom(await this.evaluate(input));
+  }
+
+  private taskIdForKey(idempotencyKey: string): { readonly taskId: string; readonly keyHash: string } {
+    const key = idempotencyKey.trim();
+    if (key.length < 8 || key.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(key)) {
+      throw new WorkbenchTaskError(400, "invalid_idempotency_key", "Idempotency-Key 必须是 8-128 位安全字符。");
+    }
+    const keyHash = sha256(key);
+    return { taskId: `task-v03b1-${keyHash.slice(0, 24)}`, keyHash };
+  }
+
+  private bindingFromTask(task: TaskRecord): { readonly state: "valid" | "missing" | "invalid"; readonly binding: StoredTaskBinding | null } {
+    const raw = task.configSnapshot["v03b1"];
+    if (raw === undefined) return { state: "missing", binding: null };
+    const binding = parseStoredBinding(raw, task, this.stateStore.getV02CTaskPolicy(task.taskId));
+    return binding === null ? { state: "invalid", binding: null } : { state: "valid", binding };
+  }
+
+  private evidenceReport(detail: TaskDetailSnapshot, task: TaskRecord): WorkbenchTaskView["result"] {
+    const targetCollab = task.collabId;
+    if (targetCollab === null) {
+      return {
+        available: false, integrityValid: false, simulated: true, fixtureStatus: null,
+        fixtureDeliveryEligible: false, realDeliveryAuthorized: false, reportEvidenceId: null, reportPath: null,
+        diagnostic: { code: "report_not_available", message: "任务尚未生成可校验的汇总报告。" },
+      };
+    }
+    const evidence = detail.evidences
+      .filter((item: EvidenceRecord) => item.evidenceType === "collab_report" && item.summary["collabId"] === targetCollab)
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.evidenceId.localeCompare(left.evidenceId))[0];
+    if (evidence === undefined) {
+      return {
+        available: false, integrityValid: false, simulated: true, fixtureStatus: null,
+        fixtureDeliveryEligible: false, realDeliveryAuthorized: false, reportEvidenceId: null, reportPath: null,
+        diagnostic: { code: "report_evidence_missing", message: "任务绑定的汇总报告证据不存在，当前结论不可采信。" },
+      };
+    }
+    const integrity = detail.evidenceIntegrity.find((item) => item.evidenceId === evidence.evidenceId);
+    const integrityValid = evidence.valid && integrity?.valid === true && integrity.digestMatches && integrity.exists;
+    const status = typeof evidence.summary["status"] === "string" ? evidence.summary["status"] : null;
+    const eligible = evidence.summary["deliveryEligible"] === true && evidence.summary["simulated"] === true;
+    return {
+      available: true,
+      integrityValid,
+      simulated: true,
+      fixtureStatus: integrityValid ? status : null,
+      fixtureDeliveryEligible: integrityValid && eligible,
+      realDeliveryAuthorized: false,
+      reportEvidenceId: evidence.evidenceId,
+      reportPath: evidence.filePath,
+      diagnostic: integrityValid ? null : {
+        code: "report_evidence_integrity_failed",
+        message: "汇总报告文件缺失、被修改或 SHA-256 不一致，当前结论不可采信。",
+      },
+    };
+  }
+
+  private viewTask(task: TaskRecord): WorkbenchTaskView {
+    const bindingState = this.bindingFromTask(task);
+    const binding = bindingState.binding;
+    let detail: TaskDetailSnapshot | null = null;
+    let usage: V02CUsageSummary | null = null;
+    let orchestrator: V02COrchestrator | null = null;
+    let configuration: WorkbenchTaskView["configuration"] = {
+      valid: false,
+      snapshotId: binding?.configuration.snapshotId ?? null,
+      independencePolicy: binding?.configuration.independencePolicy ?? "unknown",
+      resolution: null,
+      diagnostic: { code: "binding_invalid", message: "任务配置绑定缺失或已损坏，不能据此授权或执行。" },
+    };
+    try {
+      orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+      detail = orchestrator.getBaseOrchestrator().getTaskDetail(task.taskId);
+      usage = orchestrator.getUsage(task.taskId);
+    } catch (error: unknown) {
+      const safe = sanitizeThrownError(error);
+      configuration = {
+        ...configuration,
+        diagnostic: { code: "task_detail_unavailable", message: redactText(safe.message) },
+      };
+    }
+    if (binding !== null) {
+      try {
+        const snapshot = this.roleConfigService.getSnapshot(binding.configuration.snapshotId);
+        const matches =
+          snapshot.snapshotHash === binding.configuration.snapshotHash &&
+          snapshot.resolution.previewDigest === binding.configuration.previewDigest &&
+          snapshot.resolution.independencePolicy === binding.configuration.independencePolicy &&
+          snapshot.resolution.project?.id === binding.project.id &&
+          ROLE_KEYS.every((role) => snapshot.resolution.roles[role].config.maxLaunches === binding.budgets.roleMaxLaunches[role]);
+        configuration = matches
+          ? {
+              valid: true,
+              snapshotId: snapshot.id,
+              independencePolicy: binding.configuration.independencePolicy,
+              resolution: snapshot.resolution,
+              diagnostic: null,
+            }
+          : {
+              valid: false,
+              snapshotId: snapshot.id,
+              independencePolicy: binding.configuration.independencePolicy,
+              resolution: null,
+              diagnostic: { code: "snapshot_binding_mismatch", message: "配置快照内容与任务冻结绑定不一致，已阻断采信。" },
+            };
+      } catch (error: unknown) {
+        const safe = sanitizeThrownError(error);
+        configuration = {
+          valid: false,
+          snapshotId: binding.configuration.snapshotId,
+          independencePolicy: binding.configuration.independencePolicy,
+          resolution: null,
+          diagnostic: {
+            code: error instanceof RoleConfigError ? error.code : "snapshot_unavailable",
+            message: redactText(safe.message),
+            ...(error instanceof RoleConfigError && error.details !== undefined ? { details: error.details } : {}),
+          },
+        };
+      }
+    }
+
+    const nodes: readonly ExecutionNodeRecord[] = detail?.nodes ?? [];
+    const orderedNodes = [...nodes].sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.nodeId.localeCompare(right.nodeId));
+    const active = [...nodes].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.nodeId.localeCompare(left.nodeId)).find((node) => node.status === "running") ??
+      [...nodes].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.nodeId.localeCompare(left.nodeId))[0] ?? null;
+    const completed = nodes.filter((node) => node.status === "completed").length;
+    const evidenceIntegrity = detail?.evidenceIntegrity ?? [];
+    const invalidEvidence = evidenceIntegrity.filter((item) => !item.valid);
+    const inFlight = this.inFlight.has(task.taskId);
+    const viewOnlyAfterRestart = !inFlight && (task.status === "queued" || task.status === "running" || task.status === "cancelling");
+    let result: WorkbenchTaskView["result"] = detail === null
+      ? {
+          available: false, integrityValid: false, simulated: true, fixtureStatus: null,
+          fixtureDeliveryEligible: false, realDeliveryAuthorized: false, reportEvidenceId: null, reportPath: null,
+          diagnostic: { code: "task_detail_unavailable", message: "任务运行明细不可读取，当前结论不可采信。" },
+        }
+      : this.evidenceReport(detail, task);
+    if (bindingState.state !== "valid") {
+      result = {
+        ...result,
+        integrityValid: false,
+        fixtureStatus: null,
+        fixtureDeliveryEligible: false,
+        diagnostic: {
+          code: "binding_integrity_failed",
+          message: "任务绑定缺失或需求摘要、执行模式、预算、身份或关键引用不一致，当前结论不可采信。",
+        },
+      };
+    } else if (!configuration.valid) {
+      const diagnosticCode = typeof configuration.diagnostic?.["code"] === "string"
+        ? configuration.diagnostic["code"]
+        : "configuration_snapshot_invalid";
+      const diagnosticMessage = typeof configuration.diagnostic?.["message"] === "string"
+        ? configuration.diagnostic["message"]
+        : "冻结配置快照缺失或完整性校验失败，当前结论不可采信。";
+      result = {
+        ...result,
+        integrityValid: false,
+        fixtureStatus: null,
+        fixtureDeliveryEligible: false,
+        diagnostic: { code: diagnosticCode, message: diagnosticMessage },
+      };
+    } else if (task.status !== "ready_for_delivery") {
+      if (result.available || result.fixtureDeliveryEligible) {
+        result = {
+          ...result,
+          fixtureStatus: null,
+          fixtureDeliveryEligible: false,
+          diagnostic: {
+            code: "task_status_not_eligible",
+            message: `当前任务状态为 ${task.status}，只有 ready_for_delivery 才能赋予交付资格；历史报告与证据仅保留用于诊断。`,
+          },
+        };
+      }
+    } else if (
+      result.available && result.integrityValid && result.fixtureDeliveryEligible &&
+      result.fixtureStatus === "passed" &&
+      detail !== null && orchestrator !== null
+    ) {
+      const finalCandidate = [...detail.candidates]
+        .filter((candidate) => candidate.requirementVersion === task.currentRequirementVersion)
+        .sort((left, right) => left.round - right.round || left.createdAt.localeCompare(right.createdAt))
+        .at(-1);
+      if (finalCandidate === undefined) {
+        result = {
+          ...result,
+          integrityValid: false,
+          fixtureStatus: null,
+          fixtureDeliveryEligible: false,
+          diagnostic: { code: "candidate_missing", message: "当前需求版本缺少最终候选，不能采信历史通过结论。" },
+        };
+      } else {
+        const authorization = orchestrator.verifyCandidateAuthorization(task.taskId, finalCandidate.candidateId);
+        if (!authorization.authorized) {
+          result = {
+            ...result,
+            integrityValid: false,
+            fixtureStatus: null,
+            fixtureDeliveryEligible: false,
+            diagnostic: {
+              code: "candidate_authorization_failed",
+              message: authorization.reason,
+              failureCode: authorization.failureCode ?? "candidate_not_authorized",
+            },
+          };
+        }
+      }
+    }
+    return {
+      taskId: task.taskId,
+      title: binding?.title ?? "任务配置绑定不可用",
+      status: task.status,
+      failureCode: task.failureCode,
+      statusReason: task.statusReason,
+      createdAt: task.createdAt,
+      updatedAt: task.updatedAt,
+      currentRequirementVersion: task.currentRequirementVersion,
+      stateVersion: task.stateVersion,
+      executionMode: V03B1_EXECUTION_MODE,
+      bindingIntegrity: bindingState.state,
+      binding,
+      configuration,
+      progress: {
+        totalNodes: nodes.length,
+        completedNodes: completed,
+        currentNode: active === null ? null : {
+          nodeId: active.nodeId,
+          nodeKey: active.nodeKey,
+          nodeType: active.nodeType,
+          role: active.role,
+          round: active.round,
+          status: active.status,
+        },
+        nodes: orderedNodes.map((node) => ({
+          nodeId: node.nodeId,
+          nodeKey: node.nodeKey,
+          nodeType: node.nodeType,
+          role: node.role,
+          round: node.round,
+          status: node.status,
+          resultSummary: node.resultSummary,
+          failureCode: node.failureCode,
+        })),
+      },
+      usage,
+      result,
+      evidence: {
+        total: detail?.evidences.length ?? 0,
+        valid: evidenceIntegrity.filter((item) => item.valid).length,
+        invalid: invalidEvidence.length,
+        diagnostics: invalidEvidence.map((item) => ({
+          evidenceId: item.evidenceId,
+          evidenceType: item.evidenceType,
+          filePath: item.filePath,
+          reason: item.reason,
+        })),
+      },
+      recovery: {
+        inFlight,
+        viewOnlyAfterRestart,
+        notice: viewOnlyAfterRestart
+          ? "服务重启或进程结束后不会自动续跑状态不明的任务；当前只读取已持久化状态、快照和证据。"
+          : null,
+      },
+    };
+  }
+
+  private loadTask(taskId: string): TaskRecord {
+    if (!/^[A-Za-z0-9._-]{1,120}$/.test(taskId)) throw new WorkbenchTaskError(400, "validation_error", "taskId 无效。");
+    const task = this.stateStore.getTask(taskId);
+    if (task === null || task.workflowMode !== "four_role_v02c" || task.configSnapshot["v03b1"] === undefined) {
+      throw new WorkbenchTaskError(404, "task_not_found", "任务不存在。");
+    }
+    return task;
+  }
+
+  get(taskId: string): WorkbenchTaskView {
+    return this.viewTask(this.loadTask(taskId));
+  }
+
+  list(): readonly WorkbenchTaskView[] {
+    return this.stateStore.listTasks()
+      .filter((task) => task.workflowMode === "four_role_v02c" && task.configSnapshot["v03b1"] !== undefined)
+      .map((task) => this.viewTask(task));
+  }
+
+  private replayExistingTask(task: TaskRecord, keyHash: string, requestDigest: string): { readonly created: false; readonly task: WorkbenchTaskView } {
+    const currentBinding = this.bindingFromTask(task);
+    if (
+      currentBinding.binding === null ||
+      currentBinding.binding.idempotency.keyHash !== keyHash ||
+      currentBinding.binding.idempotency.requestDigest !== requestDigest
+    ) {
+      throw new WorkbenchTaskError(409, "idempotency_conflict", "相同 Idempotency-Key 已用于不同任务请求内容，拒绝覆盖或重复启动原任务。");
+    }
+    const view = this.viewTask(task);
+    if (view.bindingIntegrity !== "valid" || !view.configuration.valid) {
+      throw new WorkbenchTaskError(409, "idempotency_state_conflict", "幂等索引对应的任务绑定或配置快照完整性校验失败，不能作为有效恢复结果。");
+    }
+    return { created: false, task: view };
+  }
+
+  findByIdempotencyKey(idempotencyKey: string): WorkbenchTaskView | null {
+    const { taskId, keyHash } = this.taskIdForKey(idempotencyKey);
+    const task = this.stateStore.getTask(taskId);
+    if (task === null) return null;
+    const binding = this.bindingFromTask(task).binding;
+    if (binding === null || binding.idempotency.keyHash !== keyHash) {
+      throw new WorkbenchTaskError(409, "idempotency_state_conflict", "幂等索引对应的任务绑定不完整，无法安全恢复原请求。");
+    }
+    return this.replayExistingTask(task, keyHash, binding.idempotency.requestDigest).task;
+  }
+
+  private buildStoredConfigSnapshot(params: {
+    readonly taskId: string;
+    readonly taskEvidenceDir: string;
+    readonly workspaceParent: string;
+    readonly workspaceKey: string;
+    readonly resolution: RoleConfigurationResolution;
+    readonly snapshot: ConfigurationSnapshotRecord;
+    readonly project: ProjectBindingView;
+    readonly input: TaskRequestInput;
+    readonly keyHash: string;
+    readonly requestDigest: string;
+  }): Readonly<Record<string, unknown>> {
+    const fixtureBaseline = computeDeliveryRecordsBaselineRef();
+    const roleMaxLaunches: Readonly<Record<AgentRole, number>> = {
+      designer: params.resolution.roles.designer.config.maxLaunches,
+      developer: params.resolution.roles.developer.config.maxLaunches,
+      tester: params.resolution.roles.tester.config.maxLaunches,
+      reviewer: params.resolution.roles.reviewer.config.maxLaunches,
+    };
+    const base = buildV02CConfigSnapshot({
+      workspaceKey: params.workspaceKey,
+      evidenceDir: params.taskEvidenceDir,
+      independencePolicy: "independent_session",
+      timeoutMs: params.input.budgets.maxStageMs,
+      baselineRef: fixtureBaseline,
+      scenario: "normal",
+      limits: params.input.budgets,
+      roleMaxLaunches,
+      tempWorkspaceParent: params.workspaceParent,
+      tempWorkspaceRoot: os.tmpdir(),
+      faults: {},
+    });
+    const acceptanceCriteria = [...V02B_FROZEN_ACCEPTANCE_CRITERIA];
+    const binding: StoredTaskBinding = {
+      schemaVersion: V03B1_TASK_SCHEMA,
+      taskId: params.taskId,
+      title: params.input.title,
+      requirement: params.input.requirement,
+      requirementDigest: sha256(params.input.requirement),
+      constraints: params.input.constraints,
+      executionMode: V03B1_EXECUTION_MODE,
+      fixture: {
+        kind: "fictional_delivery_records",
+        rawRequirement: V02B_DEFAULT_RAW_REQUIREMENT,
+        baselineRef: fixtureBaseline,
+        acceptanceCriteria,
+      },
+      project: params.project,
+      configuration: {
+        snapshotId: params.snapshot.id,
+        snapshotHash: params.snapshot.snapshotHash,
+        previewDigest: params.snapshot.resolution.previewDigest,
+        independencePolicy: "independent_session",
+      },
+      budgets: {
+        limits: params.input.budgets,
+        roleMaxLaunches,
+      },
+      idempotency: { keyHash: params.keyHash, requestDigest: params.requestDigest },
+      authorization: {
+        offlineFixtureExecution: true,
+        realExecution: false,
+        registeredRepositoryModification: false,
+        realDelivery: false,
+      },
+    };
+    return {
+      ...base,
+      sourceMode: "mock",
+      simulated: true,
+      v03b1BindingDigest: computeStoredBindingDigest(redactUnknown(binding)),
+      v03b1: binding,
+    };
+  }
+
+  private scheduleExecution(params: {
+    readonly taskId: string;
+    readonly taskEvidenceDir: string;
+    readonly workspaceParent: string;
+    readonly workspaceKey: string;
+    readonly limits: V02CLimits;
+  }): void {
+    if (this.inFlight.has(params.taskId)) return;
+    const execution = Promise.resolve()
+      .then(async () => {
+        await runV02CFourRoleTask({
+          taskId: params.taskId,
+          stateDbPath: this.stateDbPath,
+          evidenceBaseDir: params.taskEvidenceDir,
+          workspaceKey: params.workspaceKey,
+          requirement: V02B_DEFAULT_RAW_REQUIREMENT,
+          timeoutMs: params.limits.maxStageMs,
+          independencePolicy: "independent_session",
+          scenario: "normal",
+          limits: params.limits,
+          faults: {},
+          maxStagesToExecute: 30,
+        });
+      })
+      .catch((error: unknown) => {
+        const safe = sanitizeThrownError(error);
+        try {
+          const task = this.stateStore.getTask(params.taskId);
+          if (task !== null && (task.status === "queued" || task.status === "running")) {
+            const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+            orchestrator.markStopped(
+              params.taskId,
+              "failed",
+              `离线 Mock 编排器调用异常：${redactText(safe.message)}`,
+              "workbench_task_runner_error",
+            );
+          }
+        } catch {
+          // Preserve the original runner failure; the persisted lease still prevents unsafe dispatch.
+        }
+      })
+      .finally(async () => {
+        await rm(params.workspaceParent, { recursive: true, force: true }).catch(() => undefined);
+        this.inFlight.delete(params.taskId);
+      });
+    this.inFlight.set(params.taskId, execution);
+  }
+
+  async create(raw: unknown, idempotencyKey: string): Promise<{ readonly created: boolean; readonly task: WorkbenchTaskView }> {
+    const input = cleanTaskInput(raw, true);
+    const { taskId, keyHash } = this.taskIdForKey(idempotencyKey);
+    const requestDigest = taskRequestDigest(input);
+    const existing = this.stateStore.getTask(taskId);
+    if (existing !== null) {
+      return this.replayExistingTask(existing, keyHash, requestDigest);
+    }
+
+    const evaluation = await this.evaluate(input);
+    const exactPathIssues = this.pathIsolationIssues(evaluation.project, taskId);
+    if (exactPathIssues.length > 0) throw this.runtimePathOverlapError(exactPathIssues);
+    if (input.expectedPreviewDigest !== evaluation.previewDigest) {
+      throw new WorkbenchTaskError(409, "task_preview_stale", "任务预览后项目、配置、预算或仓库状态已发生变化，请重新检查并确认。", {
+        currentPreviewDigest: evaluation.previewDigest,
+      });
+    }
+    if (!evaluation.canCreate) {
+      throw new WorkbenchTaskError(409, "task_creation_blocked", "任务未通过配置或执行策略检查，不能启动。", {
+        blockers: evaluation.blockers,
+      });
+    }
+
+    const taskEvidenceDir = path.join(this.evidenceBaseDir, taskId);
+    const workspaceParent = taskWorkspaceParent(taskId);
+    const workspaceKey = `v03b1-offline-${taskId}`;
+    const snapshotRequest = {
+      projectId: evaluation.project.id,
+      ...(Object.keys(input.overrides).length > 0 ? { overrides: input.overrides } : {}),
+      expectedPreviewDigest: evaluation.resolution.previewDigest,
+    };
+    let outcome: { readonly kind: "created" | "existing"; readonly task: TaskRecord };
+    try {
+      outcome = this.stateStore.runInTransactionWithConnection((connection) => {
+        const existingNow = this.stateStore.getTask(taskId);
+        if (existingNow !== null) return { kind: "existing" as const, task: existingNow };
+        const isolatedPathIssues = this.pathIsolationIssues(evaluation.project, taskId);
+        if (isolatedPathIssues.length > 0) throw this.runtimePathOverlapError(isolatedPathIssues);
+        const latestProject = this.store.get(evaluation.project.id);
+        if (
+          latestProject === null || latestProject.configVersion !== evaluation.project.configVersion ||
+          latestProject.repositoryIdentity === null || !sameIdentity(latestProject.repositoryIdentity, evaluation.project.repositoryIdentity) ||
+          latestProject.git.headSha !== evaluation.project.headSha
+        ) {
+          throw new WorkbenchTaskError(409, "task_preview_stale", "项目档案在选择配置快照后发生变化，请重新检查任务。");
+        }
+        const snapshot = this.roleConfigService.freezeSnapshotInTransaction(
+          snapshotRequest,
+          (record) => { insertSnapshotRecord(connection, record); },
+        );
+        this.testHooks?.afterSnapshotInserted?.();
+        const configSnapshot = this.buildStoredConfigSnapshot({
+          taskId,
+          taskEvidenceDir,
+          workspaceParent,
+          workspaceKey,
+          resolution: snapshot.resolution,
+          snapshot,
+          project: evaluation.project,
+          input,
+          keyHash,
+          requestDigest,
+        });
+        const orchestrator = new V02COrchestrator(this.stateStore, taskEvidenceDir);
+        orchestrator.createTask({
+          taskId,
+          workspaceKey,
+          baselineRef: computeDeliveryRecordsBaselineRef(),
+          rawRequirement: V02B_DEFAULT_RAW_REQUIREMENT,
+          configSnapshot,
+          evidenceDir: taskEvidenceDir,
+          limits: input.budgets,
+        });
+        const createdTask = this.stateStore.getTask(taskId);
+        if (createdTask === null) throw new Error(`Failed to reload committed task ${taskId}.`);
+        return { kind: "created" as const, task: createdTask };
+      });
+    } catch (error: unknown) {
+      if (error instanceof RoleConfigError && (error.code === "preview_stale" || error.code === "configuration_not_freezable")) {
+        throw new WorkbenchTaskError(409, "task_preview_stale", "配置在检查与冻结之间已发生变化，请重新检查并确认。", {
+          sourceCode: error.code,
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        });
+      }
+      if (error instanceof WorkbenchTaskError) throw error;
+      const raced = this.stateStore.getTask(taskId);
+      if (raced !== null) {
+        return this.replayExistingTask(raced, keyHash, requestDigest);
+      }
+      const safe = sanitizeThrownError(error);
+      throw new WorkbenchTaskError(500, "task_creation_failed", `任务创建事务已回滚，未留下快照或任务：${redactText(safe.message)}`);
+    }
+    if (outcome.kind === "existing") return this.replayExistingTask(outcome.task, keyHash, requestDigest);
+    this.scheduleExecution({ taskId, taskEvidenceDir, workspaceParent, workspaceKey, limits: input.budgets });
+    return { created: true, task: this.viewTask(this.loadTask(taskId)) };
+  }
+
+  async waitForTask(taskId: string): Promise<void> {
+    await this.inFlight.get(taskId);
+  }
+
+  async waitForIdle(): Promise<void> {
+    while (this.inFlight.size > 0) {
+      await Promise.allSettled([...this.inFlight.values()]);
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.waitForIdle();
+  }
+}

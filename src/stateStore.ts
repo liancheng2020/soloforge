@@ -1298,6 +1298,18 @@ export class SqliteStateStore {
     fn: () => T,
     options?: { readonly faultInjectBeforeCommit?: () => void },
   ): T {
+    return this.runInTransactionWithConnection(() => fn(), options);
+  }
+
+  /**
+   * Runs a transaction on this store's connection so an owning aggregate can
+   * write its related rows atomically without opening a second transaction.
+   * Callers must not retain the supplied connection after the callback returns.
+   */
+  runInTransactionWithConnection<T>(
+    fn: (connection: DatabaseSync) => T,
+    options?: { readonly faultInjectBeforeCommit?: () => void },
+  ): T {
     this.ensureOpen();
     const depth = this.transactionDepth;
     const savepointName = `sp_${String(depth)}_${randomUUID().replace(/-/g, "").slice(0, 8)}`;
@@ -1310,7 +1322,7 @@ export class SqliteStateStore {
     }
     this.transactionDepth += 1;
     try {
-      const result = fn();
+      const result = fn(this.db);
       if (options?.faultInjectBeforeCommit !== undefined) {
         options.faultInjectBeforeCommit();
       }

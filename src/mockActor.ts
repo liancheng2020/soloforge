@@ -1,7 +1,13 @@
 import { spawn } from "node:child_process";
-import { readFile, symlink, writeFile } from "node:fs/promises";
+import { readFile, rename, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { isMockScenario, type ActorProtocolOutput, type MockScenario } from "./types.js";
+
+async function writePidFileAtomically(pidFile: string, payload: string): Promise<void> {
+  const temporary = `${pidFile}.${String(process.pid)}.tmp`;
+  await writeFile(temporary, payload, "utf8");
+  await rename(temporary, pidFile);
+}
 
 const FIXED_TAGS_MJS = [
   "/**",
@@ -159,10 +165,9 @@ async function main(): Promise<void> {
         },
       );
       if (args.childPidFile !== null && grandchild.pid !== undefined) {
-        await writeFile(
+        await writePidFileAtomically(
           args.childPidFile,
           `${JSON.stringify({ actorPid: process.pid, childPid: grandchild.pid })}\n`,
-          "utf8",
         );
       }
       process.stderr.write(

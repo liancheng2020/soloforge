@@ -8,3 +8,5 @@
 .rename-from{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
 .project-switch .truncate{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .project-switch code{flex:none}
+.summary-grid{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) minmax(0,1fr)}
+.summary-grid>.panel{min-width:0}

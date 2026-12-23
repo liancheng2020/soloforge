@@ -117,8 +117,10 @@ describe("V03-A1 real browser workbench interaction", () => {
       await page.getByRole("button", { name: "项目", exact: true }).click();
       await page.getByRole("heading", { name: "浏览器验证项目", exact: true }).waitFor();
       await page.getByRole("button", { name: "任务", exact: true }).click();
-      await page.getByRole("button", { name: /创建任务/ }).waitFor();
-      assert.equal(await page.getByRole("button", { name: /创建任务/ }).isDisabled(), true);
+      await page.getByRole("heading", { name: "Web 任务创建与追踪", exact: true }).waitFor();
+      const createTask = page.getByRole("button", { name: "＋ 新建离线任务", exact: true });
+      await createTask.waitFor();
+      assert.equal(await createTask.isDisabled(), false);
       await page.getByRole("button", { name: "项目", exact: true }).click();
       assert.match(await page.locator(".detail").innerText(), /npm run typecheck/);
       await page.getByRole("button", { name: "编辑", exact: true }).click();

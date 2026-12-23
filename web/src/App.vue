@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
+import RoleSettings from "./components/RoleSettings.vue";
+import ProjectRoleSettings from "./components/ProjectRoleSettings.vue";
+import TaskWorkbench from "./components/TaskWorkbench.vue";
 
 type Tab = "home" | "projects" | "roles";
 interface Commands { typecheck: string | null; test: string | null; build: string | null }
@@ -385,7 +388,7 @@ onMounted(loadProjects);
     <div v-if="notice" class="banner success" role="status"><span>{{ notice }}</span><button aria-label="关闭提示" @click="notice = null">×</button></div>
 
     <main v-if="tab === 'home'" class="page">
-      <div class="page-head"><div><p class="eyebrow">工作台概览</p><h1>项目与任务</h1><p class="sub">当前版本仅开放项目档案与只读环境识别，任务执行尚未开放。</p></div></div>
+      <div class="page-head"><div><p class="eyebrow">工作台概览</p><h1>项目与任务</h1><p class="sub">选择已登记项目、冻结四角色配置并启动可追踪的离线 Mock 演练；真实仓库执行和正式交付授权仍保持关闭。</p></div></div>
       <section v-if="loading" class="panel state">正在读取项目档案…</section>
       <section v-else-if="!current" class="empty panel"><div class="empty-icon">＋</div><h2>还没有登记本地项目</h2><p>登记可信 Git 仓库后，SoloForge 会只读识别分支、环境与建议检查命令。不会运行仓库脚本或安装依赖。</p><button class="primary" :disabled="busy" @click="openCreate">登记第一个项目</button></section>
       <template v-else>
@@ -394,8 +397,8 @@ onMounted(loadProjects);
           <article class="panel"><div class="panel-title"><span>接入状态</span><span class="badge ok">已登记</span></div><dl class="facts"><dt>技术栈</dt><dd>{{ current.environment.techStack.join(' · ') || '未知' }}</dd><dt>包管理器</dt><dd><code>{{ current.environment.packageManager }}</code></dd><dt>执行边界</dt><dd>仅档案登记，真实执行未授权</dd></dl></article>
           <article class="panel"><div class="panel-title"><span>验证命令建议</span><span class="badge">待确认</span></div><ul class="command-list"><li><span>类型检查</span><code>{{ current.commands.typecheck ?? current.suggestedCommands.typecheck ?? '未配置' }}</code></li><li><span>测试</span><code>{{ current.commands.test ?? current.suggestedCommands.test ?? '未配置' }}</code></li><li><span>构建</span><code>{{ current.commands.build ?? current.suggestedCommands.build ?? '未配置' }}</code></li></ul></article>
         </section>
-        <section class="panel unavailable"><div><p class="eyebrow">下一阶段</p><h2>任务与真实执行尚未开放</h2><p>V03-A1 只提供项目管理与基础设施。固定样例与真实仓库执行仍是两个独立授权边界；本页面不会创建任务或启动模型。</p></div><button disabled>创建任务（尚未开放）</button></section>
       </template>
+      <TaskWorkbench :projects="projects" :current-project-id="currentId" />
     </main>
 
     <main v-else-if="tab === 'projects'" class="page">
@@ -422,10 +425,11 @@ onMounted(loadProjects);
           <div class="actions"><button type="button" @click="cancelEdit">取消</button><button class="primary" type="submit" :disabled="busy || editConflict">保存修改</button></div></form>
           <template v-else><div class="status-strip"><span class="dot" :class="selected.git.dirty ? 'warn' : 'ok'"></span><strong>{{ selected.git.dirty ? '存在未提交修改' : '工作区干净' }}</strong><span v-if="selected.git.dirty">SoloForge 不会清理、切换分支或重置，请先在外部仓库处理。</span></div>
             <dl class="facts detail-facts"><dt>Git 根目录</dt><dd><code>{{ selected.git.rootPath }}</code></dd><dt>当前分支</dt><dd><code>{{ selected.git.branch ?? 'detached HEAD' }}</code></dd><dt>基线 SHA</dt><dd><code>{{ selected.git.headSha ?? '空仓库，尚无提交' }}</code></dd><dt>工作区</dt><dd>{{ selected.git.emptyRepository ? '空仓库' : selected.git.dirty ? `脏 · ${selected.git.changedFileCount} 项变更（已暂存 ${selected.git.stagedCount}、未暂存 ${selected.git.unstagedCount}、未跟踪 ${selected.git.untrackedCount}）` : '干净' }}<ul v-if="selected.git.changedFiles.length" class="changed"><li v-for="entry in changedEntriesFor(selected.git).slice(0,12)" :key="entry.rawStatus + ':' + entry.path + ':' + (entry.originalPath ?? '')"><code class="xy-status">{{ entry.rawStatus }}</code><code>{{ entry.path }}</code><span v-if="entry.originalPath" class="rename-from">← <code>{{ entry.originalPath }}</code></span></li></ul></dd><dt>技术栈</dt><dd>{{ selected.environment.techStack.join(' · ') || '未知，可人工补充备注' }}</dd><dt>包管理器 / 锁文件</dt><dd><code>{{ selected.environment.packageManager }}</code> · {{ selected.environment.lockfiles.join(', ') || '未发现锁文件' }}</dd><dt>运行时声明</dt><dd><code>{{ selected.environment.runtime.node ?? '未声明' }}</code><span v-if="selected.environment.runtime.packageManager"> · packageManager <code>{{ selected.environment.runtime.packageManager }}</code></span></dd><dt>确认的检查命令</dt><dd><code>{{ selected.commands.typecheck ?? '—' }}</code> · <code>{{ selected.commands.test ?? '—' }}</code> · <code>{{ selected.commands.build ?? '—' }}</code><small>仅为保存的配置，V03-A1 不执行。</small></dd><dt>允许修改范围</dt><dd><code>{{ selected.allowedPaths.join(' · ') || '未设置为可写' }}</code></dd><dt>禁止路径</dt><dd><code>{{ selected.forbiddenPaths.join(' · ') || '仅硬性保护范围' }}</code></dd><dt>数据外发</dt><dd>禁止（硬性限制不可扩大）</dd><dt>备注</dt><dd>{{ selected.notes ?? '未填写' }}</dd><dt>配置版本</dt><dd>v{{ selected.configVersion }} · 更新于 {{ dateText(selected.updatedAt) }}</dd></dl></template>
+          <ProjectRoleSettings :key="selected.id" :project-id="selected.id" :project-name="selected.name" />
         </section></div>
     </main>
 
-    <main v-else class="page"><div class="page-head"><div><p class="eyebrow">角色设置</p><h1>四个协作角色</h1></div></div><section class="panel unavailable"><div><h2>角色配置将在 V03-A2 开放</h2><p>本阶段不保存模型、连接或凭据，也不触发任何真实预检。V02 的严格跨模型规则保持不变。</p></div><button disabled>配置角色（尚未开放）</button></section><div class="role-grid"><article v-for="role in ['设计 Designer','测试 Tester','开发 Developer','验收 Reviewer']" :key="role" class="panel role-card"><span class="badge">尚未开放</span><h3>{{ role }}</h3><p>角色组合、工具、连接、模型与核验状态将在后续阶段接入。</p></article></div></main>
-    <footer><span>SoloForge v0.1.0 · V03-A1 本地基础设施</span><span>仅监听 127.0.0.1 · 同源会话保护 · 不执行仓库内容</span></footer>
+    <main v-else class="page"><RoleSettings /></main>
+    <footer><span>SoloForge v0.1.0 · V03-B1 离线任务创建与追踪</span><span>仅监听 127.0.0.1 · 同源会话保护 · 不调用真实模型或修改登记仓库</span></footer>
   </div>
 </template>

@@ -176,6 +176,8 @@ export interface V02CUsageLedgerEntry {
 export interface V02CUsageSummary {
   readonly roleStarts: number;
   readonly roleStartsByRole: Readonly<Record<NodeRole, number>>;
+  readonly roleLaunchLimits: Readonly<Record<NodeRole, number | null>>;
+  readonly remainingRoleLaunches: Readonly<Record<NodeRole, number | null>>;
   readonly developerReworkRounds: number;
   readonly programmaticVerifications: number;
   readonly safeRetryAttempts: number;
@@ -295,6 +297,8 @@ export interface V02CRunOptions {
   readonly repoPath?: string;
   readonly scenario?: V02CScenario;
   readonly limits?: Partial<V02CLimits>;
+  readonly roleMaxLaunches?: Readonly<Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>>>;
+  readonly tempWorkspaceParent?: string;
   readonly faults?: V02CFaults;
   readonly clock?: V02CClock;
   readonly signal?: AbortSignal;

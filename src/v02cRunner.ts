@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { parseCases, parseDesign, parseReview, participantHistory, prepareRoles, RoleFailure } from "./v02Roles.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { evaluateCrossModelIndependence } from "./crossModelIndependence.js";
 import { rejectRealRepositoryPath } from "./fixture.js";
@@ -118,6 +119,30 @@ export function createManualV02CClock(startMs: number = Date.now()): V02CManualC
 }
 
 const SYSTEM_CLOCK: V02CClock = { now: () => Date.now() };
+
+function canonicalSafetyPath(input: string): string {
+  let current = path.resolve(input);
+  const missingSuffix: string[] = [];
+  for (let hops = 0; hops < 64; hops += 1) {
+    if (existsSync(current)) {
+      try {
+        return path.join(realpathSync(current), ...missingSuffix);
+      } catch {
+        break;
+      }
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    missingSuffix.unshift(path.basename(current));
+    current = parent;
+  }
+  return path.resolve(input);
+}
+
+function isPathWithin(parentPath: string, childPath: string): boolean {
+  const relative = path.relative(parentPath, childPath);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
 
 function parsePersistedV02CFaults(value: unknown): V02CFaults | null {
   if (!isRecord(value)) return null;
@@ -261,6 +286,9 @@ export function buildV02CConfigSnapshot(params: {
   readonly baselineRef: string;
   readonly scenario: V02CScenario;
   readonly limits: V02CLimits;
+  readonly roleMaxLaunches?: Readonly<Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>>>;
+  readonly tempWorkspaceParent?: string;
+  readonly tempWorkspaceRoot?: string;
   readonly faults: V02CFaults;
 }): Readonly<Record<string, unknown>> {
   return {
@@ -272,9 +300,12 @@ export function buildV02CConfigSnapshot(params: {
     baselineRef: params.baselineRef,
     independencePolicy: params.independencePolicy,
     timeoutMs: params.timeoutMs,
+    ...(params.tempWorkspaceParent !== undefined ? { tempWorkspaceParent: path.resolve(params.tempWorkspaceParent) } : {}),
+    ...(params.tempWorkspaceRoot !== undefined ? { tempWorkspaceRoot: path.resolve(params.tempWorkspaceRoot) } : {}),
     v02c: {
       scenario: params.scenario,
       limits: params.limits,
+      ...(params.roleMaxLaunches !== undefined ? { roleMaxLaunches: params.roleMaxLaunches } : {}),
       faults: params.faults,
     },
     roles: {
@@ -349,6 +380,7 @@ async function runVerificationForScenario(params: {
   readonly transientFailureKind: V02CFaults["environmentFailureKind"] | null;
   readonly verifierCancellationFault: V02CFaults["verifierCancellationFault"] | null;
   readonly onUnconfirmedExit: (reason: string) => void;
+  readonly tempWorkspaceParent?: string;
 }): Promise<PreparedReport> {
   const verifyId = makeId(`verify-v02c-r${String(params.node.round)}`, Date.now());
   const injected = params.transientFailureKind !== null;
@@ -433,6 +465,7 @@ async function runVerificationForScenario(params: {
     signal: params.signal,
     onUnconfirmedExit: params.onUnconfirmedExit,
     simulateVerifierError: injected,
+    ...(params.tempWorkspaceParent !== undefined ? { tempWorkspaceParent: params.tempWorkspaceParent } : {}),
   });
   if (!injected || params.transientFailureKind === "environment_error") {
     return {
@@ -512,6 +545,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   let reportEvidenceBaseDir = evidenceBaseDir;
   let effectiveWorkspaceKey = options.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
   let effectiveTimeoutMs = options.timeoutMs ?? 15_000;
+  let effectiveTempWorkspaceParent =
+    options.tempWorkspaceParent === undefined ? undefined : path.resolve(options.tempWorkspaceParent);
+  let effectiveTempWorkspaceRoot: string | undefined;
   let effectiveIndependencePolicy: IndependencePolicy =
     options.scenario === "strict_independence"
       ? "strict_cross_model"
@@ -626,6 +662,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
     const fallbackUsage: V02CUsageSummary = {
           roleStarts: 0,
           roleStartsByRole: { designer: 0, developer: 0, tester: 0, reviewer: 0, verifier: 0 },
+          roleLaunchLimits: { designer: null, developer: null, tester: null, reviewer: null, verifier: null },
+          remainingRoleLaunches: { designer: null, developer: null, tester: null, reviewer: null, verifier: null },
           developerReworkRounds: 0,
           programmaticVerifications: 0,
           safeRetryAttempts: 0,
@@ -956,6 +994,24 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       }
       effectiveIndependencePolicy = persistedIndependencePolicy;
       effectiveTimeoutMs = persistedTimeout;
+      const persistedWorkspaceParent = existing.configSnapshot["tempWorkspaceParent"];
+      if (persistedWorkspaceParent !== undefined) {
+        if (typeof persistedWorkspaceParent !== "string" || persistedWorkspaceParent.trim().length === 0) {
+          return await resumeConfigConflict("Persisted tempWorkspaceParent is malformed.");
+        }
+        const resolvedWorkspaceParent = path.resolve(persistedWorkspaceParent);
+        if (effectiveTempWorkspaceParent !== undefined && effectiveTempWorkspaceParent !== resolvedWorkspaceParent) {
+          return await resumeConfigConflict("Resume tempWorkspaceParent conflicts with the persisted task workspace snapshot.");
+        }
+        effectiveTempWorkspaceParent = resolvedWorkspaceParent;
+      }
+      const persistedTempWorkspaceRoot = existing.configSnapshot["tempWorkspaceRoot"];
+      if (persistedTempWorkspaceRoot !== undefined) {
+        if (typeof persistedTempWorkspaceRoot !== "string" || persistedTempWorkspaceRoot.trim().length === 0) {
+          return await resumeConfigConflict("Persisted tempWorkspaceRoot is malformed.");
+        }
+        effectiveTempWorkspaceRoot = path.resolve(persistedTempWorkspaceRoot);
+      }
       effectiveWorkspaceKey = existing.workspaceKey;
       const persistedFaults = parsePersistedV02CFaults(rawV02c["faults"] ?? {});
       if (persistedFaults === null) {
@@ -992,6 +1048,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         baselineRef,
         scenario: effectiveScenario,
         limits: profileRes.limits,
+        ...(options.roleMaxLaunches !== undefined ? { roleMaxLaunches: options.roleMaxLaunches } : {}),
+        ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceParent: effectiveTempWorkspaceParent } : {}),
+        ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceRoot: path.resolve(os.tmpdir()) } : {}),
         faults: effectiveFaults,
       });
       const created = orchestrator.createTask({
@@ -1203,6 +1262,26 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             : `Resume refused by recovery audit (${recovery.verdict}).`,
           writeReport: true,
         });
+      }
+      if (effectiveTempWorkspaceParent !== undefined) {
+        const currentTempRoot = canonicalSafetyPath(os.tmpdir());
+        const frozenWorkspaceRoot = canonicalSafetyPath(effectiveTempWorkspaceParent);
+        const rootMatchesOriginalEnvironment = effectiveTempWorkspaceRoot === undefined ||
+          currentTempRoot === canonicalSafetyPath(effectiveTempWorkspaceRoot);
+        const matchesCurrentEnvironment = rootMatchesOriginalEnvironment && isPathWithin(currentTempRoot, frozenWorkspaceRoot);
+        if (!matchesCurrentEnvironment) {
+          const reason = `Persisted temporary workspace ${effectiveTempWorkspaceParent} is outside the current TMPDIR safety boundary ${os.tmpdir()}; historical records remain readable, but resume cannot execute under a changed temporary environment.`;
+          orchestrator.markStopped(activeTaskId, "blocked", reason, "temp_workspace_environment_changed");
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "temp_workspace_environment_changed",
+            stopReason: reason,
+            orchestratorDecision: "Temporary workspace environment changed; blocked before any role or verifier dispatch.",
+            writeReport: true,
+            preserveTaskReportPointer: true,
+          });
+        }
       }
     }
 
@@ -1746,7 +1825,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const developerSessionId = runtime ? attempt.attemptId : makeId(`sess-dev-v02c-r${String(node.round)}`, clock.now());
           const devDirAbs = path.join(reportEvidenceBaseDir, devRunId);
           await mkdir(devDirAbs, { recursive: true });
-          const fixture = await createDeliveryRecordsFixture();
+          const fixture = await createDeliveryRecordsFixture(effectiveTempWorkspaceParent);
           let diffText = ""; let diffSha256 = ""; let snapshotSha256 = ""; let candidateDigest = ""; let changedFiles: readonly string[] = []; let unauthorizedPaths: readonly string[] = []; let symlinkViolations: readonly string[] = [];
           try {
             const beforeSnapshot = await captureWorkspaceSnapshot(fixture.rootDir);
@@ -1765,7 +1844,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             if (runtime && (forbiddenCandidateMarkers(diffText).length || unauthorizedPaths.length || symlinkViolations.length || changedFiles.length !== 1 ||
                 changedFiles[0] !== DELIVERY_FIXTURE_ALLOWED_FILE || runtime.secrets.some(s => s && diffText.includes(s))))
               throw new RoleFailure("hard_check_violation", "Unsafe or absent developer change.");
-            const replayFixture = await createDeliveryRecordsFixture();
+            const replayFixture = await createDeliveryRecordsFixture(effectiveTempWorkspaceParent);
             try {
               const remainingForReplay =
                 plannedMs !== null
@@ -1880,6 +1959,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const prepared = await runVerificationForScenario({
             taskId: activeTaskId, candidate, evidenceDir: reportEvidenceBaseDir, node, attempt, planArtifacts, requirementDigest: req.requirementDigest, baselineRef: taskBefore.baselineRef, criteriaIds: req.acceptanceCriteria.map((item) => item.id.trim()), timeoutMs: remaining, signal: executionAbort.signal, transientFailureKind: injected ? (effectiveFaults.environmentFailureKind ?? "environment_error") : null,
             verifierCancellationFault: effectiveFaults.verifierCancellationFault ?? null,
+            ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceParent: effectiveTempWorkspaceParent } : {}),
             onUnconfirmedExit: (reason) => {
               pendingUnconfirmedVerifierReason = reason;
               unconfirmedExitOccurred = true;

@@ -6,6 +6,11 @@ import path from "node:path";
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { executeProcess } from "./processExecutor.js";
 import { redactText, sanitizeThrownError } from "./redaction.js";
+import { RoleConfigService } from "./roleConfigService.js";
+import { RoleConfigStore } from "./roleConfigStore.js";
+import { RoleConfigError } from "./roleConfigTypes.js";
+import { SqliteStateStore } from "./stateStore.js";
+import { WorkbenchTaskError, WorkbenchTaskService } from "./workbenchTaskService.js";
 
 export interface GitChangedEntry {
   readonly path: string;
@@ -570,7 +575,7 @@ export class WorkbenchStore {
     dbPath = dbPath === ":memory:" ? dbPath : path.resolve(dbPath);
     if (dbPath !== ":memory:") mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=3000;");
+    this.db.exec("PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;");
     this.db.exec(`CREATE TABLE IF NOT EXISTS workbench_projects (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, canonical_path TEXT NOT NULL UNIQUE,
       schema_version INTEGER NOT NULL, config_version INTEGER NOT NULL, payload_json TEXT NOT NULL,
@@ -967,6 +972,7 @@ interface ServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly dbPath?: string;
+  readonly evidenceBaseDir?: string;
   readonly webDistDir?: string;
   readonly quiet?: boolean;
 }
@@ -977,6 +983,7 @@ export interface WorkbenchServerHandle {
   readonly port: number;
   readonly url: string;
   readonly store: WorkbenchStore;
+  readonly tasks: WorkbenchTaskService;
   close(): Promise<void>;
 }
 
@@ -1067,6 +1074,23 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
   const dbPath = path.resolve(options.dbPath ?? path.join(process.cwd(), ".soloforge", "workbench.sqlite"));
   const store = new WorkbenchStore(dbPath);
   const service = new ProjectService(store);
+  const roleConfigStore = new RoleConfigStore(dbPath);
+  const roleConfigService = new RoleConfigService(roleConfigStore, {
+    getProject: (id) => {
+      const project = store.get(id);
+      return project === null ? null : { id: project.id, name: project.name, hardLimits: project.hardLimits };
+    },
+    listProjects: () => store.list().map((project) => ({ id: project.id, name: project.name })),
+  });
+  const stateStore = new SqliteStateStore({ dbPath });
+  const taskService = new WorkbenchTaskService({
+    store,
+    roleConfigService,
+    stateStore,
+    stateDbPath: dbPath,
+    evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
+    inspectProject: (projectPath) => service.inspect(projectPath),
+  });
   const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
   const sessionToken = randomBytes(32).toString("base64url");
   const cookieName = "soloforge_session";
@@ -1121,6 +1145,116 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
             sendJson(res, 200, { project: service.current() });
             return;
           }
+          if (url.pathname === "/api/configuration" && method === "GET") {
+            sendJson(res, 200, roleConfigService.bundle());
+            return;
+          }
+          if (url.pathname === "/api/configuration/connections" && method === "POST") {
+            const body = await readJsonBody(req);
+            sendJson(res, 201, { connection: roleConfigService.createConnection(body) });
+            return;
+          }
+          const connectionMatch = /^\/api\/configuration\/connections\/([a-zA-Z0-9-]+)$/.exec(url.pathname);
+          if (connectionMatch !== null) {
+            const id = connectionMatch[1]!;
+            if (method === "GET") { sendJson(res, 200, { connection: roleConfigService.getConnection(id) }); return; }
+            if (method === "PATCH") {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, roleConfigService.updateConnection(id, body));
+              return;
+            }
+            if (method === "DELETE") {
+              roleConfigService.deleteConnection(id, parseVersionQuery(url));
+              sendJson(res, 200, { removed: true });
+              return;
+            }
+          }
+          if (url.pathname === "/api/configuration/templates" && method === "POST") {
+            const body = await readJsonBody(req);
+            sendJson(res, 201, { template: roleConfigService.createTemplate(body) });
+            return;
+          }
+          const templateRoleMatch = /^\/api\/configuration\/templates\/([a-zA-Z0-9-]+)\/roles\/([a-z]+)$/.exec(url.pathname);
+          if (templateRoleMatch !== null && method === "PATCH") {
+            const body = await readJsonBody(req);
+            sendJson(res, 200, { template: roleConfigService.updateTemplateRole(templateRoleMatch[1]!, templateRoleMatch[2]!, body) });
+            return;
+          }
+          const templateMatch = /^\/api\/configuration\/templates\/([a-zA-Z0-9-]+)$/.exec(url.pathname);
+          if (templateMatch !== null) {
+            const id = templateMatch[1]!;
+            if (method === "GET") { sendJson(res, 200, { template: roleConfigService.getTemplate(id) }); return; }
+            if (method === "PATCH") {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, { template: roleConfigService.updateTemplate(id, body) });
+              return;
+            }
+            if (method === "DELETE") {
+              roleConfigService.deleteTemplate(id, parseVersionQuery(url));
+              sendJson(res, 200, { removed: true });
+              return;
+            }
+          }
+          if (url.pathname === "/api/configuration/resolve" && method === "POST") {
+            const body = await readJsonBody(req);
+            sendJson(res, 200, { resolution: roleConfigService.resolve(body) });
+            return;
+          }
+          if (url.pathname === "/api/configuration/snapshots" && method === "GET") {
+            sendJson(res, 200, roleConfigService.listSnapshotsDetailed());
+            return;
+          }
+          if (url.pathname === "/api/configuration/snapshots" && method === "POST") {
+            const body = await readJsonBody(req);
+            sendJson(res, 201, { snapshot: roleConfigService.freezeSnapshot(body) });
+            return;
+          }
+          if (url.pathname === "/api/tasks/preview" && method === "POST") {
+            const body = await readJsonBody(req);
+            sendJson(res, 200, { preview: await taskService.preview(body) });
+            return;
+          }
+          if (url.pathname === "/api/tasks" && method === "GET") {
+            const idempotencyKey = url.searchParams.get("idempotencyKey");
+            if (idempotencyKey !== null) {
+              const task = taskService.findByIdempotencyKey(idempotencyKey);
+              if (task === null) throw new WorkbenchTaskError(404, "task_not_found", "未找到该幂等键对应的任务。");
+              sendJson(res, 200, { task });
+              return;
+            }
+            sendJson(res, 200, { tasks: taskService.list() });
+            return;
+          }
+          if (url.pathname === "/api/tasks" && method === "POST") {
+            const header = req.headers["idempotency-key"];
+            if (typeof header !== "string") {
+              throw new WorkbenchTaskError(400, "idempotency_key_required", "创建任务必须提供 Idempotency-Key 请求头。");
+            }
+            const body = await readJsonBody(req);
+            const result = await taskService.create(body, header);
+            sendJson(res, result.created ? 201 : 200, result);
+            return;
+          }
+          const taskMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
+          if (taskMatch !== null && method === "GET") {
+            sendJson(res, 200, { task: taskService.get(taskMatch[1]!) });
+            return;
+          }
+          const snapshotMatch = /^\/api\/configuration\/snapshots\/([a-zA-Z0-9-]+)$/.exec(url.pathname);
+          if (snapshotMatch !== null && method === "GET") {
+            sendJson(res, 200, { snapshot: roleConfigService.getSnapshot(snapshotMatch[1]!) });
+            return;
+          }
+          const projectRoleConfigMatch = /^\/api\/projects\/([a-zA-Z0-9-]+)\/role-config$/.exec(url.pathname);
+          if (projectRoleConfigMatch !== null) {
+            const projectId = projectRoleConfigMatch[1]!;
+            if (method === "GET") { sendJson(res, 200, { binding: roleConfigService.getProjectBinding(projectId) }); return; }
+            if (method === "PUT" || method === "PATCH") {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, { binding: roleConfigService.saveProjectBinding(projectId, body) });
+              return;
+            }
+          }
           const match = /^\/api\/projects\/([a-zA-Z0-9-]+)(?:\/(select|refresh))?$/.exec(url.pathname);
           if (match !== null) {
             const id = match[1]!;
@@ -1173,7 +1307,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
         res.end(method === "HEAD" ? undefined : asset.bytes);
       } catch (error: unknown) {
         if (res.headersSent) { res.destroy(); return; }
-        if (error instanceof WorkbenchError) {
+        if (error instanceof WorkbenchError || error instanceof RoleConfigError || error instanceof WorkbenchTaskError) {
           sendJson(res, error.statusCode, { error: { code: error.code, message: redactText(error.message), ...(error.details !== undefined ? { details: error.details } : {}) } });
         } else {
           const safe = sanitizeThrownError(error);
@@ -1185,6 +1319,8 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", (error: NodeJS.ErrnoException) => {
+      stateStore.close();
+      roleConfigStore.close();
       store.close();
       reject(error.code === "EADDRINUSE" ? new WorkbenchError(409, "port_in_use", `端口 ${String(requestedPort)} 已被占用，请使用 --port 指定其他端口。`) : error);
     });
@@ -1203,8 +1339,15 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     port: actualPort,
     url,
     store,
+    tasks: taskService,
     close: async () => {
-      await new Promise<void>((resolve) => { server.close(() => resolve()); });
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeIdleConnections();
+      });
+      await taskService.close();
+      stateStore.close();
+      roleConfigStore.close();
       store.close();
     },
   };
