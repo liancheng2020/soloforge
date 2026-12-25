@@ -1395,7 +1395,19 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     tasks: taskService,
     close: async () => {
       await new Promise<void>((resolve) => {
-        server.close(() => resolve());
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(forceTimer);
+          resolve();
+        };
+        const forceTimer = setTimeout(() => {
+          server.closeAllConnections();
+          finish();
+        }, 500);
+        forceTimer.unref();
+        server.close(() => finish());
         server.closeIdleConnections();
       });
       await taskService.close();

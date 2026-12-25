@@ -15,6 +15,19 @@ export type CandidateLifecycleRole =
   | "rejected";
 
 export type EvidenceImpactScope = "final_candidate_critical" | "historical_non_critical";
+export type EvidenceDiagnosticIssueKind = "missing" | "corrupted" | "historical_invalid";
+
+export type DeliveryVerificationStatus = "passed" | "failed" | "not_executed" | "stale" | "missing" | "corrupted";
+
+export type DeliveryReviewStatus =
+  | "approved"
+  | "request_changes"
+  | "blocked"
+  | "insufficient_evidence"
+  | "not_executed"
+  | "stale"
+  | "missing"
+  | "corrupted";
 
 export type ReviewTabKey = "timeline" | "diff" | "acceptance" | "delivery" | "config";
 
@@ -323,9 +336,9 @@ export interface ReviewCriterionEvidenceItem {
   historicalProgrammaticResults: ReviewCriterionProgrammaticCase[];
   verificationLayers: {
     baselineVerification: { recorded: boolean; summary: string };
-    candidateVerification: { executed: boolean; passed: boolean | null; summary: string };
-    cleanCopyReplay: { executed: boolean; passed: boolean | null; summary: string };
-    hardChecks: { executed: boolean; passed: boolean | null; failedIds: string[]; summary: string };
+    candidateVerification: { executed: boolean; stale: boolean; passed: boolean | null; summary: string };
+    cleanCopyReplay: { executed: boolean; stale: boolean; passed: boolean | null; summary: string };
+    hardChecks: { executed: boolean; stale: boolean; passed: boolean | null; failedIds: string[]; summary: string };
   };
   reviewerCurrent: ReviewCriterionReviewerRecord | null;
   reviewerHistorical: ReviewCriterionReviewerRecord[];
@@ -389,6 +402,7 @@ export interface ParsedDiffFile extends ParsedDiffFileSummary {
   hunks: ParsedDiffHunk[];
   truncated: boolean;
   omittedLines: number;
+  omittedHunks: number;
 }
 
 export interface ParsedUnifiedDiff {
@@ -398,6 +412,8 @@ export interface ParsedUnifiedDiff {
   deletions: number;
   truncated: boolean;
   omittedLines: number;
+  omittedHunks: number;
+  omittedFiles: number;
   files: ParsedDiffFile[];
   fileSummaries: ParsedDiffFileSummary[];
   selectedFile: string | null;
@@ -455,6 +471,8 @@ export interface ReviewCandidateDetail {
   currentPlanVersion: string | null;
   verifications: ReviewVerificationRun[];
   hardChecks: ReviewHardCheckResult[];
+  historicalHardChecks: ReviewHardCheckResult[];
+  historicalHardChecksPlanVersion: string | null;
   reviews: ReviewReviewerRun[];
   threeWayGate: {
     programmaticVerification: {
@@ -464,7 +482,7 @@ export interface ReviewCandidateDetail {
       summary: string;
     };
     hardChecks: {
-      status: "passed" | "failed" | "not_run" | "invalid_evidence";
+      status: "passed" | "failed" | "not_run" | "stale" | "invalid_evidence";
       label: string;
       failedIds: string[];
       summary: string;
@@ -490,6 +508,7 @@ export interface ReviewEvidenceDiagnosticItem {
   filePath: string;
   valid: boolean;
   scope: EvidenceImpactScope;
+  issueKind: EvidenceDiagnosticIssueKind;
   affectedScopeLabel: string;
   reason: string;
 }
@@ -502,6 +521,25 @@ export interface ReviewCommitSuggestion {
   eligibleForUse: boolean;
 }
 
+export interface ReviewHistoricalVerificationFallback {
+  planVersion: string | null;
+  passed: boolean | null;
+  totalCases: number;
+  passedCases: number;
+  failedCases: number;
+  cleanReplayVerified: boolean | null;
+  hardChecksPassed: number;
+  hardChecksTotal: number;
+  statusLabel: string;
+}
+
+export interface ReviewHistoricalReviewFallback {
+  planVersion: string | null;
+  verdict: "approve" | "request_changes" | "blocked" | null;
+  summary: string | null;
+  statusLabel: string;
+}
+
 export interface ReviewDeliverySummary {
   currentCandidateId: string | null;
   currentCandidateRound: number | null;
@@ -511,6 +549,7 @@ export interface ReviewDeliverySummary {
   additions: number;
   deletions: number;
   verificationSummary: {
+    status: DeliveryVerificationStatus;
     executed: boolean;
     passed: boolean | null;
     planVersion: string | null;
@@ -518,17 +557,24 @@ export interface ReviewDeliverySummary {
     passedCases: number;
     failedCases: number;
     cleanReplayVerified: boolean | null;
+    hardChecksStatus: "passed" | "failed" | "not_run" | "stale" | "invalid_evidence";
     hardChecksPassed: number;
     hardChecksTotal: number;
+    diagnostic: string | null;
+    historicalFallback: ReviewHistoricalVerificationFallback | null;
   };
   reviewSummary: {
+    status: DeliveryReviewStatus;
     executed: boolean;
     verdict: "approve" | "request_changes" | "blocked" | null;
+    planVersion: string | null;
     reviewerSessionId: string | null;
     freshSessionVerified: boolean | null;
     independencePolicy: string;
     independenceEffectiveLevel: string | null;
     independencePassed: boolean | null;
+    diagnostic: string | null;
+    historicalFallback: ReviewHistoricalReviewFallback | null;
   };
   remainingRisks: string[];
   unmetConditions: string[];
@@ -588,6 +634,8 @@ export interface TaskReviewBundle {
     valid: number;
     invalid: number;
     criticalInvalidCount: number;
+    missingCount: number;
+    corruptedCount: number;
     historicalInvalidCount: number;
     diagnostics: ReviewEvidenceDiagnosticItem[];
     summary: string;
@@ -624,6 +672,7 @@ export interface ControlledEvidenceResponse {
   createdAt: string;
   integrity: {
     valid: boolean;
+    code: string | null;
     exists: boolean;
     symlinkRejected: boolean;
     digestMatches: boolean;

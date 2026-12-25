@@ -34,7 +34,13 @@ const criteriaItems = computed<ReviewCriterionEvidenceItem[]>(() =>
 const latestCurrentReview = computed(() => {
   const cand = selectedCandidate.value;
   if (cand === null) return null;
-  return cand.reviews.filter((r) => r.isCurrentPlan).at(-1) ?? cand.reviews.at(-1) ?? null;
+  return cand.reviews.filter((r) => r.isCurrentPlan).at(-1) ?? null;
+});
+
+const historicalReviews = computed(() => {
+  const cand = selectedCandidate.value;
+  if (cand === null) return [];
+  return cand.reviews.filter((r) => !r.isCurrentPlan);
 });
 
 function statusMeta(status: CriterionReviewStatus): { label: string; prefix: string; tone: string } {
@@ -127,7 +133,9 @@ function hardCheckLabel(id: string): string {
     <section v-if="selectedCandidate" class="two-panel">
       <div class="sub-card">
         <h4>硬性检查明细</h4>
-        <p v-if="selectedCandidate.hardChecks.length === 0" class="muted-small">尚未生成完整的硬性检查结果（需先具备有效封存 Diff 与程序验证报告）。</p>
+        <p v-if="selectedCandidate.hardChecks.length === 0" class="muted-small">
+          {{ selectedCandidate.historicalHardChecks.length > 0 ? '当前测试方案尚未完成硬性检查；以下历史方案结果已过期，不代表当前结论。' : '尚未生成完整的硬性检查结果（需先具备有效封存 Diff 与当前方案程序验证报告）。' }}
+        </p>
         <ul v-else class="check-list">
           <li v-for="hc in selectedCandidate.hardChecks" :key="hc.id" :class="hc.passed ? 'ok' : 'bad'">
             <div class="line-top">
@@ -137,6 +145,20 @@ function hardCheckLabel(id: string): string {
             <p>{{ hc.reason }}</p>
           </li>
         </ul>
+        <details v-if="selectedCandidate.historicalHardChecks.length > 0" class="hist-details">
+          <summary>
+            历史测试方案硬性检查（方案 {{ selectedCandidate.historicalHardChecksPlanVersion ?? '旧方案' }} · 已过期，不替代当前检查）
+          </summary>
+          <ul class="check-list">
+            <li v-for="hc in selectedCandidate.historicalHardChecks" :key="`hist-${hc.id}`" class="stale">
+              <div class="line-top">
+                <strong>{{ hc.passed ? '✓ 历史通过' : '✕ 历史失败' }} {{ hardCheckLabel(hc.id) }}</strong>
+                <code>{{ hc.id }}</code>
+              </div>
+              <p>{{ hc.reason }}</p>
+            </li>
+          </ul>
+        </details>
       </div>
 
       <div class="sub-card">
@@ -148,7 +170,7 @@ function hardCheckLabel(id: string): string {
           </div>
           <template v-else>
             <dl class="kv-grid">
-              <dt>审阅结论</dt><dd><code>{{ latestCurrentReview.verdict }}</code>（{{ latestCurrentReview.isCurrentPlan ? '当前测试方案' : '旧方案已过期' }} · {{ latestCurrentReview.verificationPlanVersion ?? '—' }}）</dd>
+              <dt>审阅结论</dt><dd><code>{{ latestCurrentReview.verdict }}</code>（当前测试方案 · {{ latestCurrentReview.verificationPlanVersion ?? '—' }}）</dd>
               <dt>会话隔离</dt><dd>{{ latestCurrentReview.freshSessionVerified ? '✓ 独立新会话（与 Dev/Tester 会话不同）' : '✕ 未核验独立会话' }}</dd>
               <dt>会话标识</dt><dd><code>{{ latestCurrentReview.reviewerSessionId ?? '—' }}</code></dd>
               <dt>独立性策略 / 实际层级</dt>
@@ -174,7 +196,28 @@ function hardCheckLabel(id: string): string {
             </button>
           </template>
         </template>
-        <p v-else class="muted-small">Reviewer 尚未对该候选执行独立审阅（不得将未执行视为同意）。</p>
+        <p v-else class="muted-small">
+          {{ historicalReviews.length > 0 ? 'Reviewer 尚未在当前测试方案下完成独立审阅（旧方案审阅记录已过期，不得视为当前同意）。' : 'Reviewer 尚未对该候选执行独立审阅（不得将未执行视为同意）。' }}
+        </p>
+        <details v-if="historicalReviews.length > 0" class="hist-details">
+          <summary>历史测试方案审阅记录（{{ historicalReviews.length }} 条 · 已过期）</summary>
+          <ul class="ev-items">
+            <li v-for="hr in historicalReviews" :key="hr.evidenceId" class="stale">
+              <div class="line-top">
+                <strong>结论 <code>{{ hr.verdict ?? '无效' }}</code></strong>
+                <span class="mini-pill muted">旧方案 {{ hr.verificationPlanVersion ?? '—' }}</span>
+              </div>
+              <p>{{ hr.summary ?? hr.validationError ?? '无摘要' }}</p>
+              <button
+                type="button"
+                class="ev-btn"
+                @click="emit('inspectEvidence', { evidenceId: hr.evidenceId, candidateId: selectedCandidate.candidateId, requirementVersion: selectedCandidate.requirementVersion, verificationPlanVersion: hr.verificationPlanVersion })"
+              >
+                查看历史审阅证据 {{ hr.evidenceId }}
+              </button>
+            </li>
+          </ul>
+        </details>
       </div>
     </section>
 
@@ -215,17 +258,17 @@ function hardCheckLabel(id: string): string {
           </div>
           <div class="layer-item" :class="ac.verificationLayers.candidateVerification.passed === true ? 'ok' : ac.verificationLayers.candidateVerification.passed === false ? 'bad' : 'muted'">
             <strong>候选验证</strong>
-            <span>{{ ac.verificationLayers.candidateVerification.passed === true ? '✓ 通过' : ac.verificationLayers.candidateVerification.passed === false ? '✕ 失败' : '○ 缺失/过期' }}</span>
+            <span>{{ ac.verificationLayers.candidateVerification.passed === true ? '✓ 通过' : ac.verificationLayers.candidateVerification.passed === false ? '✕ 失败' : ac.verificationLayers.candidateVerification.stale ? '⊘ 旧方案已过期' : '○ 未执行' }}</span>
             <small>{{ ac.verificationLayers.candidateVerification.summary }}</small>
           </div>
           <div class="layer-item" :class="ac.verificationLayers.cleanCopyReplay.passed === true ? 'ok' : ac.verificationLayers.cleanCopyReplay.passed === false ? 'bad' : 'muted'">
             <strong>干净副本重放</strong>
-            <span>{{ ac.verificationLayers.cleanCopyReplay.passed === true ? '✓ 已验证' : ac.verificationLayers.cleanCopyReplay.passed === false ? '✕ 未通过' : '○ 无当前记录' }}</span>
+            <span>{{ ac.verificationLayers.cleanCopyReplay.passed === true ? '✓ 已验证' : ac.verificationLayers.cleanCopyReplay.passed === false ? '✕ 未通过' : ac.verificationLayers.cleanCopyReplay.stale ? '⊘ 旧方案已过期' : '○ 无当前记录' }}</span>
             <small>{{ ac.verificationLayers.cleanCopyReplay.summary }}</small>
           </div>
           <div class="layer-item" :class="ac.verificationLayers.hardChecks.passed === true ? 'ok' : ac.verificationLayers.hardChecks.passed === false ? 'bad' : 'muted'">
             <strong>硬性检查</strong>
-            <span>{{ ac.verificationLayers.hardChecks.passed === true ? '✓ 通过' : ac.verificationLayers.hardChecks.passed === false ? '✕ 失败' : '○ 未执行' }}</span>
+            <span>{{ ac.verificationLayers.hardChecks.passed === true ? '✓ 通过' : ac.verificationLayers.hardChecks.passed === false ? '✕ 失败' : ac.verificationLayers.hardChecks.stale ? '⊘ 旧方案已过期' : '○ 未执行' }}</span>
             <small>{{ ac.verificationLayers.hardChecks.summary }}</small>
           </div>
         </div>

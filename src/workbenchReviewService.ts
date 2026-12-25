@@ -1,7 +1,3 @@
-import { createHash } from "node:crypto";
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import path from "node:path";
-import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot, isShortModelAlias } from "./crossModelIndependence.js";
 import { parseUnifiedDiff, type ParsedDiffFileSummary, type ParsedUnifiedDiff } from "./diffParser.js";
 import { redactText, redactUnknown } from "./redaction.js";
 import type { SqliteStateStore } from "./stateStore.js";
@@ -18,45 +14,39 @@ import type {
   NodeType,
   OrchestrationEventRecord,
   RequirementVersionRecord,
-  TaskRecord,
 } from "./stateTypes.js";
 import {
-  isIndependencePolicy,
   isRecord,
   isSafeRelativePosixPath,
   type CrossModelIndependenceReport,
-  type IndependencePolicy,
   type NumberedAcceptanceCriterion,
 } from "./types.js";
-import {
-  validateV02BDesignReportContent,
-  validateV02BDeveloperReportContent,
-  validateV02BReviewReportContent,
-  validateV02BSealedTestPlanContent,
-  validateV02BVerificationReportContent,
-  type V02BIndependenceFacts,
-} from "./v02bContracts.js";
 import type {
   V02BMinimalFailureHandoff,
   V02BSealedTestPlan,
   V02BVerificationCaseResult,
-  V02BVerificationReport,
 } from "./v02bVerifier.js";
 import { V02COrchestrator } from "./v02cOrchestrator.js";
 import { inspectV02CHardChecks } from "./v02cPolicies.js";
-import { isV02CFourRoleReport } from "./v02cReport.js";
 import type {
   V02CDecisionRecord,
   V02CDisagreementRecord,
   V02CFailureObservation,
-  V02CFourRoleReport,
   V02CHardCheckResult,
   V02CPlanRevisionRecord,
 } from "./v02cTypes.js";
+import {
+  auditTaskEvidences,
+  createEvidenceValidationContext,
+  getCachedCandidateDiffValidation,
+  validateCandidateDiffEvidence,
+  validateRegisteredEvidence,
+  type EvidenceAuditScope,
+  type EvidenceDiagnosticIssueKind,
+} from "./workbenchEvidenceValidator.js";
 import { WorkbenchTaskError, type WorkbenchTaskService, type WorkbenchTaskView } from "./workbenchTaskService.js";
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]{1,120}$/;
-const MAX_RAW_EVIDENCE_BYTES = 8 * 1024 * 1024;
 const MAX_EVIDENCE_TEXT_CHARS = 120_000;
 
 export type CriterionReviewStatus =
@@ -73,7 +63,18 @@ export type CandidateLifecycleRole =
   | "invalidated"
   | "rejected";
 
-export type EvidenceImpactScope = "final_candidate_critical" | "historical_non_critical";
+export type EvidenceImpactScope = EvidenceAuditScope;
+
+export type DeliveryVerificationStatus = "passed" | "failed" | "not_executed" | "stale" | "missing" | "corrupted";
+export type DeliveryReviewStatus =
+  | "approved"
+  | "request_changes"
+  | "blocked"
+  | "insufficient_evidence"
+  | "not_executed"
+  | "stale"
+  | "missing"
+  | "corrupted";
 
 export interface ReviewTimelineDependency {
   readonly dependsOnNodeId: string;
@@ -255,9 +256,9 @@ export interface ReviewCriterionEvidenceItem {
   readonly historicalProgrammaticResults: readonly ReviewCriterionProgrammaticCase[];
   readonly verificationLayers: {
     readonly baselineVerification: { readonly recorded: boolean; readonly summary: string };
-    readonly candidateVerification: { readonly executed: boolean; readonly passed: boolean | null; readonly summary: string };
-    readonly cleanCopyReplay: { readonly executed: boolean; readonly passed: boolean | null; readonly summary: string };
-    readonly hardChecks: { readonly executed: boolean; readonly passed: boolean | null; readonly failedIds: readonly string[]; readonly summary: string };
+    readonly candidateVerification: { readonly executed: boolean; readonly stale: boolean; readonly passed: boolean | null; readonly summary: string };
+    readonly cleanCopyReplay: { readonly executed: boolean; readonly stale: boolean; readonly passed: boolean | null; readonly summary: string };
+    readonly hardChecks: { readonly executed: boolean; readonly stale: boolean; readonly passed: boolean | null; readonly failedIds: readonly string[]; readonly summary: string };
   };
   readonly reviewerCurrent: ReviewCriterionReviewerRecord | null;
   readonly reviewerHistorical: readonly ReviewCriterionReviewerRecord[];
@@ -328,6 +329,8 @@ export interface ReviewCandidateDetail {
   readonly currentPlanVersion: string | null;
   readonly verifications: readonly ReviewVerificationRun[];
   readonly hardChecks: readonly V02CHardCheckResult[];
+  readonly historicalHardChecks: readonly V02CHardCheckResult[];
+  readonly historicalHardChecksPlanVersion: string | null;
   readonly reviews: readonly ReviewReviewerRun[];
   readonly threeWayGate: {
     readonly programmaticVerification: {
@@ -337,7 +340,7 @@ export interface ReviewCandidateDetail {
       readonly summary: string;
     };
     readonly hardChecks: {
-      readonly status: "passed" | "failed" | "not_run" | "invalid_evidence";
+      readonly status: "passed" | "failed" | "not_run" | "stale" | "invalid_evidence";
       readonly label: string;
       readonly failedIds: readonly string[];
       readonly summary: string;
@@ -363,6 +366,7 @@ export interface ReviewEvidenceDiagnosticItem {
   readonly filePath: string;
   readonly valid: boolean;
   readonly scope: EvidenceImpactScope;
+  readonly issueKind: EvidenceDiagnosticIssueKind;
   readonly affectedScopeLabel: string;
   readonly reason: string;
 }
@@ -375,6 +379,25 @@ export interface ReviewCommitSuggestion {
   readonly eligibleForUse: boolean;
 }
 
+export interface ReviewHistoricalVerificationFallback {
+  readonly planVersion: string | null;
+  readonly passed: boolean | null;
+  readonly totalCases: number;
+  readonly passedCases: number;
+  readonly failedCases: number;
+  readonly cleanReplayVerified: boolean | null;
+  readonly hardChecksPassed: number;
+  readonly hardChecksTotal: number;
+  readonly statusLabel: string;
+}
+
+export interface ReviewHistoricalReviewFallback {
+  readonly planVersion: string | null;
+  readonly verdict: "approve" | "request_changes" | "blocked" | null;
+  readonly summary: string | null;
+  readonly statusLabel: string;
+}
+
 export interface ReviewDeliverySummary {
   readonly currentCandidateId: string | null;
   readonly currentCandidateRound: number | null;
@@ -384,6 +407,7 @@ export interface ReviewDeliverySummary {
   readonly additions: number;
   readonly deletions: number;
   readonly verificationSummary: {
+    readonly status: DeliveryVerificationStatus;
     readonly executed: boolean;
     readonly passed: boolean | null;
     readonly planVersion: string | null;
@@ -391,17 +415,24 @@ export interface ReviewDeliverySummary {
     readonly passedCases: number;
     readonly failedCases: number;
     readonly cleanReplayVerified: boolean | null;
+    readonly hardChecksStatus: "passed" | "failed" | "not_run" | "stale" | "invalid_evidence";
     readonly hardChecksPassed: number;
     readonly hardChecksTotal: number;
+    readonly diagnostic: string | null;
+    readonly historicalFallback: ReviewHistoricalVerificationFallback | null;
   };
   readonly reviewSummary: {
+    readonly status: DeliveryReviewStatus;
     readonly executed: boolean;
     readonly verdict: "approve" | "request_changes" | "blocked" | null;
+    readonly planVersion: string | null;
     readonly reviewerSessionId: string | null;
     readonly freshSessionVerified: boolean | null;
     readonly independencePolicy: string;
     readonly independenceEffectiveLevel: string | null;
     readonly independencePassed: boolean | null;
+    readonly diagnostic: string | null;
+    readonly historicalFallback: ReviewHistoricalReviewFallback | null;
   };
   readonly remainingRisks: readonly string[];
   readonly unmetConditions: readonly string[];
@@ -461,6 +492,8 @@ export interface TaskReviewBundle {
     readonly valid: number;
     readonly invalid: number;
     readonly criticalInvalidCount: number;
+    readonly missingCount: number;
+    readonly corruptedCount: number;
     readonly historicalInvalidCount: number;
     readonly diagnostics: readonly ReviewEvidenceDiagnosticItem[];
     readonly summary: string;
@@ -497,6 +530,7 @@ export interface ControlledEvidenceResponse {
   readonly createdAt: string;
   readonly integrity: {
     readonly valid: boolean;
+    readonly code: string | null;
     readonly exists: boolean;
     readonly symlinkRejected: boolean;
     readonly digestMatches: boolean;
@@ -512,318 +546,11 @@ export interface WorkbenchReviewServiceOptions {
   readonly taskService: WorkbenchTaskService;
 }
 
-interface SafeFileReadResult {
-  readonly ok: boolean;
-  readonly exists: boolean;
-  readonly symlinkRejected: boolean;
-  readonly digestMatches: boolean;
-  readonly tooLarge: boolean;
-  readonly text: string | null;
-  readonly bytes: number;
-  readonly actualSha256: string | null;
-  readonly reason: string;
-}
-
-function sha256Buffer(buf: Buffer): string {
-  return createHash("sha256").update(buf).digest("hex");
-}
-
 function assertSafeId(value: string, field: string): string {
   if (!SAFE_ID_PATTERN.test(value)) {
     throw new WorkbenchTaskError(400, "validation_error", `${field} 格式无效。`);
   }
   return value;
-}
-
-function readSafeEvidenceFile(
-  evidenceBaseDir: string,
-  relPath: string,
-  expectedSha256: string,
-): SafeFileReadResult {
-  if (!isSafeRelativePosixPath(relPath)) {
-    return {
-      ok: false,
-      exists: false,
-      symlinkRejected: false,
-      digestMatches: false,
-      tooLarge: false,
-      text: null,
-      bytes: 0,
-      actualSha256: null,
-      reason: "证据相对路径不安全，已拒绝读取。",
-    };
-  }
-  let baseReal: string;
-  try {
-    const baseStat = lstatSync(evidenceBaseDir);
-    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
-      return {
-        ok: false,
-        exists: false,
-        symlinkRejected: baseStat.isSymbolicLink(),
-        digestMatches: false,
-        tooLarge: false,
-        text: null,
-        bytes: 0,
-        actualSha256: null,
-        reason: "任务证据根目录缺失、非目录或为符号链接。",
-      };
-    }
-    baseReal = realpathSync(evidenceBaseDir);
-  } catch {
-    return {
-      ok: false,
-      exists: false,
-      symlinkRejected: false,
-      digestMatches: false,
-      tooLarge: false,
-      text: null,
-      bytes: 0,
-      actualSha256: null,
-      reason: "任务证据根目录不存在或不可访问。",
-    };
-  }
-
-  const segments = relPath.split("/");
-  let current = baseReal;
-  for (let i = 0; i < segments.length; i += 1) {
-    const segment = segments[i]!;
-    current = path.join(current, segment);
-    let stat: ReturnType<typeof lstatSync>;
-    try {
-      stat = lstatSync(current);
-    } catch {
-      return {
-        ok: false,
-        exists: false,
-        symlinkRejected: false,
-        digestMatches: false,
-        tooLarge: false,
-        text: null,
-        bytes: 0,
-        actualSha256: null,
-        reason: `证据文件缺失：${relPath}。`,
-      };
-    }
-    if (stat.isSymbolicLink()) {
-      return {
-        ok: false,
-        exists: true,
-        symlinkRejected: true,
-        digestMatches: false,
-        tooLarge: false,
-        text: null,
-        bytes: 0,
-        actualSha256: null,
-        reason: `证据路径包含符号链接，已拒绝读取：${relPath}。`,
-      };
-    }
-    const isLast = i === segments.length - 1;
-    if (!isLast && !stat.isDirectory()) {
-      return {
-        ok: false,
-        exists: false,
-        symlinkRejected: false,
-        digestMatches: false,
-        tooLarge: false,
-        text: null,
-        bytes: 0,
-        actualSha256: null,
-        reason: `证据中间路径不是目录：${relPath}。`,
-      };
-    }
-    if (isLast) {
-      if (!stat.isFile()) {
-        return {
-          ok: false,
-          exists: true,
-          symlinkRejected: false,
-          digestMatches: false,
-          tooLarge: false,
-          text: null,
-          bytes: 0,
-          actualSha256: null,
-          reason: `证据目标不是常规文件：${relPath}。`,
-        };
-      }
-      if (stat.size > MAX_RAW_EVIDENCE_BYTES) {
-        return {
-          ok: false,
-          exists: true,
-          symlinkRejected: false,
-          digestMatches: false,
-          tooLarge: true,
-          text: null,
-          bytes: stat.size,
-          actualSha256: null,
-          reason: `证据文件超过安全大小上限（${String(stat.size)} > ${String(MAX_RAW_EVIDENCE_BYTES)} 字节）。`,
-        };
-      }
-    }
-  }
-
-  let targetReal: string;
-  try {
-    targetReal = realpathSync(current);
-  } catch {
-    return {
-      ok: false,
-      exists: false,
-      symlinkRejected: false,
-      digestMatches: false,
-      tooLarge: false,
-      text: null,
-      bytes: 0,
-      actualSha256: null,
-      reason: `无法解析证据路径：${relPath}。`,
-    };
-  }
-  const relCheck = path.relative(baseReal, targetReal);
-  if (relCheck === "" || relCheck.startsWith("..") || path.isAbsolute(relCheck)) {
-    return {
-      ok: false,
-      exists: true,
-      symlinkRejected: true,
-      digestMatches: false,
-      tooLarge: false,
-      text: null,
-      bytes: 0,
-      actualSha256: null,
-      reason: `证据路径逃逸出任务证据目录：${relPath}。`,
-    };
-  }
-
-  let buf: Buffer;
-  try {
-    buf = readFileSync(targetReal);
-  } catch {
-    return {
-      ok: false,
-      exists: false,
-      symlinkRejected: false,
-      digestMatches: false,
-      tooLarge: false,
-      text: null,
-      bytes: 0,
-      actualSha256: null,
-      reason: `无法读取证据文件：${relPath}。`,
-    };
-  }
-  const actualSha256 = sha256Buffer(buf);
-  const digestMatches = actualSha256 === expectedSha256;
-  if (!digestMatches) {
-    return {
-      ok: false,
-      exists: true,
-      symlinkRejected: false,
-      digestMatches: false,
-      tooLarge: false,
-      text: null,
-      bytes: buf.length,
-      actualSha256,
-      reason: `证据 SHA-256 校验不一致（期望 ${expectedSha256.slice(0, 12)}…，实际 ${actualSha256.slice(0, 12)}…）。`,
-    };
-  }
-  return {
-    ok: true,
-    exists: true,
-    symlinkRejected: false,
-    digestMatches: true,
-    tooLarge: false,
-    text: buf.toString("utf8"),
-    bytes: buf.length,
-    actualSha256,
-    reason: "ok",
-  };
-}
-
-function parseJsonObject(text: string): Readonly<Record<string, unknown>> | null {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function derivePersistedIndependenceFacts(
-  task: TaskRecord,
-  developerAttempt: ExecutionAttemptRecord | null,
-  reviewerAttempt: ExecutionAttemptRecord | null,
-): { readonly ok: true; readonly policy: IndependencePolicy; readonly facts: V02BIndependenceFacts } | { readonly ok: false; readonly reason: string } {
-  if (developerAttempt === null || reviewerAttempt === null) {
-    return { ok: false, reason: "缺少 Developer 或 Reviewer 的持久化尝试记录。" };
-  }
-  const policy = task.configSnapshot["independencePolicy"];
-  if (!isIndependencePolicy(policy)) {
-    return { ok: false, reason: "任务快照缺少有效的 independencePolicy。" };
-  }
-  const roles = task.configSnapshot["roles"];
-  if (!isRecord(roles)) return { ok: false, reason: "任务快照缺少 roles 绑定。" };
-  const devCfg = roles["developer"];
-  const revCfg = roles["reviewer"];
-  if (!isRecord(devCfg) || !isRecord(revCfg)) {
-    return { ok: false, reason: "任务快照缺少 developer/reviewer 角色配置。" };
-  }
-  const devTool = devCfg["toolKind"];
-  const revTool = revCfg["toolKind"];
-  const devMode = devCfg["executionMode"];
-  const revMode = revCfg["executionMode"];
-  if (
-    typeof devTool !== "string" ||
-    typeof revTool !== "string" ||
-    typeof devMode !== "string" ||
-    typeof revMode !== "string" ||
-    devMode !== developerAttempt.executionMode ||
-    revMode !== reviewerAttempt.executionMode ||
-    devTool !== developerAttempt.executorKind ||
-    revTool !== reviewerAttempt.executorKind
-  ) {
-    return { ok: false, reason: "持久化尝试记录与冻结角色工具/执行模式不一致。" };
-  }
-  const isVerified = (mode: string, attempt: ExecutionAttemptRecord): boolean =>
-    mode === "real_cli" &&
-    attempt.executionMode === "real_cli" &&
-    attempt.modelVerificationStatus === "verified" &&
-    attempt.verifiedUpstreamModel !== null &&
-    attempt.verifiedUpstreamModel.trim().length > 0 &&
-    !isShortModelAlias(attempt.verifiedUpstreamModel);
-  const developerModelVerified = isVerified(devMode, developerAttempt);
-  const reviewerModelVerified = isVerified(revMode, reviewerAttempt);
-  const observed = (verified: boolean, attempt: ExecutionAttemptRecord): string | null => {
-    if (verified && attempt.verifiedUpstreamModel !== null) return attempt.verifiedUpstreamModel.trim();
-    const returned = attempt.returnedModel?.trim() ?? "";
-    return returned.length > 0 ? returned : null;
-  };
-  const devObserved = observed(developerModelVerified, developerAttempt);
-  const revObserved = observed(reviewerModelVerified, reviewerAttempt);
-  let differentModels: boolean | null = null;
-  if (devObserved !== null && revObserved !== null) {
-    const a = devObserved.toLowerCase();
-    const b = revObserved.toLowerCase();
-    if (a === b || isSameModelOrVersionSnapshot(a, b) || isSameModelOrVersionSnapshot(b, a)) {
-      differentModels = false;
-    } else if (!isShortModelAlias(devObserved) && !isShortModelAlias(revObserved)) {
-      differentModels = true;
-    }
-  }
-  const devFamily = devObserved !== null ? detectCanonicalModelFamily(devObserved) : null;
-  const revFamily = revObserved !== null ? detectCanonicalModelFamily(revObserved) : null;
-  const differentModelFamilies =
-    devFamily !== null && revFamily !== null ? devFamily.trim().toLowerCase() !== revFamily.trim().toLowerCase() : null;
-  return {
-    ok: true,
-    policy,
-    facts: {
-      differentTools: devTool !== revTool,
-      differentModels,
-      differentModelFamilies,
-      developerModelVerified,
-      reviewerModelVerified,
-      developerCanonicalFamily: devFamily,
-      reviewerCanonicalFamily: revFamily,
-    },
-  };
 }
 
 function provenanceForAttempt(attempt: ExecutionAttemptRecord): {
@@ -904,9 +631,10 @@ function buildDeterministicCommitSuggestion(params: {
     const body = rawSubject.length > 0 ? rawSubject : "完成本地验证候选改动";
     subjectLine = `${prefix}: ${body}`.slice(0, 72);
   }
-  const changedCount = params.candidate?.changedFiles.length ?? 0;
+  const changedFiles = params.candidate?.changedFiles ?? [];
+  const changedCount = changedFiles.length;
   const fileScope = changedCount > 0
-    ? params.candidate!.changedFiles.slice(0, 5).join(", ") + (changedCount > 5 ? ` 等 ${String(changedCount)} 个文件` : "")
+    ? changedFiles.slice(0, 5).join(", ") + (changedCount > 5 ? ` 等 ${String(changedCount)} 个文件` : "")
     : "尚无封存改动文件";
   const detailLines = [
     subjectLine,
@@ -935,68 +663,23 @@ export class WorkbenchReviewService {
     this.taskService = options.taskService;
   }
 
-  private validatePlanEvidence(
-    task: TaskRecord,
-    ev: EvidenceRecord,
-    evidences: readonly EvidenceRecord[],
-    reqByVersion: ReadonlyMap<number, RequirementVersionRecord>,
-  ): { readonly valid: boolean; readonly plan: V02BSealedTestPlan | null; readonly reason: string } {
-    const read = readSafeEvidenceFile(task.evidenceDir, ev.filePath, ev.contentSha256);
-    if (!read.ok || read.text === null) { return { valid: false, plan: null, reason: read.reason }; }
-    const parsed = parseJsonObject(read.text);
-    if (parsed === null) { return { valid: false, plan: null, reason: "测试方案 JSON 格式损坏。" }; }
-    const req = reqByVersion.get(ev.requirementVersion);
-    const checked = validateV02BSealedTestPlanContent(parsed, {
-      sourceMode: task.configSnapshot["sourceMode"],
-      taskId: task.taskId,
-      requirementVersion: ev.requirementVersion,
-      requirementDigest: req?.requirementDigest ?? null,
-      baselineRef: task.baselineRef,
-      expectedPlanVersion: ev.verificationPlanVersion,
-      ...(req !== undefined && req.acceptanceCriteria.length > 0
-        ? { expectedCriteriaIds: req.acceptanceCriteria.map((item) => item.id) }
-        : {}),
-    });
-    if (!checked.ok || checked.plan === undefined) {
-      return { valid: false, plan: null, reason: checked.ok ? "测试方案结构缺失。" : checked.reason };
-    }
-    const casesEv = evidences.find(
-      (item) =>
-        item.evidenceType === "independent_cases" &&
-        item.requirementVersion === ev.requirementVersion &&
-        item.verificationPlanVersion === checked.plan!.verificationPlanVersion &&
-        item.filePath === checked.plan!.casesScriptPath,
-    );
-    if (casesEv !== undefined) {
-      const casesRead = readSafeEvidenceFile(task.evidenceDir, casesEv.filePath, casesEv.contentSha256);
-      if (!casesRead.ok || casesRead.actualSha256 !== checked.plan.casesSha256) {
-        return {
-          valid: false,
-          plan: null,
-          reason: casesRead.ok ? "独立用例脚本 SHA-256 与封存测试方案不一致。" : casesRead.reason,
-        };
-      }
-    }
-    return { valid: true, plan: checked.plan, reason: "ok" };
-  }
-
   getReview(taskId: string): TaskReviewBundle {
     assertSafeId(taskId, "taskId");
     const task = this.taskService.getTaskRecord(taskId);
     let taskView = this.taskService.get(taskId);
     const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
     const detail = orchestrator.getBaseOrchestrator().getTaskDetail(taskId);
+    if (detail === null) {
+      throw new WorkbenchTaskError(500, "task_detail_unavailable", "任务运行明细不可读取，无法构建审阅视图。");
+    }
     const decisions = this.stateStore.listV02CDecisions(taskId);
     const disagreements = this.stateStore.listV02CDisagreements(taskId);
     const planRevisions = this.stateStore.listV02CPlanRevisions(taskId);
     const failureObservations = this.stateStore.listV02CFailureObservations(taskId);
     const usageEntries = this.stateStore.listV02CUsage(taskId);
 
-    const reqByVersion = new Map<number, RequirementVersionRecord>(
-      detail.requirementVersions.map((item) => [item.version, item]),
-    );
-    const nodeById = new Map<string, ExecutionNodeRecord>(detail.nodes.map((n) => [n.nodeId, n]));
-    const attemptById = new Map<string, ExecutionAttemptRecord>(detail.attempts.map((a) => [a.attemptId, a]));
+    const validationCtx = createEvidenceValidationContext(task, detail, orchestrator, planRevisions);
+    const { reqByVersion, nodeById } = validationCtx;
     const usageMsByAttemptId = new Map<string, number>();
     for (const entry of usageEntries) {
       if (entry.attemptId !== null) {
@@ -1004,7 +687,6 @@ export class WorkbenchReviewService {
       }
     }
 
-    // Sort candidates chronologically by requirement version, round, createdAt
     const allCandidates = [...detail.candidates].sort(
       (a, b) =>
         a.requirementVersion - b.requirementVersion ||
@@ -1017,7 +699,6 @@ export class WorkbenchReviewService {
     );
     const finalCandidate = currentReqCandidates.at(-1) ?? null;
 
-    // Map plan revisions by (requirementVersion, verificationPlanVersion)
     const planRevByKey = new Map<string, V02CPlanRevisionRecord>();
     const latestPlanVersionByReq = new Map<number, string>();
     const sortedPlanRevs = [...planRevisions].sort(
@@ -1028,15 +709,21 @@ export class WorkbenchReviewService {
       latestPlanVersionByReq.set(rev.requirementVersion, rev.verificationPlanVersion);
     }
 
-    // Read & validate all sealed test_plan evidences
-    const planByKey = new Map<string, { readonly evidence: EvidenceRecord; readonly valid: boolean; readonly plan: V02BSealedTestPlan | null; readonly reason: string; readonly revision: number }>();
-    const plansByReq = new Map<number, { readonly evidence: EvidenceRecord; readonly valid: boolean; readonly plan: V02BSealedTestPlan | null; readonly reason: string; readonly revision: number }[]>();
+    const plansByReq = new Map<
+      number,
+      { readonly evidence: EvidenceRecord; readonly valid: boolean; readonly plan: V02BSealedTestPlan | null; readonly reason: string; readonly revision: number }[]
+    >();
+    const planByKey = new Map<
+      string,
+      { readonly evidence: EvidenceRecord; readonly valid: boolean; readonly plan: V02BSealedTestPlan | null; readonly reason: string; readonly revision: number }
+    >();
+
     for (const ev of detail.evidences) {
       if (ev.evidenceType !== "test_plan" || ev.verificationPlanVersion === null) continue;
-      const validated = this.validatePlanEvidence(task, ev, detail.evidences, reqByVersion);
+      const checked = validateRegisteredEvidence(validationCtx, ev);
       const revRec = planRevByKey.get(`${String(ev.requirementVersion)}::${ev.verificationPlanVersion}`);
-      const revision = revRec?.revision ?? validated.plan?.planRevision ?? 1;
-      const entry = { evidence: ev, valid: validated.valid, plan: validated.plan, reason: validated.reason, revision };
+      const revision = revRec?.revision ?? checked.plan?.planRevision ?? (ev.nodeId ? nodeById.get(ev.nodeId)?.round : undefined) ?? 1;
+      const entry = { evidence: ev, valid: checked.valid, plan: checked.plan, reason: checked.reason, revision };
       planByKey.set(`${String(ev.requirementVersion)}::${ev.verificationPlanVersion}`, entry);
       const list = plansByReq.get(ev.requirementVersion) ?? [];
       list.push(entry);
@@ -1045,183 +732,24 @@ export class WorkbenchReviewService {
     for (const list of plansByReq.values()) {
       list.sort((a, b) => a.revision - b.revision || a.evidence.createdAt.localeCompare(b.evidence.createdAt));
       const latest = list.at(-1);
-      if (latest !== undefined && !latestPlanVersionByReq.has(latest.evidence.requirementVersion)) {
-        latestPlanVersionByReq.set(latest.evidence.requirementVersion, latest.evidence.verificationPlanVersion!);
+      if (latest !== undefined && latest.evidence.verificationPlanVersion !== null && !latestPlanVersionByReq.has(latest.evidence.requirementVersion)) {
+        latestPlanVersionByReq.set(latest.evidence.requirementVersion, latest.evidence.verificationPlanVersion);
       }
     }
-    const currentReqLatestPlanVersion = latestPlanVersionByReq.get(task.currentRequirementVersion) ?? null;
-
-    // Check every evidence file on disk with strict symlink + containment + SHA-256 checks
-    const diskCheckByEvidenceId = new Map<string, SafeFileReadResult>();
-    for (const ev of detail.evidences) {
-      diskCheckByEvidenceId.set(ev.evidenceId, readSafeEvidenceFile(task.evidenceDir, ev.filePath, ev.contentSha256));
-    }
-
-    // Identify critical evidence IDs for the final candidate's authorization chain
-    const criticalEvidenceIds = new Set<string>();
-    if (task.collabId !== null) {
-      const collabEv = detail.evidences
-        .filter((ev) => ev.evidenceType === "collab_report" && ev.summary["collabId"] === task.collabId)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.evidenceId.localeCompare(a.evidenceId))[0];
-      if (collabEv !== undefined) criticalEvidenceIds.add(collabEv.evidenceId);
-    }
-    const currentDesignEv = detail.evidences
-      .filter((ev) => ev.evidenceType === "design_report" && ev.requirementVersion === task.currentRequirementVersion)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
-    if (currentDesignEv !== undefined) criticalEvidenceIds.add(currentDesignEv.evidenceId);
-    let designReportError: string | null = null;
-    if (currentDesignEv !== undefined) {
-      const designDisk = diskCheckByEvidenceId.get(currentDesignEv.evidenceId);
-      const currentReqForDesign = reqByVersion.get(task.currentRequirementVersion);
-      if (designDisk === undefined || !designDisk.ok || designDisk.text === null) {
-        designReportError = designDisk?.reason ?? "设计报告证据不可读取。";
-      } else if (currentReqForDesign !== undefined && currentReqForDesign.status === "frozen" && currentReqForDesign.sourceDesignId !== null) {
-        const parsedDesign = parseJsonObject(designDisk.text);
-        if (parsedDesign === null) {
-          designReportError = "设计报告 JSON 格式损坏。";
-        } else {
-          const designCheck = validateV02BDesignReportContent(parsedDesign, {
-            sourceMode: task.configSnapshot["sourceMode"],
-            taskId: task.taskId,
-            requirementVersion: task.currentRequirementVersion,
-            baselineRef: task.baselineRef,
-            rawRequirement: currentReqForDesign.rawRequirement,
-            requirementSummary: currentReqForDesign.frozenRequirementSummary ?? "",
-            acceptanceCriteria: currentReqForDesign.acceptanceCriteria,
-            sourceDesignId: currentReqForDesign.sourceDesignId,
-          });
-          if (!designCheck.ok) {
-            designReportError = `设计报告校验失败：${designCheck.reason}`;
-          }
-        }
-      }
-    }
-    if (currentReqLatestPlanVersion !== null) {
-      for (const ev of detail.evidences) {
-        if (
-          (ev.evidenceType === "test_plan" || ev.evidenceType === "independent_cases") &&
-          ev.requirementVersion === task.currentRequirementVersion &&
-          ev.verificationPlanVersion === currentReqLatestPlanVersion
-        ) {
-          criticalEvidenceIds.add(ev.evidenceId);
-        }
-      }
-    }
-    if (finalCandidate !== null) {
-      for (const ev of detail.evidences) {
-        if (ev.candidateId !== finalCandidate.candidateId) continue;
-        if (ev.evidenceType === "candidate_diff" || ev.evidenceType === "developer_report") {
-          criticalEvidenceIds.add(ev.evidenceId);
-        }
-        if (
-          (ev.evidenceType === "verification_report" || ev.evidenceType === "review_report") &&
-          ev.requirementVersion === task.currentRequirementVersion &&
-          (currentReqLatestPlanVersion === null || ev.verificationPlanVersion === currentReqLatestPlanVersion)
-        ) {
-          criticalEvidenceIds.add(ev.evidenceId);
-        }
-      }
-      // Rework handoff dependency: round > 1 developer report requires previous round's failure verification or reviewer rejection evidence
-      if (finalCandidate.round > 1) {
-        const priorObs = failureObservations
-          .filter((item) => item.requirementVersion === task.currentRequirementVersion && item.developerRound === finalCandidate.round - 1)
-          .at(-1);
-        if (priorObs !== undefined) {
-          const prevFailVer = detail.evidences.find(
-            (ev) =>
-              ev.evidenceType === "verification_report" &&
-              ev.nodeId === priorObs.verificationNodeId &&
-              ev.attemptId === priorObs.verificationAttemptId,
-          );
-          if (prevFailVer !== undefined) criticalEvidenceIds.add(prevFailVer.evidenceId);
-        } else {
-          const rejection = disagreements.find(
-            (item) =>
-              item.requirementVersion === task.currentRequirementVersion &&
-              item.round === finalCandidate.round - 1 &&
-              item.category === "implementation_defect" &&
-              item.nextAction === "rework_developer_if_quota_allows",
-          );
-          if (rejection !== undefined) {
-            const prevRejectRev = detail.evidences.find(
-              (ev) =>
-                ev.evidenceType === "review_report" &&
-                ev.requirementVersion === task.currentRequirementVersion &&
-                ev.attemptId === rejection.attemptId &&
-                ev.nodeId === rejection.nodeId &&
-                ev.candidateId === rejection.candidateId,
-            );
-            if (prevRejectRev !== undefined) criticalEvidenceIds.add(prevRejectRev.evidenceId);
-          }
-        }
-      }
-    }
-
-    // Read and validate persisted collab_report if present
-    let collabReport: V02CFourRoleReport | null = null;
-    let collabReportError: string | null = null;
+    const audit = auditTaskEvidences(validationCtx, {
+      finalCandidate,
+      failureObservations,
+      disagreements,
+    });
+    const currentReqLatestPlanVersion = audit.currentPlanVersion;
+    const { collabReport, collabReportError, designReportError, criticalInvalidCount, historicalInvalidCount } = audit;
     const rawV02cSnapshot = task.configSnapshot["v02c"];
     const persistedV02cScenario = isRecord(rawV02cSnapshot) && typeof rawV02cSnapshot["scenario"] === "string"
       ? rawV02cSnapshot["scenario"]
       : null;
-    if (task.collabId !== null) {
-      const collabEv = detail.evidences
-        .filter((ev) => ev.evidenceType === "collab_report" && ev.summary["collabId"] === task.collabId)
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.evidenceId.localeCompare(a.evidenceId))[0];
-      if (collabEv !== undefined) {
-        const disk = diskCheckByEvidenceId.get(collabEv.evidenceId);
-        if (disk !== undefined && disk.ok && disk.text !== null) {
-          const parsed = parseJsonObject(disk.text);
-          if (parsed !== null && isV02CFourRoleReport(parsed) && parsed.taskId === task.taskId) {
-            if (persistedV02cScenario !== null && parsed.scenario !== persistedV02cScenario) {
-              collabReportError = "汇总报告场景与任务冻结快照不一致。";
-            } else {
-              collabReport = parsed;
-            }
-          } else {
-            collabReportError = "汇总报告结构校验失败或与当前任务不匹配。";
-          }
-        } else {
-          collabReportError = disk?.reason ?? "汇总报告不可读取。";
-        }
-      }
-    }
 
-    // Check if any critical evidence failed strict symlink/containment/digest checks
-    const evidenceDiagnostics: ReviewEvidenceDiagnosticItem[] = [];
-    let validEvidenceCount = 0;
-    let criticalInvalidCount = 0;
-    let historicalInvalidCount = 0;
-    for (const ev of detail.evidences) {
-      const disk = diskCheckByEvidenceId.get(ev.evidenceId);
-      const isCritical = criticalEvidenceIds.has(ev.evidenceId);
-      const supersededByReqUpgrade = !ev.valid && ev.requirementVersion < task.currentRequirementVersion && disk?.ok === true;
-      const ok = (ev.valid || supersededByReqUpgrade) && disk?.ok === true;
-      if (ok) {
-        validEvidenceCount += 1;
-      } else {
-        if (isCritical) criticalInvalidCount += 1;
-        else historicalInvalidCount += 1;
-        const affectedScopeLabel = isCritical
-          ? `当前最终候选必要证据链（${ev.evidenceType}${ev.candidateId !== null ? ` · ${ev.candidateId}` : ""}）`
-          : `历史非必要证据（R${String(ev.requirementVersion)}${ev.candidateId !== null ? ` · ${ev.candidateId}` : ""}${ev.verificationPlanVersion !== null ? ` · ${ev.verificationPlanVersion}` : ""}）`;
-        evidenceDiagnostics.push({
-          evidenceId: ev.evidenceId,
-          evidenceType: ev.evidenceType,
-          requirementVersion: ev.requirementVersion,
-          candidateId: ev.candidateId,
-          verificationPlanVersion: ev.verificationPlanVersion,
-          filePath: ev.filePath,
-          valid: false,
-          scope: isCritical ? "final_candidate_critical" : "historical_non_critical",
-          affectedScopeLabel,
-          reason: redactText(!ev.valid ? "证据记录在数据库中已标记为无效。" : (disk?.reason ?? "证据完整性校验失败。")),
-        });
-      }
-    }
-
-    // Fail-closed override if strict symlink/containment or design/collab report check failed on critical evidence
     if ((criticalInvalidCount > 0 || collabReportError !== null || designReportError !== null) && taskView.result.fixtureDeliveryEligible) {
+      const failure = audit.criticalFailure;
       taskView = {
         ...taskView,
         result: {
@@ -1230,18 +758,17 @@ export class WorkbenchReviewService {
           fixtureStatus: null,
           fixtureDeliveryEligible: false,
           diagnostic: {
-            code: designReportError !== null
+            code: failure?.code ?? (designReportError !== null
               ? "design_report_validation_failed"
               : collabReportError !== null
                 ? "report_validation_failed"
-                : "critical_evidence_integrity_failed",
-            message: designReportError ?? collabReportError ?? "最终候选必要证据缺失、被篡改或包含非法符号链接，已撤销当前有效结论展示。",
+                : "critical_evidence_integrity_failed"),
+            message: failure?.message ?? designReportError ?? collabReportError ?? "最终候选必要证据缺失、被篡改或包含非法符号链接，已撤销当前有效结论展示。",
           },
         },
       };
     }
 
-    // Build candidate details
     const candidateDetails: ReviewCandidateDetail[] = [];
     const candidateReviewRawById = new Map<string, Readonly<Record<string, unknown>> | null>();
 
@@ -1266,9 +793,9 @@ export class WorkbenchReviewService {
         req !== undefined && req.acceptanceCriteria.length > 0
           ? req.acceptanceCriteria
           : (taskView.binding?.fixture.acceptanceCriteria ?? []);
-      const latestPlanForReq = latestPlanVersionByReq.get(candidate.requirementVersion) ?? null;
+      const latestPlanForReq = isCurrentReq ? currentReqLatestPlanVersion : latestPlanVersionByReq.get(candidate.requirementVersion) ?? null;
 
-      // 1. Developer report
+      // 1. Developer report via unified validator
       const devEv = detail.evidences.find(
         (ev) =>
           ev.evidenceType === "developer_report" &&
@@ -1285,94 +812,52 @@ export class WorkbenchReviewService {
       if (devEv === undefined) {
         devDiagnostic = "缺少开发报告证据记录。";
       } else {
-        const disk = diskCheckByEvidenceId.get(devEv.evidenceId);
-        if (disk === undefined || !disk.ok || disk.text === null) {
-          devDiagnostic = disk?.reason ?? "开发报告不可读取。";
+        const devCheck = audit.validationByEvidenceId.get(devEv.evidenceId) ?? validateRegisteredEvidence(validationCtx, devEv);
+        if (devCheck.valid && devCheck.parsedJson !== null) {
+          devIntegrityValid = true;
+          devSessionId = devCheck.developerSessionId;
+          devReceivedHandoff = devCheck.receivedReworkHandoff;
+          devUnauthorizedPaths = Array.isArray(devCheck.parsedJson["unauthorizedPaths"])
+            ? devCheck.parsedJson["unauthorizedPaths"].filter((x): x is string => typeof x === "string")
+            : [];
+          devSymlinkViolations = Array.isArray(devCheck.parsedJson["symlinkViolations"])
+            ? devCheck.parsedJson["symlinkViolations"].filter((x): x is string => typeof x === "string")
+            : [];
         } else {
-          const parsed = parseJsonObject(disk.text);
-          if (parsed === null) {
-            devDiagnostic = "开发报告 JSON 格式损坏。";
-          } else {
-            let expectedHandoff: V02BMinimalFailureHandoff | null = null;
-            let handoffOk = true;
-            try {
-              expectedHandoff = orchestrator.resolveReworkHandoff(taskId, candidate.requirementVersion, candidate.round);
-            } catch {
-              handoffOk = false;
-              devDiagnostic = "返工前置失败证据缺失或已损坏，无法核验开发交接单。";
-            }
-            if (handoffOk && req !== undefined && req.sourceDesignId !== null) {
-              const checked = validateV02BDeveloperReportContent(parsed, {
-                sourceMode: task.configSnapshot["sourceMode"],
-                taskId,
-                requirementVersion: candidate.requirementVersion,
-                round: candidate.round,
-                baselineRef: task.baselineRef,
-                frozenDesignId: req.sourceDesignId,
-                sourceRunId: candidate.sourceRunId,
-                diffPath: candidate.diffPath,
-                diffSha256: candidate.diffSha256,
-                snapshotSha256: candidate.snapshotSha256,
-                changedFiles: candidate.changedFiles,
-                expectedReworkHandoff: expectedHandoff,
-              });
-              if (checked.ok) {
-                devIntegrityValid = true;
-                devSessionId = checked.developerSessionId ?? null;
-                devReceivedHandoff = checked.receivedReworkHandoff ?? null;
-                devUnauthorizedPaths = Array.isArray(parsed["unauthorizedPaths"])
-                  ? parsed["unauthorizedPaths"].filter((x): x is string => typeof x === "string")
-                  : [];
-                devSymlinkViolations = Array.isArray(parsed["symlinkViolations"])
-                  ? parsed["symlinkViolations"].filter((x): x is string => typeof x === "string")
-                  : [];
-              } else {
-                devDiagnostic = checked.reason;
-              }
-            } else if (handoffOk) {
-              devDiagnostic = "需求冻结设计标识缺失，无法校验开发报告。";
-            }
-          }
+          devDiagnostic = devCheck.reason;
         }
       }
 
-      // 2. Sealed candidate diff summary (relative to frozen baseline)
-      const diffEv = detail.evidences.find(
-        (ev) =>
-          ev.evidenceType === "candidate_diff" &&
-          ev.candidateId === candidate.candidateId &&
-          ev.candidateDigest === candidate.candidateDigest &&
-          ev.requirementVersion === candidate.requirementVersion,
-      );
-      const diffDisk = readSafeEvidenceFile(task.evidenceDir, candidate.diffPath, candidate.diffSha256);
-      const diffEvAllowed = diffEv === undefined || ((diffEv.valid || candidate.requirementVersion < task.currentRequirementVersion) && diffEv.contentSha256 === candidate.diffSha256);
-      let diffIntegrityValid = diffDisk.ok && diffDisk.text !== null && diffEvAllowed;
-      let diffDiagnostic: string | null = diffIntegrityValid ? null : (diffDisk.reason || "候选 Diff 校验失败。");
+      // 2. Sealed candidate diff summary via unified candidate_diff validator (requires unique registered evidence)
+      const diffCheck = getCachedCandidateDiffValidation(validationCtx, candidate);
+      const diffIntegrityValid = diffCheck.valid && diffCheck.diffText !== null;
+      const diffDiagnostic: string | null = diffIntegrityValid ? null : diffCheck.reason;
       let diffFiles: readonly ParsedDiffFileSummary[] = [];
       let diffAdditions = 0;
       let diffDeletions = 0;
-      if (diffIntegrityValid && diffDisk.text !== null) {
-        const parsedDiff = parseUnifiedDiff(diffDisk.text, { maxTotalLines: 1, maxLinesPerFile: 1 });
+      if (diffIntegrityValid && diffCheck.diffText !== null) {
+        const parsedDiff = parseUnifiedDiff(diffCheck.diffText, {
+          maxTotalLines: 0,
+          maxLinesPerFile: 0,
+          maxTotalHunks: 0,
+          maxHunksPerFile: 0,
+        });
         diffFiles = parsedDiff.fileSummaries;
         diffAdditions = parsedDiff.additions;
         diffDeletions = parsedDiff.deletions;
-      } else {
-        diffIntegrityValid = false;
       }
 
-      // 3. Verifications for this candidate (strictly scoped by candidateId + candidateDigest + requirementVersion)
+      // 3. Verifications for this candidate via unified validator
       const candidateVerEvs = detail.evidences
         .filter(
           (ev) =>
             ev.evidenceType === "verification_report" &&
             ev.candidateId === candidate.candidateId &&
-            ev.candidateDigest === candidate.candidateDigest &&
             ev.requirementVersion === candidate.requirementVersion,
         )
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.evidenceId.localeCompare(b.evidenceId));
 
       const verifications: ReviewVerificationRun[] = [];
-      const validVerReportByEvId = new Map<string, V02BVerificationReport>();
       for (const verEv of candidateVerEvs) {
         const planKey = verEv.verificationPlanVersion !== null
           ? `${String(verEv.requirementVersion)}::${verEv.verificationPlanVersion}`
@@ -1381,8 +866,8 @@ export class WorkbenchReviewService {
         const planRevision = planEntry?.revision ?? (planKey !== null ? planRevByKey.get(planKey)?.revision ?? null : null);
         const isCurrentPlan = latestPlanForReq !== null && verEv.verificationPlanVersion === latestPlanForReq;
         const isSupersededPlan = latestPlanForReq !== null && verEv.verificationPlanVersion !== null && verEv.verificationPlanVersion !== latestPlanForReq;
-        const disk = diskCheckByEvidenceId.get(verEv.evidenceId);
-        if (!verEv.valid || disk === undefined || !disk.ok || disk.text === null) {
+        const checked = audit.validationByEvidenceId.get(verEv.evidenceId) ?? validateRegisteredEvidence(validationCtx, verEv);
+        if (!checked.valid || checked.verificationReport === null) {
           verifications.push({
             evidenceId: verEv.evidenceId,
             nodeId: verEv.nodeId,
@@ -1392,7 +877,7 @@ export class WorkbenchReviewService {
             isCurrentPlan,
             isSupersededPlan,
             integrityValid: false,
-            validationError: redactText(disk?.reason ?? "程序验证报告缺失或 SHA-256 不一致。"),
+            validationError: redactText(checked.reason),
             status: null,
             passed: null,
             failureCode: null,
@@ -1410,76 +895,7 @@ export class WorkbenchReviewService {
           });
           continue;
         }
-        const parsed = parseJsonObject(disk.text);
-        if (parsed === null || planEntry === undefined || !planEntry.valid || planEntry.plan === null || verEv.nodeId === null || verEv.attemptId === null) {
-          verifications.push({
-            evidenceId: verEv.evidenceId,
-            nodeId: verEv.nodeId,
-            attemptId: verEv.attemptId,
-            verificationPlanVersion: verEv.verificationPlanVersion,
-            planRevision,
-            isCurrentPlan,
-            isSupersededPlan,
-            integrityValid: false,
-            validationError: redactText(planEntry !== undefined && !planEntry.valid ? `对应测试方案校验失败：${planEntry.reason}` : "验证报告缺少有效 JSON、测试方案或节点尝试绑定。"),
-            status: null,
-            passed: null,
-            failureCode: null,
-            cleanReplayVerified: null,
-            protectedPathsUntouched: null,
-            totalTests: null,
-            passedTests: null,
-            failedTests: null,
-            durationMs: null,
-            summary: null,
-            sanitizedError: null,
-            cases: [],
-            minimalFailureHandoff: null,
-            createdAt: verEv.createdAt,
-          });
-          continue;
-        }
-        const checked = validateV02BVerificationReportContent(parsed, {
-          taskId,
-          candidate,
-          plan: planEntry.plan,
-          expectedReqVersion: candidate.requirementVersion,
-          expectedNodeId: verEv.nodeId,
-          expectedAttemptId: verEv.attemptId,
-          expectedReportPath: verEv.filePath,
-          expectedTestPlanPath: planEntry.evidence.filePath,
-          expectedTestPlanSha256: planEntry.evidence.contentSha256,
-        });
-        if (!checked.ok || checked.report === undefined) {
-          verifications.push({
-            evidenceId: verEv.evidenceId,
-            nodeId: verEv.nodeId,
-            attemptId: verEv.attemptId,
-            verificationPlanVersion: verEv.verificationPlanVersion,
-            planRevision,
-            isCurrentPlan,
-            isSupersededPlan,
-            integrityValid: false,
-            validationError: redactText(checked.ok ? "验证报告结构缺失。" : checked.reason),
-            status: null,
-            passed: null,
-            failureCode: null,
-            cleanReplayVerified: null,
-            protectedPathsUntouched: null,
-            totalTests: null,
-            passedTests: null,
-            failedTests: null,
-            durationMs: null,
-            summary: null,
-            sanitizedError: null,
-            cases: [],
-            minimalFailureHandoff: null,
-            createdAt: verEv.createdAt,
-          });
-          continue;
-        }
-        const report = checked.report;
-        validVerReportByEvId.set(verEv.evidenceId, report);
+        const report = checked.verificationReport;
         verifications.push({
           evidenceId: verEv.evidenceId,
           nodeId: verEv.nodeId,
@@ -1514,29 +930,43 @@ export class WorkbenchReviewService {
         });
       }
 
-      // 4. Hard checks (reusing inspectV02CHardChecks on latest validated verification + intact diff)
+      // 4. Hard checks: STRICTLY bound to current plan; historical plan hard checks stored separately
       const latestCurrentVer = verifications.filter((v) => v.isCurrentPlan).at(-1) ?? null;
-      const latestAnyValidVer = verifications.filter((v) => v.integrityValid).at(-1) ?? null;
-      const hardCheckVer = (latestCurrentVer?.integrityValid ? latestCurrentVer : latestAnyValidVer);
+      const latestHistoricalValidVer = verifications.filter((v) => !v.isCurrentPlan && v.integrityValid).at(-1) ?? null;
       let hardChecks: readonly V02CHardCheckResult[] = [];
-      if (hardCheckVer !== null && diffIntegrityValid && diffDisk.text !== null) {
-        const verReport = validVerReportByEvId.get(hardCheckVer.evidenceId);
-        if (verReport !== undefined) {
-          hardChecks = inspectV02CHardChecks({ candidate, diffText: diffDisk.text, verifierReport: verReport });
+      if (latestCurrentVer !== null && latestCurrentVer.integrityValid && diffIntegrityValid && diffCheck.diffText !== null) {
+        const verChecked = audit.validationByEvidenceId.get(latestCurrentVer.evidenceId);
+        if (verChecked?.verificationReport !== null && verChecked?.verificationReport !== undefined) {
+          hardChecks = inspectV02CHardChecks({
+            candidate,
+            diffText: diffCheck.diffText,
+            verifierReport: verChecked.verificationReport,
+          });
+        }
+      }
+      let historicalHardChecks: readonly V02CHardCheckResult[] = [];
+      let historicalHardChecksPlanVersion: string | null = null;
+      if (latestCurrentVer === null && latestHistoricalValidVer !== null && diffIntegrityValid && diffCheck.diffText !== null) {
+        const histChecked = audit.validationByEvidenceId.get(latestHistoricalValidVer.evidenceId);
+        if (histChecked?.verificationReport !== null && histChecked?.verificationReport !== undefined) {
+          historicalHardChecks = inspectV02CHardChecks({
+            candidate,
+            diffText: diffCheck.diffText,
+            verifierReport: histChecked.verificationReport,
+          });
+          historicalHardChecksPlanVersion = latestHistoricalValidVer.verificationPlanVersion;
         }
       }
 
-      // 5. Reviews for this candidate (strictly scoped by candidateId + candidateDigest + requirementVersion)
+      // 5. Reviews for this candidate via unified validator
       const candidateReviewEvs = detail.evidences
         .filter(
           (ev) =>
             ev.evidenceType === "review_report" &&
             ev.candidateId === candidate.candidateId &&
-            ev.candidateDigest === candidate.candidateDigest &&
             ev.requirementVersion === candidate.requirementVersion,
         )
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.evidenceId.localeCompare(b.evidenceId));
-      const devAttempt = attemptById.get(candidate.attemptId) ?? null;
       const reviews: ReviewReviewerRun[] = [];
       let latestValidCurrentReviewRaw: Readonly<Record<string, unknown>> | null = null;
 
@@ -1548,8 +978,8 @@ export class WorkbenchReviewService {
         const planRevision = planEntry?.revision ?? (planKey !== null ? planRevByKey.get(planKey)?.revision ?? null : null);
         const isCurrentPlan = latestPlanForReq !== null && revEv.verificationPlanVersion === latestPlanForReq;
         const isSupersededPlan = latestPlanForReq !== null && revEv.verificationPlanVersion !== null && revEv.verificationPlanVersion !== latestPlanForReq;
-        const disk = diskCheckByEvidenceId.get(revEv.evidenceId);
-        if (!revEv.valid || disk === undefined || !disk.ok || disk.text === null) {
+        const checked = audit.validationByEvidenceId.get(revEv.evidenceId) ?? validateRegisteredEvidence(validationCtx, revEv);
+        if (!checked.valid || checked.parsedJson === null) {
           reviews.push({
             evidenceId: revEv.evidenceId,
             nodeId: revEv.nodeId,
@@ -1560,7 +990,7 @@ export class WorkbenchReviewService {
             isCurrentPlan,
             isSupersededPlan,
             integrityValid: false,
-            validationError: redactText(disk?.reason ?? "审阅报告缺失或 SHA-256 不一致。"),
+            validationError: redactText(checked.reason),
             status: null,
             verdict: null,
             reviewerClaimedDeliveryEligible: null,
@@ -1572,93 +1002,14 @@ export class WorkbenchReviewService {
             freshSessionVerified: null,
             protectedPathsVerifiedUntouched: null,
             independence: null,
-            persistedIndependenceValid: null,
+            persistedIndependenceValid: false,
             criteriaResults: [],
             risks: [],
             createdAt: revEv.createdAt,
           });
           continue;
         }
-        const parsed = parseJsonObject(disk.text);
-        const revAttempt = revEv.attemptId !== null ? (attemptById.get(revEv.attemptId) ?? null) : null;
-        const matchingVerEv = candidateVerEvs
-          .filter((v) => v.verificationPlanVersion === revEv.verificationPlanVersion)
-          .at(-1);
-        const independenceCheck = derivePersistedIndependenceFacts(task, devAttempt, revAttempt);
-        let reviewValid = false;
-        let validationError: string | null = null;
-        if (
-          parsed === null ||
-          req === undefined ||
-          planEntry === undefined ||
-          !planEntry.valid ||
-          planEntry.plan === null ||
-          revEv.nodeId === null ||
-          revEv.attemptId === null ||
-          matchingVerEv === undefined ||
-          devSessionId === null ||
-          !independenceCheck.ok
-        ) {
-          validationError = !independenceCheck.ok
-            ? independenceCheck.reason
-            : devSessionId === null
-              ? "缺少可校验的开发会话标识，无法完整核验审阅报告独立性。"
-              : "审阅报告缺少有效的测试方案、验证报告或节点尝试绑定。";
-        } else {
-          const checked = validateV02BReviewReportContent(parsed, {
-            sourceMode: task.configSnapshot["sourceMode"],
-            taskId,
-            candidate,
-            frozenReq: req,
-            expectedPlanVersion: planEntry.plan.verificationPlanVersion,
-            expectedNodeId: revEv.nodeId,
-            expectedAttemptId: revEv.attemptId,
-            expectedReportPath: revEv.filePath,
-            expectedVerificationReportPath: matchingVerEv.filePath,
-            expectedDeveloperSessionId: devSessionId,
-            expectedTesterSessionId: planEntry.plan.testerSessionId,
-            expectedIndependencePolicy: independenceCheck.policy,
-            actualIndependenceFacts: independenceCheck.facts,
-            claimedDeliveryEligible: false,
-          });
-          if (checked.ok) {
-            reviewValid = true;
-          } else {
-            validationError = checked.reason;
-          }
-        }
-
-        if (!reviewValid || parsed === null) {
-          reviews.push({
-            evidenceId: revEv.evidenceId,
-            nodeId: revEv.nodeId,
-            attemptId: revEv.attemptId,
-            reviewId: null,
-            verificationPlanVersion: revEv.verificationPlanVersion,
-            planRevision,
-            isCurrentPlan,
-            isSupersededPlan,
-            integrityValid: false,
-            validationError: redactText(validationError ?? "审阅报告结构校验失败。"),
-            status: null,
-            verdict: null,
-            reviewerClaimedDeliveryEligible: null,
-            failureCode: null,
-            summary: null,
-            reviewerSessionId: null,
-            developerSessionId: null,
-            testerSessionId: null,
-            freshSessionVerified: null,
-            protectedPathsVerifiedUntouched: null,
-            independence: null,
-            persistedIndependenceValid: independenceCheck.ok,
-            criteriaResults: [],
-            risks: [],
-            createdAt: revEv.createdAt,
-          });
-          continue;
-        }
-
+        const parsed = checked.parsedJson;
         if (isCurrentPlan) {
           latestValidCurrentReviewRaw = parsed;
         }
@@ -1718,7 +1069,7 @@ export class WorkbenchReviewService {
           freshSessionVerified,
           protectedPathsVerifiedUntouched: typeof parsed["protectedPathsVerifiedUntouched"] === "boolean" ? parsed["protectedPathsVerifiedUntouched"] : null,
           independence,
-          persistedIndependenceValid: independenceCheck.ok,
+          persistedIndependenceValid: true,
           criteriaResults,
           risks: [...new Set(risks)],
           createdAt: revEv.createdAt,
@@ -1726,7 +1077,7 @@ export class WorkbenchReviewService {
       }
       candidateReviewRawById.set(candidate.candidateId, latestValidCurrentReviewRaw);
 
-      // 6. Three-way gate (Programmatic vs Hard Checks vs Reviewer vs Orchestrator Authorization)
+      // 6. Four-way gate (Programmatic vs Hard Checks vs Reviewer vs Orchestrator Authorization)
       const latestCurrentReview = reviews.filter((r) => r.isCurrentPlan).at(-1) ?? null;
       const latestAnyReview = reviews.at(-1) ?? null;
       const latestAnyVer = verifications.at(-1) ?? null;
@@ -1755,6 +1106,13 @@ export class WorkbenchReviewService {
             summary: `计划 ${latestCurrentVer.verificationPlanVersion ?? "-"}：${String(latestCurrentVer.failedTests ?? 0)}/${String(latestCurrentVer.totalTests ?? 0)} 项用例失败。`,
           };
         }
+      } else if (isCurrentFinal && audit.missingFinalVerificationReport) {
+        progGate = {
+          status: "invalid_evidence",
+          label: "验证证据缺失",
+          planVersion: latestPlanForReq,
+          summary: "当前最终候选已完成程序验证或声称可交付，但缺少已登记的 verification_report 必要证据记录。",
+        };
       } else if (latestAnyVer !== null) {
         progGate = {
           status: "stale",
@@ -1775,16 +1133,37 @@ export class WorkbenchReviewService {
       if (!diffIntegrityValid) {
         hardGate = {
           status: "invalid_evidence",
-          label: "Diff 证据损坏",
+          label: "Diff 证据异常",
           failedIds: [],
-          summary: diffDiagnostic ?? "候选封存 Diff 缺失或摘要不一致，无法核验硬性检查。",
+          summary: diffDiagnostic ?? "候选封存 Diff 缺失、未登记或摘要不一致，无法核验硬性检查。",
+        };
+      } else if (latestCurrentVer !== null && !latestCurrentVer.integrityValid) {
+        hardGate = {
+          status: "invalid_evidence",
+          label: "验证证据异常",
+          failedIds: [],
+          summary: latestCurrentVer.validationError ?? "当前方案程序验证报告损坏，无法核验硬性检查。",
+        };
+      } else if (isCurrentFinal && audit.missingFinalVerificationReport) {
+        hardGate = {
+          status: "invalid_evidence",
+          label: "验证证据缺失",
+          failedIds: [],
+          summary: "缺少当前测试方案的 verification_report 必要证据记录，无法完成硬性检查核验。",
+        };
+      } else if (latestCurrentVer === null && latestAnyVer !== null) {
+        hardGate = {
+          status: "stale",
+          label: "仅含旧方案硬性检查（已过期）",
+          failedIds: [],
+          summary: `仅有旧方案 ${latestAnyVer.verificationPlanVersion ?? "-"} 的历史硬性检查；当前方案 ${latestPlanForReq ?? "-"} 尚未完成重测，不得冒充当前通过。`,
         };
       } else if (hardChecks.length === 0) {
         hardGate = {
           status: "not_run",
           label: "尚未完成硬性检查",
           failedIds: [],
-          summary: "需要程序验证与封存 Diff 齐全后才可完成全部硬性检查。",
+          summary: "需要当前测试方案的程序验证与封存 Diff 齐全后才可完成硬性检查。",
         };
       } else {
         const failedHard = hardChecks.filter((item) => !item.passed);
@@ -1843,6 +1222,13 @@ export class WorkbenchReviewService {
             summary: latestCurrentReview.summary ?? "Reviewer 阻断当前候选。",
           };
         }
+      } else if (isCurrentFinal && audit.missingFinalReviewReport) {
+        reviewGate = {
+          status: "invalid_evidence",
+          label: "审阅证据缺失",
+          verdict: null,
+          summary: "当前最终候选已完成独立审阅或声称可交付，但缺少已登记的 review_report 必要证据记录。",
+        };
       } else if (latestAnyReview !== null) {
         reviewGate = {
           status: "stale",
@@ -1864,8 +1250,16 @@ export class WorkbenchReviewService {
       }
 
       let authResult = orchestrator.verifyCandidateAuthorization(taskId, candidate.candidateId);
-      if (isCurrentFinal && authResult.authorized) {
-        if (taskView.bindingIntegrity !== "valid") {
+      if (authResult.authorized) {
+        if (!diffIntegrityValid) {
+          authResult = {
+            ...authResult,
+            authorized: false,
+            failureCode: diffCheck.code ?? "candidate_diff_evidence_missing",
+            reason: diffCheck.reason,
+            matchedEvidenceIds: [],
+          };
+        } else if (isCurrentFinal && taskView.bindingIntegrity !== "valid") {
           authResult = {
             ...authResult,
             authorized: false,
@@ -1873,7 +1267,7 @@ export class WorkbenchReviewService {
             reason: "任务冻结绑定校验失败，编排器已拒绝采信当前授权。",
             matchedEvidenceIds: [],
           };
-        } else if (!taskView.configuration.valid) {
+        } else if (isCurrentFinal && !taskView.configuration.valid) {
           authResult = {
             ...authResult,
             authorized: false,
@@ -1881,18 +1275,18 @@ export class WorkbenchReviewService {
             reason: "冻结配置快照缺失或完整性校验失败，编排器已拒绝采信当前授权。",
             matchedEvidenceIds: [],
           };
-        } else if (!taskView.result.fixtureDeliveryEligible) {
+        } else if (isCurrentFinal && (!taskView.result.fixtureDeliveryEligible || criticalInvalidCount > 0)) {
           authResult = {
             ...authResult,
             authorized: false,
-            failureCode: taskView.result.diagnostic?.code ?? "evidence_integrity_failed",
-            reason: taskView.result.diagnostic?.message ?? "最终候选必要证据或报告完整性校验未通过，授权已撤销。",
+            failureCode: taskView.result.diagnostic?.code ?? audit.criticalFailure?.code ?? "evidence_integrity_failed",
+            reason: taskView.result.diagnostic?.message ?? audit.criticalFailure?.message ?? "最终候选必要证据或报告完整性校验未通过，授权已撤销。",
             matchedEvidenceIds: [],
           };
         }
       }
 
-      // 7. Rework transition (A -> B) using real persisted handoff & file comparison
+      // 7. Rework transition (A -> B)
       let reworkTransition: ReviewCandidateReworkTransition | null = null;
       if (candidate.round > 1) {
         const prevCandidate = allCandidates.find(
@@ -1939,7 +1333,7 @@ export class WorkbenchReviewService {
         }
       }
 
-      // 8. Per-AC acceptance criteria evidence matrix for this candidate
+      // 8. Per-AC acceptance criteria evidence matrix
       const plansForReq = plansByReq.get(candidate.requirementVersion) ?? [];
       const criteriaEvidence = this.buildCriteriaMatrix({
         criteria: reqCriteria,
@@ -1957,7 +1351,8 @@ export class WorkbenchReviewService {
         hasBaselineVerifierEvidence: detail.evidences.some(
           (ev) => ev.evidenceType === "baseline_verifier" && ev.requirementVersion === candidate.requirementVersion,
         ),
-        finalCriticalInvalid: isCurrentFinal && (criticalInvalidCount > 0 || taskView.bindingIntegrity !== "valid" || !taskView.configuration.valid),
+        finalCriticalInvalid: isCurrentFinal && (criticalInvalidCount > 0 || !diffIntegrityValid || taskView.bindingIntegrity !== "valid" || !taskView.configuration.valid),
+        finalCriticalReason: isCurrentFinal ? (audit.criticalFailure?.message ?? (!diffIntegrityValid ? diffDiagnostic : null)) : null,
       });
 
       candidateDetails.push({
@@ -1986,7 +1381,7 @@ export class WorkbenchReviewService {
           receivedReworkHandoff: devReceivedHandoff,
         },
         diffSummary: {
-          evidenceId: diffEv?.evidenceId ?? null,
+          evidenceId: diffCheck.evidence?.evidenceId ?? null,
           integrityValid: diffIntegrityValid,
           diagnostic: diffDiagnostic !== null ? redactText(diffDiagnostic) : null,
           baselineRef: task.baselineRef,
@@ -1999,6 +1394,8 @@ export class WorkbenchReviewService {
         currentPlanVersion: latestPlanForReq,
         verifications,
         hardChecks,
+        historicalHardChecks,
+        historicalHardChecksPlanVersion,
         reviews,
         threeWayGate: {
           programmaticVerification: progGate,
@@ -2011,7 +1408,6 @@ export class WorkbenchReviewService {
       });
     }
 
-    // Fallback AC matrix when no candidates exist yet (e.g. queued/running/design waiting_decision/cancelled early)
     const currentReq = reqByVersion.get(task.currentRequirementVersion);
     const fallbackCriteria: readonly NumberedAcceptanceCriterion[] =
       currentReq !== undefined && currentReq.acceptanceCriteria.length > 0
@@ -2034,9 +1430,10 @@ export class WorkbenchReviewService {
         (ev) => ev.evidenceType === "baseline_verifier" && ev.requirementVersion === task.currentRequirementVersion,
       ),
       finalCriticalInvalid: criticalInvalidCount > 0 || taskView.bindingIntegrity !== "valid" || !taskView.configuration.valid,
+      finalCriticalReason: audit.criticalFailure?.message ?? null,
     });
 
-    // Build execution timeline (nodes, dependencies, attempts, events)
+    // Execution timeline
     const depsByNodeId = new Map<string, NodeDependencyRecord[]>();
     for (const dep of detail.dependencies) {
       const list = depsByNodeId.get(dep.nodeId) ?? [];
@@ -2169,7 +1566,6 @@ export class WorkbenchReviewService {
     const deduplicatedEventCount = detail.events.filter((ev) => ev.processingResult === "deduplicated").length;
     const rejectedEventCount = detail.events.filter((ev) => ev.processingResult.startsWith("rejected_")).length;
 
-    // Final candidate & delivery summary
     const finalCandidateDetail = finalCandidate !== null
       ? (candidateDetails.find((c) => c.candidateId === finalCandidate.candidateId) ?? null)
       : null;
@@ -2183,10 +1579,15 @@ export class WorkbenchReviewService {
       activeBlockers.push(`冻结四角色配置快照异常：${redactText(String(taskView.configuration.diagnostic?.["message"] ?? "快照不可用"))}`);
     }
     if (criticalInvalidCount > 0) {
-      activeBlockers.push(`最终候选必要证据链存在 ${String(criticalInvalidCount)} 项损坏或缺失，已撤销有效授权展示。`);
+      activeBlockers.push(
+        `最终候选必要证据链存在 ${String(audit.missingCount)} 项缺失、${String(audit.corruptedCount)} 项损坏或身份不匹配，已撤销有效授权展示。`,
+      );
     }
     if (collabReportError !== null) {
       activeBlockers.push(`汇总报告校验异常：${redactText(collabReportError)}`);
+    }
+    if (designReportError !== null) {
+      activeBlockers.push(`设计报告校验异常：${redactText(designReportError)}`);
     }
     const pendingDecisions = decisions.filter((d) => d.status === "pending");
     for (const pending of pendingDecisions) {
@@ -2199,11 +1600,18 @@ export class WorkbenchReviewService {
       activeBlockers.push(`当前任务状态为 ${task.status}${task.failureCode !== null ? `（${task.failureCode}）` : ""}：${redactText(task.statusReason ?? "尚未达到本地可交付状态。")}`);
     }
     if (finalCandidateDetail !== null) {
+      if (!finalCandidateDetail.diffSummary.integrityValid) {
+        activeBlockers.push(`候选 Diff 证据校验失败：${finalCandidateDetail.diffSummary.diagnostic ?? "缺少有效的 candidate_diff 登记证据。"}`);
+      }
       if (finalCandidateDetail.threeWayGate.hardChecks.status === "failed") {
         activeBlockers.push(`硬性检查未通过：${finalCandidateDetail.threeWayGate.hardChecks.summary}`);
+      } else if (finalCandidateDetail.threeWayGate.hardChecks.status === "stale") {
+        activeBlockers.push(`硬性检查已过期：${finalCandidateDetail.threeWayGate.hardChecks.summary}`);
       }
       if (finalCandidateDetail.threeWayGate.programmaticVerification.status === "failed") {
         activeBlockers.push(`程序验证未通过：${finalCandidateDetail.threeWayGate.programmaticVerification.summary}`);
+      } else if (finalCandidateDetail.threeWayGate.programmaticVerification.status === "stale") {
+        activeBlockers.push(`程序验证已过期：${finalCandidateDetail.threeWayGate.programmaticVerification.summary}`);
       }
       if (
         finalCandidateDetail.threeWayGate.reviewerJudgment.status !== "approved" &&
@@ -2229,7 +1637,7 @@ export class WorkbenchReviewService {
           fixtureStatus: null,
           fixtureDeliveryEligible: false,
           diagnostic: {
-            code: "candidate_authorization_revoked",
+            code: finalCandidateDetail?.threeWayGate.orchestratorAuthorization.failureCode ?? "candidate_authorization_revoked",
             message: finalCandidateDetail?.threeWayGate.orchestratorAuthorization.reason ?? "最终候选未通过授权复核。",
           },
         },
@@ -2244,7 +1652,7 @@ export class WorkbenchReviewService {
       remainingRisks.push(`存在 ${String(historicalInvalidCount)} 项历史非必要证据异常（不影响当前最终候选授权链，但建议复核原因）。`);
     }
     if (finalCandidateDetail !== null) {
-      const latestRev = finalCandidateDetail.reviews.filter((r) => r.isCurrentPlan).at(-1);
+      const latestRev = finalCandidateDetail.reviews.filter((r) => r.isCurrentPlan && r.integrityValid).at(-1);
       if (latestRev !== undefined) {
         for (const risk of latestRev.risks) remainingRisks.push(risk);
       }
@@ -2256,12 +1664,89 @@ export class WorkbenchReviewService {
       ? []
       : (activeBlockers.length > 0 ? [...new Set(activeBlockers)] : ["当前任务尚未满足本地离线交付条件。"]);
 
-    const finalLatestVer = finalCandidateDetail?.verifications.filter((v) => v.isCurrentPlan && v.integrityValid).at(-1)
-      ?? finalCandidateDetail?.verifications.filter((v) => v.integrityValid).at(-1)
-      ?? null;
-    const finalLatestRev = finalCandidateDetail?.reviews.filter((r) => r.isCurrentPlan && r.integrityValid).at(-1)
-      ?? finalCandidateDetail?.reviews.filter((r) => r.integrityValid).at(-1)
-      ?? null;
+    // P1-4: Current delivery verification & review summary MUST strictly use current-plan valid evidence only.
+    const finalCurrentVerRaw = finalCandidateDetail?.verifications.filter((v) => v.isCurrentPlan).at(-1) ?? null;
+    const finalCurrentVerValid = finalCurrentVerRaw !== null && finalCurrentVerRaw.integrityValid ? finalCurrentVerRaw : null;
+    const finalHistoricalVerValid = finalCandidateDetail?.verifications.filter((v) => !v.isCurrentPlan && v.integrityValid).at(-1) ?? null;
+
+    let deliveryVerStatus: DeliveryVerificationStatus;
+    let deliveryVerDiagnostic: string | null = null;
+    if (finalCurrentVerRaw !== null && !finalCurrentVerRaw.integrityValid) {
+      deliveryVerStatus = "corrupted";
+      deliveryVerDiagnostic = finalCurrentVerRaw.validationError ?? "当前测试方案的验证报告校验失败。";
+    } else if (finalCurrentVerValid !== null) {
+      deliveryVerStatus = finalCurrentVerValid.passed === true ? "passed" : "failed";
+      if (finalCurrentVerValid.passed !== true) {
+        deliveryVerDiagnostic = finalCurrentVerValid.sanitizedError ?? finalCurrentVerValid.summary;
+      }
+    } else if (audit.missingFinalVerificationReport) {
+      deliveryVerStatus = "missing";
+      deliveryVerDiagnostic = "当前最终候选已完成验证或声称可交付，但缺少已登记的 verification_report 必要证据记录。";
+    } else if (finalHistoricalVerValid !== null) {
+      deliveryVerStatus = "stale";
+      deliveryVerDiagnostic = `当前测试方案 ${currentReqLatestPlanVersion ?? "-"} 尚未完成重测；旧方案 ${finalHistoricalVerValid.verificationPlanVersion ?? "-"} 的历史记录已过期，不得冒充当前验证结论。`;
+    } else {
+      deliveryVerStatus = "not_executed";
+      deliveryVerDiagnostic = null;
+    }
+
+    const verificationHistoricalFallback: ReviewHistoricalVerificationFallback | null =
+      finalCurrentVerRaw === null && !audit.missingFinalVerificationReport && finalHistoricalVerValid !== null
+        ? {
+            planVersion: finalHistoricalVerValid.verificationPlanVersion,
+            passed: finalHistoricalVerValid.passed,
+            totalCases: finalHistoricalVerValid.totalTests ?? 0,
+            passedCases: finalHistoricalVerValid.passedTests ?? 0,
+            failedCases: finalHistoricalVerValid.failedTests ?? 0,
+            cleanReplayVerified: finalHistoricalVerValid.cleanReplayVerified,
+            hardChecksPassed: finalCandidateDetail?.historicalHardChecks.filter((item) => item.passed).length ?? 0,
+            hardChecksTotal: finalCandidateDetail?.historicalHardChecks.length ?? 0,
+            statusLabel: "已过期（旧测试方案）",
+          }
+        : null;
+
+    const finalCurrentRevRaw = finalCandidateDetail?.reviews.filter((r) => r.isCurrentPlan).at(-1) ?? null;
+    const finalCurrentRevValid = finalCurrentRevRaw !== null && finalCurrentRevRaw.integrityValid ? finalCurrentRevRaw : null;
+    const finalHistoricalRevValid = finalCandidateDetail?.reviews.filter((r) => !r.isCurrentPlan && r.integrityValid).at(-1) ?? null;
+
+    let deliveryRevStatus: DeliveryReviewStatus;
+    let deliveryRevDiagnostic: string | null = null;
+    if (finalCurrentRevRaw !== null && !finalCurrentRevRaw.integrityValid) {
+      deliveryRevStatus = "corrupted";
+      deliveryRevDiagnostic = finalCurrentRevRaw.validationError ?? "当前测试方案的审阅报告校验失败。";
+    } else if (finalCurrentRevValid !== null) {
+      if (finalCurrentRevValid.verdict === "approve" && finalCurrentRevValid.reviewerClaimedDeliveryEligible === true) {
+        deliveryRevStatus = "approved";
+      } else if (finalCurrentRevValid.verdict === "request_changes") {
+        deliveryRevStatus = "request_changes";
+        deliveryRevDiagnostic = finalCurrentRevValid.summary;
+      } else if (finalCurrentRevValid.criteriaResults.some((c) => c.status === "insufficient_evidence")) {
+        deliveryRevStatus = "insufficient_evidence";
+        deliveryRevDiagnostic = finalCurrentRevValid.summary;
+      } else {
+        deliveryRevStatus = "blocked";
+        deliveryRevDiagnostic = finalCurrentRevValid.summary;
+      }
+    } else if (audit.missingFinalReviewReport) {
+      deliveryRevStatus = "missing";
+      deliveryRevDiagnostic = "当前最终候选已完成审阅或声称可交付，但缺少已登记的 review_report 必要证据记录。";
+    } else if (finalHistoricalRevValid !== null) {
+      deliveryRevStatus = "stale";
+      deliveryRevDiagnostic = `当前测试方案 ${currentReqLatestPlanVersion ?? "-"} 尚未重新审阅；旧方案 ${finalHistoricalRevValid.verificationPlanVersion ?? "-"} 的审阅结论已过期。`;
+    } else {
+      deliveryRevStatus = "not_executed";
+      deliveryRevDiagnostic = null;
+    }
+
+    const reviewHistoricalFallback: ReviewHistoricalReviewFallback | null =
+      finalCurrentRevRaw === null && !audit.missingFinalReviewReport && finalHistoricalRevValid !== null
+        ? {
+            planVersion: finalHistoricalRevValid.verificationPlanVersion,
+            verdict: finalHistoricalRevValid.verdict,
+            summary: finalHistoricalRevValid.summary,
+            statusLabel: "已过期（旧测试方案）",
+          }
+        : null;
 
     const commitSuggestion = buildDeterministicCommitSuggestion({
       title: taskView.binding?.title ?? taskView.title,
@@ -2273,10 +1758,23 @@ export class WorkbenchReviewService {
     });
 
     const v02cSourceMode = typeof task.configSnapshot["sourceMode"] === "string" ? task.configSnapshot["sourceMode"] : "mock";
+    const evidenceDiagnostics: ReviewEvidenceDiagnosticItem[] = audit.diagnostics.map((item) => ({
+      evidenceId: item.evidenceId,
+      evidenceType: item.evidenceType,
+      requirementVersion: item.requirementVersion,
+      candidateId: item.candidateId,
+      verificationPlanVersion: item.verificationPlanVersion,
+      filePath: item.filePath,
+      valid: item.valid,
+      scope: item.scope,
+      issueKind: item.issueKind,
+      affectedScopeLabel: item.affectedScopeLabel,
+      reason: item.reason,
+    }));
     const evidenceSummary = evidenceDiagnostics.length === 0
-      ? `全部 ${String(detail.evidences.length)} 项登记证据通过路径隔离、防符号链接与 SHA-256 完整性校验。`
+      ? `全部 ${String(audit.total)} 项登记证据通过路径隔离、防符号链接、报告身份合同与 SHA-256 完整性校验，且当前生命周期必要证据齐全。`
       : criticalInvalidCount > 0
-        ? `检测到 ${String(criticalInvalidCount)} 项最终候选必要证据异常、${String(historicalInvalidCount)} 项历史非必要证据异常；已撤销当前有效授权展示。`
+        ? `检测到 ${String(audit.missingCount)} 项必要证据缺失、${String(audit.corruptedCount)} 项必要证据损坏/身份异常、${String(historicalInvalidCount)} 项历史非必要证据异常；已撤销当前有效授权展示。`
         : `检测到 ${String(historicalInvalidCount)} 项历史非必要证据异常；当前最终候选必要证据链完整，未误伤最终候选授权。`;
 
     return {
@@ -2327,10 +1825,12 @@ export class WorkbenchReviewService {
       candidates: candidateDetails,
       fallbackCriteriaEvidence,
       evidenceIntegrity: {
-        total: detail.evidences.length,
-        valid: validEvidenceCount,
-        invalid: evidenceDiagnostics.length,
+        total: audit.total,
+        valid: audit.valid,
+        invalid: audit.invalid,
         criticalInvalidCount,
+        missingCount: audit.missingCount,
+        corruptedCount: audit.corruptedCount,
         historicalInvalidCount,
         diagnostics: evidenceDiagnostics,
         summary: evidenceSummary,
@@ -2344,24 +1844,32 @@ export class WorkbenchReviewService {
         additions: finalCandidateDetail?.diffSummary.additions ?? 0,
         deletions: finalCandidateDetail?.diffSummary.deletions ?? 0,
         verificationSummary: {
-          executed: finalLatestVer !== null,
-          passed: finalLatestVer?.passed ?? null,
-          planVersion: finalLatestVer?.verificationPlanVersion ?? currentReqLatestPlanVersion,
-          totalCases: finalLatestVer?.totalTests ?? 0,
-          passedCases: finalLatestVer?.passedTests ?? 0,
-          failedCases: finalLatestVer?.failedTests ?? 0,
-          cleanReplayVerified: finalLatestVer?.cleanReplayVerified ?? null,
+          status: deliveryVerStatus,
+          executed: finalCurrentVerValid !== null,
+          passed: finalCurrentVerValid?.passed ?? null,
+          planVersion: currentReqLatestPlanVersion,
+          totalCases: finalCurrentVerValid?.totalTests ?? 0,
+          passedCases: finalCurrentVerValid?.passedTests ?? 0,
+          failedCases: finalCurrentVerValid?.failedTests ?? 0,
+          cleanReplayVerified: finalCurrentVerValid?.cleanReplayVerified ?? null,
+          hardChecksStatus: finalCandidateDetail?.threeWayGate.hardChecks.status ?? "not_run",
           hardChecksPassed: finalCandidateDetail?.hardChecks.filter((item) => item.passed).length ?? 0,
           hardChecksTotal: finalCandidateDetail?.hardChecks.length ?? 0,
+          diagnostic: deliveryVerDiagnostic,
+          historicalFallback: verificationHistoricalFallback,
         },
         reviewSummary: {
-          executed: finalLatestRev !== null,
-          verdict: finalLatestRev?.verdict ?? null,
-          reviewerSessionId: finalLatestRev?.reviewerSessionId ?? null,
-          freshSessionVerified: finalLatestRev?.freshSessionVerified ?? null,
+          status: deliveryRevStatus,
+          executed: finalCurrentRevValid !== null,
+          verdict: finalCurrentRevValid?.verdict ?? null,
+          planVersion: currentReqLatestPlanVersion,
+          reviewerSessionId: finalCurrentRevValid?.reviewerSessionId ?? null,
+          freshSessionVerified: finalCurrentRevValid?.freshSessionVerified ?? null,
           independencePolicy: taskView.configuration.independencePolicy,
-          independenceEffectiveLevel: finalLatestRev?.independence?.effectiveLevel ?? null,
-          independencePassed: finalLatestRev?.independence?.passed ?? null,
+          independenceEffectiveLevel: finalCurrentRevValid?.independence?.effectiveLevel ?? null,
+          independencePassed: finalCurrentRevValid?.independence?.passed ?? null,
+          diagnostic: deliveryRevDiagnostic,
+          historicalFallback: reviewHistoricalFallback,
         },
         remainingRisks: [...new Set(remainingRisks)],
         unmetConditions,
@@ -2390,9 +1898,11 @@ export class WorkbenchReviewService {
     readonly reviews: readonly ReviewReviewerRun[];
     readonly hasBaselineVerifierEvidence: boolean;
     readonly finalCriticalInvalid: boolean;
+    readonly finalCriticalReason: string | null;
   }): readonly ReviewCriterionEvidenceItem[] {
-    const { criteria, requirementVersion, candidate, lifecycleRole, plansForReq, latestPlanForReq, planRevByKey, verifications, hardChecks, hardGate, reviews, finalCriticalInvalid } = params;
+    const { criteria, requirementVersion, candidate, lifecycleRole, plansForReq, latestPlanForReq, planRevByKey, verifications, hardChecks, hardGate, reviews, finalCriticalInvalid, finalCriticalReason } = params;
     const latestCurrentVer = verifications.filter((v) => v.isCurrentPlan).at(-1) ?? null;
+    const latestHistoricalValidVer = verifications.filter((v) => !v.isCurrentPlan && v.integrityValid).at(-1) ?? null;
     const latestCurrentRev = reviews.filter((r) => r.isCurrentPlan).at(-1) ?? null;
     const isHistoricalCandidate = lifecycleRole !== "current_final";
 
@@ -2484,14 +1994,23 @@ export class WorkbenchReviewService {
       let status: CriterionReviewStatus;
       let statusReason: string;
       if (candidate === null) {
-        status = "not_executed";
-        statusReason = "尚无封存候选与程序验证记录，不得视为通过。";
+        if (finalCriticalInvalid) {
+          status = "invalidated";
+          statusReason = finalCriticalReason !== null
+            ? `当前任务必要证据缺失或校验失败，验收结论不可采信：${finalCriticalReason}`
+            : "当前任务必要证据缺失或校验失败，验收结论不可采信。";
+        } else {
+          status = "not_executed";
+          statusReason = "尚无封存候选与程序验证记录，不得视为通过。";
+        }
       } else if (lifecycleRole === "invalidated") {
         status = "invalidated";
         statusReason = "该候选属于旧需求版本或已失效，所有历史验收结论均已作废。";
       } else if (finalCriticalInvalid) {
         status = "invalidated";
-        statusReason = "当前最终候选必要证据、配置快照或任务绑定校验失败，该验收项结论不可采信。";
+        statusReason = finalCriticalReason !== null
+          ? `当前最终候选必要证据缺失或校验失败，该验收项结论不可采信：${finalCriticalReason}`
+          : "当前最终候选必要证据、配置快照或任务绑定校验失败，该验收项结论不可采信。";
       } else if (latestCurrentVer !== null && !latestCurrentVer.integrityValid) {
         status = "invalidated";
         statusReason = `当前测试方案下的验证证据校验失败：${latestCurrentVer.validationError ?? "证据损坏"}`;
@@ -2542,11 +2061,16 @@ export class WorkbenchReviewService {
       const provenance: string[] = [];
       if (testerCases.length > 0) provenance.push(`Tester 独立用例 (${String(testerCases.filter((c) => c.isCurrentPlan).length)} 项当前 / ${String(testerCases.length)} 项总计)`);
       if (currentProgrammaticResults.length > 0) provenance.push(`程序验证 (${latestPlanForReq ?? "-"})`);
-      else if (historicalProgrammaticResults.length > 0) provenance.push("仅历史方案程序验证");
+      else if (historicalProgrammaticResults.length > 0) provenance.push("仅历史方案程序验证（已过期）");
       if (hardChecks.length > 0) provenance.push(`硬性检查 (${String(hardChecks.filter((h) => h.passed).length)}/${String(hardChecks.length)})`);
+      else if (hardGate.status === "stale") provenance.push("硬性检查（旧方案已过期）");
       if (reviewerCurrent !== null) provenance.push(`Reviewer 独立审阅 (${reviewerCurrent.verificationPlanVersion ?? "-"})`);
-      else if (reviewerHistorical.length > 0) provenance.push("仅历史方案审阅");
+      else if (reviewerHistorical.length > 0) provenance.push("仅历史方案审阅（已过期）");
       if (provenance.length === 0) provenance.push("尚无实测或审阅记录");
+
+      const candidateVerStale = currentProgrammaticResults.length === 0 && historicalProgrammaticResults.length > 0;
+      const cleanReplayStale = latestCurrentVer === null && latestHistoricalValidVer !== null;
+      const hardChecksStale = hardGate.status === "stale";
 
       return {
         id: acId,
@@ -2570,25 +2094,28 @@ export class WorkbenchReviewService {
               : `未记录独立 baseline_verifier 报告（仅冻结基线摘要 ${params.baselineRef.slice(0, 12)}，不伪造基线通过）。`,
           },
           candidateVerification: {
-            executed: currentProgrammaticResults.length > 0 || historicalProgrammaticResults.length > 0,
-            passed: currentProgrammaticResults.length > 0
-              ? currentCasesPass
-              : (historicalProgrammaticResults.length > 0 ? historicalProgrammaticResults.every((c) => c.passed) : null),
+            executed: currentProgrammaticResults.length > 0,
+            stale: candidateVerStale,
+            passed: currentProgrammaticResults.length > 0 ? currentCasesPass : null,
             summary: currentProgrammaticResults.length > 0
               ? `当前方案 ${latestPlanForReq ?? "-"} 执行 ${String(currentProgrammaticResults.length)} 项用例，通过 ${String(currentProgrammaticResults.filter((c) => c.passed).length)} 项。`
-              : historicalProgrammaticResults.length > 0
-                ? `仅有旧方案验证记录（${String(historicalProgrammaticResults.length)} 项），当前方案尚未执行。`
+              : candidateVerStale
+                ? `仅有旧方案验证记录（${String(historicalProgrammaticResults.length)} 项已过期），当前方案 ${latestPlanForReq ?? "-"} 尚未重测。`
                 : "当前候选尚无程序验证记录。",
           },
           cleanCopyReplay: {
             executed: latestCurrentVer?.integrityValid === true,
+            stale: cleanReplayStale,
             passed: latestCurrentVer?.integrityValid === true ? latestCurrentVer.cleanReplayVerified : null,
             summary: latestCurrentVer?.integrityValid === true
               ? (latestCurrentVer.cleanReplayVerified ? "干净副本应用补丁重放已验证通过。" : "干净副本重放未通过。")
-              : "尚无当前方案干净副本重放记录。",
+              : cleanReplayStale
+                ? `旧方案 ${latestHistoricalValidVer?.verificationPlanVersion ?? "-"} 的干净副本重放已过期；当前方案尚未重放验证。`
+                : "尚无当前方案干净副本重放记录。",
           },
           hardChecks: {
             executed: hardChecks.length > 0,
+            stale: hardChecksStale,
             passed: hardChecks.length > 0 ? hardChecks.every((h) => h.passed) : null,
             failedIds: hardChecks.filter((h) => !h.passed).map((h) => h.id),
             summary: hardGate.summary,
@@ -2632,17 +2159,17 @@ export class WorkbenchReviewService {
       fileFilter = options.file;
     }
 
-    const diffEv = this.stateStore.listEvidences(task.taskId).find(
-      (ev) =>
-        ev.evidenceType === "candidate_diff" &&
-        ev.candidateId === candidate.candidateId &&
-        ev.candidateDigest === candidate.candidateDigest &&
-        ev.requirementVersion === candidate.requirementVersion,
+    const reqByVersion = new Map(
+      this.stateStore.listRequirementVersions(task.taskId).map((item) => [item.version, item]),
     );
-    const read = readSafeEvidenceFile(task.evidenceDir, candidate.diffPath, candidate.diffSha256);
-    const evidenceRecordOk = diffEv === undefined || ((diffEv.valid || candidate.requirementVersion < task.currentRequirementVersion) && diffEv.contentSha256 === candidate.diffSha256 && diffEv.filePath === candidate.diffPath);
-    const integrityValid = read.ok && read.text !== null && evidenceRecordOk;
-    if (!integrityValid || read.text === null) {
+    const diffCheck = validateCandidateDiffEvidence(
+      task,
+      candidate,
+      this.stateStore.listEvidences(task.taskId),
+      undefined,
+      reqByVersion,
+    );
+    if (!diffCheck.valid || diffCheck.diffText === null) {
       return {
         taskId: task.taskId,
         candidateId: candidate.candidateId,
@@ -2653,11 +2180,11 @@ export class WorkbenchReviewService {
         baselineRef: task.baselineRef,
         diffBasisNote: `该 Diff 为候选 ${candidate.candidateId} 相对于冻结基线 ${task.baselineRef.slice(0, 12)} 的封存差异。`,
         integrityValid: false,
-        diagnostic: redactText(!evidenceRecordOk ? "数据库中登记的候选 Diff 元数据与候选记录不一致。" : read.reason),
+        diagnostic: redactText(diffCheck.reason),
         diff: null,
       };
     }
-    const parsed = parseUnifiedDiff(read.text, { fileFilter });
+    const parsed = parseUnifiedDiff(diffCheck.diffText, { fileFilter });
     return {
       taskId: task.taskId,
       candidateId: candidate.candidateId,
@@ -2712,9 +2239,16 @@ export class WorkbenchReviewService {
         throw new WorkbenchTaskError(403, "evidence_plan_version_mismatch", "证据所属测试方案版本与请求版本不一致，已拒绝错配引用。");
       }
     }
-    const read = readSafeEvidenceFile(task.evidenceDir, evidence.filePath, evidence.contentSha256);
-    const integrityValid = evidence.valid && read.ok && read.text !== null;
-    if (!integrityValid || read.text === null) {
+
+    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+    const detail = orchestrator.getBaseOrchestrator().getTaskDetail(task.taskId);
+    if (detail === null) {
+      throw new WorkbenchTaskError(500, "task_detail_unavailable", "任务运行明细不可读取，无法校验证据完整性与身份合同。");
+    }
+    const validationCtx = createEvidenceValidationContext(task, detail, orchestrator);
+    const validated = validateRegisteredEvidence(validationCtx, evidence);
+
+    if (!validated.valid || validated.disk.text === null) {
       return {
         taskId: task.taskId,
         evidenceId: evidence.evidenceId,
@@ -2730,10 +2264,11 @@ export class WorkbenchReviewService {
         createdAt: evidence.createdAt,
         integrity: {
           valid: false,
-          exists: read.exists,
-          symlinkRejected: read.symlinkRejected,
-          digestMatches: read.digestMatches,
-          reason: redactText(!evidence.valid ? "数据库记录已标记该证据为无效。" : read.reason),
+          code: validated.code ?? "evidence_validation_failed",
+          exists: validated.disk.exists,
+          symlinkRejected: validated.disk.symlinkRejected,
+          digestMatches: validated.disk.digestMatches,
+          reason: validated.reason,
         },
         contentFormat: "unavailable",
         truncated: false,
@@ -2741,36 +2276,34 @@ export class WorkbenchReviewService {
       };
     }
 
-    if (evidence.filePath.endsWith(".json")) {
-      const parsed = parseJsonObject(read.text);
-      if (parsed !== null) {
-        return {
-          taskId: task.taskId,
-          evidenceId: evidence.evidenceId,
-          evidenceType: evidence.evidenceType,
-          requirementVersion: evidence.requirementVersion,
-          candidateId: evidence.candidateId,
-          candidateDigest: evidence.candidateDigest,
-          verificationPlanVersion: evidence.verificationPlanVersion,
-          nodeId: evidence.nodeId,
-          attemptId: evidence.attemptId,
-          filePath: evidence.filePath,
-          contentSha256: evidence.contentSha256,
-          createdAt: evidence.createdAt,
-          integrity: {
-            valid: true,
-            exists: true,
-            symlinkRejected: false,
-            digestMatches: true,
-            reason: "ok",
-          },
-          contentFormat: "json",
-          truncated: false,
-          content: redactUnknown(parsed),
-        };
-      }
+    if (validated.parsedJson !== null) {
+      return {
+        taskId: task.taskId,
+        evidenceId: evidence.evidenceId,
+        evidenceType: evidence.evidenceType,
+        requirementVersion: evidence.requirementVersion,
+        candidateId: evidence.candidateId,
+        candidateDigest: evidence.candidateDigest,
+        verificationPlanVersion: evidence.verificationPlanVersion,
+        nodeId: evidence.nodeId,
+        attemptId: evidence.attemptId,
+        filePath: evidence.filePath,
+        contentSha256: evidence.contentSha256,
+        createdAt: evidence.createdAt,
+        integrity: {
+          valid: true,
+          code: null,
+          exists: true,
+          symlinkRejected: false,
+          digestMatches: true,
+          reason: validated.supersededByRequirementUpgrade ? "ok（历史需求版本已作废）" : "ok",
+        },
+        contentFormat: "json",
+        truncated: false,
+        content: redactUnknown(validated.parsedJson),
+      };
     }
-    const redactedText = redactText(read.text);
+    const redactedText = redactText(validated.disk.text);
     const truncated = redactedText.length > MAX_EVIDENCE_TEXT_CHARS;
     return {
       taskId: task.taskId,
@@ -2787,10 +2320,11 @@ export class WorkbenchReviewService {
       createdAt: evidence.createdAt,
       integrity: {
         valid: true,
+        code: null,
         exists: true,
         symlinkRejected: false,
         digestMatches: true,
-        reason: "ok",
+        reason: validated.supersededByRequirementUpgrade ? "ok（历史需求版本已作废）" : "ok",
       },
       contentFormat: "text",
       truncated,

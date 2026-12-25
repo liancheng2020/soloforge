@@ -16,7 +16,15 @@ import TaskAcceptanceSection from "./TaskAcceptanceSection.vue";
 import TaskDeliverySummarySection from "./TaskDeliverySummarySection.vue";
 import EvidenceInspectorDrawer from "./EvidenceInspectorDrawer.vue";
 
-const props = defineProps<{ task: TaskView }>();
+const props = defineProps<{
+  task: TaskView;
+  refreshNonce?: number;
+  syncTask?: (taskId: string) => Promise<{ ok: boolean; superseded?: boolean; error?: string }>;
+}>();
+
+const emit = defineEmits<{
+  conflictChange: [payload: { taskId: string; conflicted: boolean }];
+}>();
 
 const VALID_TABS: readonly ReviewTabKey[] = ["timeline", "diff", "acceptance", "delivery", "config"];
 const TAB_ITEMS: readonly { readonly key: ReviewTabKey; readonly label: string }[] = [
@@ -72,14 +80,153 @@ let reviewAbort: AbortController | null = null;
 let diffAbort: AbortController | null = null;
 let evidenceAbort: AbortController | null = null;
 let lastLoadedTaskId: string | null = null;
+let lastNotifiedConflictTaskId: string | null = null;
+let syncingTaskForRetry = false;
 let pendingUrlCandidate: string | null = null;
 let pendingUrlFile: string | null = null;
 
+const hasMatchingReview = computed(
+  () => review.value !== null && review.value.task.taskId === props.task.taskId,
+);
+
+const reviewStateConflict = computed(() => {
+  if (review.value === null) return false;
+  const rt = review.value.task;
+  const pt = props.task;
+  if (rt.taskId !== pt.taskId) return true;
+  const deliveryEligibleMismatch =
+    review.value.deliverySummary.fixtureDeliveryEligible !== rt.result.fixtureDeliveryEligible ||
+    review.value.deliverySummary.fixtureDeliveryEligible !== pt.result.fixtureDeliveryEligible;
+  const criticalInvalidConflict =
+    review.value.evidenceIntegrity.criticalInvalidCount > 0 && pt.result.fixtureDeliveryEligible;
+  return (
+    deliveryEligibleMismatch ||
+    criticalInvalidConflict ||
+    rt.status !== pt.status ||
+    rt.stateVersion !== pt.stateVersion ||
+    rt.updatedAt !== pt.updatedAt ||
+    rt.bindingIntegrity !== pt.bindingIntegrity ||
+    rt.configuration.valid !== pt.configuration.valid ||
+    rt.result.available !== pt.result.available ||
+    rt.result.integrityValid !== pt.result.integrityValid ||
+    rt.result.fixtureStatus !== pt.result.fixtureStatus ||
+    rt.result.fixtureDeliveryEligible !== pt.result.fixtureDeliveryEligible ||
+    (rt.result.diagnostic?.code ?? null) !== (pt.result.diagnostic?.code ?? null) ||
+    (rt.result.diagnostic?.message ?? null) !== (pt.result.diagnostic?.message ?? null) ||
+    rt.evidence.total !== pt.evidence.total ||
+    rt.evidence.valid !== pt.evidence.valid ||
+    rt.evidence.invalid !== pt.evidence.invalid
+  );
+});
+
+const reviewPendingVerification = computed(
+  () => !hasMatchingReview.value && reviewError.value === null && reviewLoading.value,
+);
+const reviewStale = computed(() => reviewError.value !== null || reviewStateConflict.value || reviewPendingVerification.value);
+const canRenderReviewPanels = computed(() => hasMatchingReview.value && !reviewStale.value);
+const freshReview = computed<TaskReviewBundle | null>(() => (canRenderReviewPanels.value ? review.value : null));
+
 const effectiveTask = computed<TaskView>(() => {
-  if (review.value !== null && review.value.task.taskId === props.task.taskId) {
-    return review.value.task;
+  const pt = props.task;
+  const bundle = hasMatchingReview.value ? review.value : null;
+
+  if (reviewStateConflict.value) {
+    const rt = bundle?.task ?? null;
+    const reviewIsNegative =
+      rt !== null &&
+      (!rt.result.fixtureDeliveryEligible ||
+        !rt.result.integrityValid ||
+        rt.bindingIntegrity !== "valid" ||
+        !rt.configuration.valid ||
+        (bundle !== null && (bundle.evidenceIntegrity.criticalInvalidCount > 0 || !bundle.deliverySummary.fixtureDeliveryEligible)));
+    const base = reviewIsNegative && rt !== null ? rt : pt;
+    const bindingIntegrity =
+      pt.bindingIntegrity !== "valid"
+        ? pt.bindingIntegrity
+        : (rt !== null && rt.bindingIntegrity !== "valid" ? rt.bindingIntegrity : base.bindingIntegrity);
+    const configuration = !pt.configuration.valid
+      ? pt.configuration
+      : (rt !== null && !rt.configuration.valid ? rt.configuration : base.configuration);
+    const diagnostic =
+      (reviewIsNegative ? rt?.result.diagnostic : pt.result.diagnostic) ??
+      pt.result.diagnostic ??
+      rt?.result.diagnostic ?? {
+        code: "review_state_conflict",
+        message: "任务列表状态与审阅核验结果不一致，已撤销肯定性交付授权展示；请点击重试同步最新状态。",
+      };
+    const evidence = rt !== null && rt.evidence.invalid > pt.evidence.invalid ? rt.evidence : pt.evidence;
+    return {
+      ...base,
+      bindingIntegrity,
+      configuration,
+      evidence,
+      result: {
+        ...base.result,
+        integrityValid: false,
+        fixtureStatus: null,
+        fixtureDeliveryEligible: false,
+        diagnostic,
+      },
+    };
   }
-  return props.task;
+
+  if (reviewError.value !== null) {
+    if (!pt.result.fixtureDeliveryEligible) {
+      return pt;
+    }
+    return {
+      ...pt,
+      result: {
+        ...pt.result,
+        integrityValid: false,
+        fixtureStatus: null,
+        fixtureDeliveryEligible: false,
+        diagnostic: {
+          code: "review_verification_failed",
+          message: `审阅接口核验失败（${reviewError.value}），在完成必要核验前不得继续展示有效交付授权。`,
+        },
+      },
+    };
+  }
+
+  if (bundle === null) {
+    if (!pt.result.fixtureDeliveryEligible) {
+      return pt;
+    }
+    return {
+      ...pt,
+      result: {
+        ...pt.result,
+        fixtureStatus: null,
+        fixtureDeliveryEligible: false,
+        diagnostic: null,
+      },
+    };
+  }
+
+  if (
+    !pt.result.fixtureDeliveryEligible ||
+    !bundle.task.result.fixtureDeliveryEligible ||
+    !bundle.deliverySummary.fixtureDeliveryEligible ||
+    bundle.evidenceIntegrity.criticalInvalidCount > 0
+  ) {
+    const base = !bundle.task.result.fixtureDeliveryEligible ? bundle.task : pt;
+    return {
+      ...base,
+      result: {
+        ...base.result,
+        integrityValid: false,
+        fixtureStatus: null,
+        fixtureDeliveryEligible: false,
+        diagnostic: base.result.diagnostic ?? {
+          code: "review_authorization_revoked",
+          message: "必要证据或审阅核验未通过，已撤销当前交付授权展示。",
+        },
+      },
+    };
+  }
+
+  return bundle.task;
 });
 
 const historicalSuccess = computed(() => effectiveTask.value.status === "ready_for_delivery" || effectiveTask.value.status === "completed");
@@ -87,6 +234,9 @@ const historicalConclusionInvalid = computed(
   () => historicalSuccess.value && !effectiveTask.value.result.fixtureDeliveryEligible && effectiveTask.value.result.diagnostic !== null,
 );
 const statusMessage = computed(() => {
+  if (reviewPendingVerification.value && props.task.result.fixtureDeliveryEligible) {
+    return "正在加载并核验任务审阅证据，完成核验前不展示肯定性交付授权。";
+  }
   if (effectiveTask.value.result.fixtureStatus === "passed" && effectiveTask.value.result.fixtureDeliveryEligible) {
     return "离线 Mock 固定样例已按 V02-C 编排完成并封存报告；此项只表示离线演练结果，不代表真实项目执行成功或正式交付授权。";
   }
@@ -98,20 +248,24 @@ const statusMessage = computed(() => {
   return effectiveTask.value.statusReason ?? "等待编排器持久化下一次状态更新。";
 });
 const statusClass = computed(() => {
+  if (reviewPendingVerification.value && props.task.result.fixtureDeliveryEligible) return "pending";
   if (effectiveTask.value.result.fixtureDeliveryEligible) return "ok";
   if (historicalConclusionInvalid.value) return "bad";
   if (effectiveTask.value.status === "failed" || effectiveTask.value.status === "blocked" || effectiveTask.value.status === "needs_inspection") return "bad";
-  if (effectiveTask.value.status === "ready_for_delivery" || effectiveTask.value.status === "completed") return "ok";
+  if (effectiveTask.value.status === "ready_for_delivery" || effectiveTask.value.status === "completed") return "pending";
   return "pending";
 });
-const statusTitle = computed(() => historicalConclusionInvalid.value ? `历史状态 · ${statusLabel(effectiveTask.value.status)} · 当前结论无效` : statusLabel(effectiveTask.value.status));
+const statusTitle = computed(() => {
+  if (reviewPendingVerification.value && props.task.result.fixtureDeliveryEligible) return "正在核验审阅状态";
+  return historicalConclusionInvalid.value ? `历史状态 · ${statusLabel(effectiveTask.value.status)} · 当前结论无效` : statusLabel(effectiveTask.value.status);
+});
 const progressPercent = computed(() => {
   const total = effectiveTask.value.progress.totalNodes;
   return total === 0 ? 0 : Math.min(100, Math.round((effectiveTask.value.progress.completedNodes / total) * 100));
 });
 
 const activeCandidate = computed(() => {
-  const bundle = review.value;
+  const bundle = freshReview.value;
   if (bundle === null || bundle.candidates.length === 0) return null;
   if (selectedCandidateId.value !== null) {
     const found = bundle.candidates.find((c) => c.candidateId === selectedCandidateId.value);
@@ -189,6 +343,7 @@ async function fetchReview(taskId: string, silent: boolean): Promise<void> {
       { signal: controller.signal },
     );
     if (disposed || seq !== reviewSeq || props.task.taskId !== taskId) return;
+    const previousCandidate = selectedCandidateId.value;
     review.value = data.review;
     reviewError.value = null;
 
@@ -201,6 +356,9 @@ async function fetchReview(taskId: string, silent: boolean): Promise<void> {
     } else {
       selectedCandidateId.value = data.review.header.defaultCandidateId;
       selectedFile.value = null;
+    }
+    if (previousCandidate !== null && selectedCandidateId.value !== previousCandidate) {
+      closeInspector();
     }
     const targetCand = candidates.find((c) => c.candidateId === selectedCandidateId.value) ?? null;
     const preferredFile = pendingUrlFile ?? selectedFile.value;
@@ -256,6 +414,10 @@ async function fetchCandidateDiff(taskId: string, candidateId: string, file: str
 
 async function inspectEvidence(req: EvidenceInspectRequest): Promise<void> {
   const taskId = props.task.taskId;
+  const expectedCandidateId = req.candidateId ?? null;
+  const expectedReqVersion = req.requirementVersion ?? null;
+  const expectedPlanVersion = req.verificationPlanVersion ?? null;
+  const activeCandidateAtRequest = selectedCandidateId.value;
   const seq = ++evidenceSeq;
   if (evidenceAbort !== null) evidenceAbort.abort();
   const controller = new AbortController();
@@ -266,18 +428,46 @@ async function inspectEvidence(req: EvidenceInspectRequest): Promise<void> {
   inspectorEvidence.value = null;
   try {
     const qs = new URLSearchParams();
-    if (req.candidateId) qs.set("candidateId", req.candidateId);
-    if (req.requirementVersion !== undefined && req.requirementVersion !== null) qs.set("requirementVersion", String(req.requirementVersion));
-    if (req.verificationPlanVersion) qs.set("verificationPlanVersion", req.verificationPlanVersion);
+    if (expectedCandidateId !== null) qs.set("candidateId", expectedCandidateId);
+    if (expectedReqVersion !== null) qs.set("requirementVersion", String(expectedReqVersion));
+    if (expectedPlanVersion !== null) qs.set("verificationPlanVersion", expectedPlanVersion);
     const suffix = qs.toString().length > 0 ? `?${qs.toString()}` : "";
     const data = await apiRequest<{ evidence: ControlledEvidenceResponse }>(
       `/api/tasks/${encodeURIComponent(taskId)}/evidences/${encodeURIComponent(req.evidenceId)}${suffix}`,
       { signal: controller.signal },
     );
-    if (disposed || seq !== evidenceSeq || props.task.taskId !== taskId) return;
+    if (
+      disposed ||
+      seq !== evidenceSeq ||
+      !inspectorOpen.value ||
+      props.task.taskId !== taskId
+    ) {
+      return;
+    }
+    if (expectedCandidateId !== null && selectedCandidateId.value !== expectedCandidateId) {
+      return;
+    }
+    if (
+      expectedCandidateId === null &&
+      activeCandidateAtRequest !== null &&
+      selectedCandidateId.value !== activeCandidateAtRequest
+    ) {
+      return;
+    }
+    if (
+      data.evidence.taskId !== taskId ||
+      (expectedCandidateId !== null && data.evidence.candidateId !== expectedCandidateId) ||
+      (expectedReqVersion !== null && data.evidence.requirementVersion !== expectedReqVersion) ||
+      (expectedPlanVersion !== null && data.evidence.verificationPlanVersion !== expectedPlanVersion)
+    ) {
+      inspectorError.value = "返回的证据绑定与当前选中任务、候选或需求版本不一致，已拒绝展示。";
+      inspectorEvidence.value = null;
+      return;
+    }
     inspectorEvidence.value = data.evidence;
   } catch (err) {
-    if (disposed || seq !== evidenceSeq || isAbortError(err)) return;
+    if (disposed || seq !== evidenceSeq || !inspectorOpen.value || isAbortError(err)) return;
+    if (expectedCandidateId !== null && selectedCandidateId.value !== expectedCandidateId) return;
     inspectorError.value = err instanceof Error && err.message.length > 0 ? err.message : "无法读取该登记证据。";
   } finally {
     if (!disposed && seq === evidenceSeq) {
@@ -287,7 +477,11 @@ async function inspectEvidence(req: EvidenceInspectRequest): Promise<void> {
 }
 
 function closeInspector(): void {
-  if (evidenceAbort !== null) evidenceAbort.abort();
+  evidenceSeq += 1;
+  if (evidenceAbort !== null) {
+    evidenceAbort.abort();
+    evidenceAbort = null;
+  }
   inspectorOpen.value = false;
   inspectorLoading.value = false;
   inspectorError.value = null;
@@ -297,7 +491,7 @@ function closeInspector(): void {
 function selectTab(tab: ReviewTabKey): void {
   activeTab.value = tab;
   syncUrlReviewParams();
-  if (tab === "diff" && selectedCandidateId.value !== null) {
+  if (tab === "diff" && canRenderReviewPanels.value && selectedCandidateId.value !== null) {
     const sameLoaded =
       diffResponse.value !== null &&
       diffResponse.value.taskId === props.task.taskId &&
@@ -325,6 +519,12 @@ function onTabKeydown(event: KeyboardEvent, index: number): void {
 
 function selectCandidate(candidateId: string, jumpToDiff = false): void {
   if (selectedCandidateId.value !== candidateId) {
+    closeInspector();
+    diffSeq += 1;
+    if (diffAbort !== null) {
+      diffAbort.abort();
+      diffAbort = null;
+    }
     selectedCandidateId.value = candidateId;
     selectedFile.value = null;
     diffResponse.value = null;
@@ -332,7 +532,7 @@ function selectCandidate(candidateId: string, jumpToDiff = false): void {
   }
   if (jumpToDiff) activeTab.value = "diff";
   syncUrlReviewParams();
-  if (activeTab.value === "diff") {
+  if (activeTab.value === "diff" && canRenderReviewPanels.value) {
     void fetchCandidateDiff(props.task.taskId, candidateId, selectedFile.value);
   }
 }
@@ -340,22 +540,87 @@ function selectCandidate(candidateId: string, jumpToDiff = false): void {
 function selectFile(file: string | null): void {
   selectedFile.value = file;
   syncUrlReviewParams();
-  if (selectedCandidateId.value !== null) {
+  if (selectedCandidateId.value !== null && canRenderReviewPanels.value) {
     void fetchCandidateDiff(props.task.taskId, selectedCandidateId.value, file);
   }
 }
 
 function retryDiff(): void {
-  if (selectedCandidateId.value !== null) {
+  if (selectedCandidateId.value !== null && canRenderReviewPanels.value) {
     void fetchCandidateDiff(props.task.taskId, selectedCandidateId.value, selectedFile.value);
   }
 }
 
+async function retryReviewSync(): Promise<void> {
+  const taskId = props.task.taskId;
+  const seq = ++reviewSeq;
+  if (reviewAbort !== null) {
+    reviewAbort.abort();
+    reviewAbort = null;
+  }
+  review.value = null;
+  reviewLoading.value = true;
+  reviewError.value = null;
+  syncingTaskForRetry = true;
+  try {
+    if (props.syncTask !== undefined) {
+      const synced = await props.syncTask(taskId);
+      if (disposed || seq !== reviewSeq || props.task.taskId !== taskId) return;
+      if (!synced.ok) {
+        reviewError.value = synced.error ?? "重新同步任务状态失败。";
+        reviewLoading.value = false;
+        return;
+      }
+    }
+  } finally {
+    syncingTaskForRetry = false;
+  }
+  if (disposed || seq !== reviewSeq || props.task.taskId !== taskId) return;
+  await fetchReview(taskId, false);
+}
+
+watch(reviewStale, (stale) => {
+  if (stale && inspectorOpen.value) {
+    closeInspector();
+  }
+});
+
 watch(
-  () => [props.task.taskId, props.task.stateVersion, props.task.updatedAt] as const,
-  ([taskId]) => {
+  () => [props.task.taskId, reviewStale.value] as const,
+  ([taskId, stale]) => {
+    if (lastNotifiedConflictTaskId !== null && lastNotifiedConflictTaskId !== taskId) {
+      emit("conflictChange", { taskId: lastNotifiedConflictTaskId, conflicted: false });
+    }
+    lastNotifiedConflictTaskId = taskId;
+    emit("conflictChange", { taskId, conflicted: stale });
+  },
+  { immediate: true },
+);
+
+watch(
+  [
+    () => props.task.taskId,
+    () => props.task.status,
+    () => props.task.stateVersion,
+    () => props.task.updatedAt,
+    () => props.task.bindingIntegrity,
+    () => props.task.configuration.valid,
+    () => props.task.result.available,
+    () => props.task.result.integrityValid,
+    () => props.task.result.fixtureStatus,
+    () => props.task.result.fixtureDeliveryEligible,
+    () => props.task.result.diagnostic?.code ?? "",
+    () => props.task.result.diagnostic?.message ?? "",
+    () => props.task.evidence.total,
+    () => props.task.evidence.valid,
+    () => props.task.evidence.invalid,
+    () => props.refreshNonce ?? 0,
+  ],
+  () => {
+    const taskId = props.task.taskId;
     const switchedTask = lastLoadedTaskId !== taskId;
     if (switchedTask) {
+      syncingTaskForRetry = false;
       if (lastLoadedTaskId === null) {
         readInitialUrlStateForTask(taskId);
       } else {
@@ -371,7 +636,7 @@ watch(
       diffError.value = null;
       closeInspector();
       void fetchReview(taskId, false);
-    } else {
+    } else if (!syncingTaskForRetry) {
       void fetchReview(taskId, true);
     }
   },
@@ -380,6 +645,10 @@ watch(
 
 onBeforeUnmount(() => {
   disposed = true;
+  if (lastNotifiedConflictTaskId !== null) {
+    emit("conflictChange", { taskId: lastNotifiedConflictTaskId, conflicted: false });
+    lastNotifiedConflictTaskId = null;
+  }
   if (reviewAbort !== null) reviewAbort.abort();
   if (diffAbort !== null) diffAbort.abort();
   if (evidenceAbort !== null) evidenceAbort.abort();
@@ -396,8 +665,11 @@ onBeforeUnmount(() => {
       </div>
       <div class="head-badges">
         <span class="status-chip" :class="statusClass">{{ statusTitle }}</span>
-        <span class="status-chip" :class="effectiveTask.result.fixtureDeliveryEligible ? 'ok' : 'bad'">
-          {{ effectiveTask.result.fixtureDeliveryEligible ? '✓ 离线可交付' : '✕ 离线不可交付' }}
+        <span
+          class="status-chip"
+          :class="effectiveTask.result.fixtureDeliveryEligible ? 'ok' : (reviewPendingVerification && props.task.result.fixtureDeliveryEligible ? 'pending' : 'bad')"
+        >
+          {{ effectiveTask.result.fixtureDeliveryEligible ? '✓ 离线可交付' : (reviewPendingVerification && props.task.result.fixtureDeliveryEligible ? '○ 待审阅核验' : '✕ 离线不可交付') }}
         </span>
         <span class="status-chip locked">⊘ 真实交付: false</span>
       </div>
@@ -410,17 +682,17 @@ onBeforeUnmount(() => {
     <div v-if="effectiveTask.recovery.notice" class="inline-banner warn" role="status"><strong>重启恢复提示</strong><span>{{ effectiveTask.recovery.notice }}</span></div>
     <div v-if="effectiveTask.bindingIntegrity !== 'valid'" class="inline-banner error" role="alert"><strong>任务绑定异常</strong><span>配置快照、项目绑定或幂等记录缺失/损坏；详情只保留持久化诊断，不能采信为有效授权。</span></div>
     <div v-if="!effectiveTask.configuration.valid" class="inline-banner error" role="alert"><strong>快照完整性阻断</strong><span>{{ String(effectiveTask.configuration.diagnostic?.message ?? '配置快照不可用。') }}</span></div>
-    <div v-if="effectiveTask.result.diagnostic && (historicalConclusionInvalid || effectiveTask.result.diagnostic.code === 'task_status_not_eligible' || effectiveTask.result.diagnostic.code === 'critical_evidence_integrity_failed' || effectiveTask.result.diagnostic.code === 'candidate_authorization_revoked')" class="inline-banner error" role="alert">
+    <div v-if="effectiveTask.result.diagnostic && !effectiveTask.result.fixtureDeliveryEligible" class="inline-banner error" role="alert">
       <strong>当前结论不可采信</strong>
       <span><code>{{ effectiveTask.result.diagnostic.code }}</code> {{ effectiveTask.result.diagnostic.message }}</span>
     </div>
-    <div v-if="review && review.evidenceIntegrity.criticalInvalidCount > 0" class="inline-banner error" role="alert" data-testid="critical-evidence-banner">
-      <strong>最终候选必要证据损坏（已撤销有效授权）</strong>
-      <span>{{ review.evidenceIntegrity.summary }}</span>
+    <div v-if="freshReview && freshReview.evidenceIntegrity.criticalInvalidCount > 0" class="inline-banner error" role="alert" data-testid="critical-evidence-banner">
+      <strong>最终候选必要证据缺失或异常（已撤销有效授权）</strong>
+      <span>{{ freshReview.evidenceIntegrity.summary }}</span>
     </div>
-    <div v-else-if="review && review.evidenceIntegrity.historicalInvalidCount > 0" class="inline-banner warn" role="status" data-testid="historical-evidence-banner">
+    <div v-else-if="freshReview && freshReview.evidenceIntegrity.historicalInvalidCount > 0" class="inline-banner warn" role="status" data-testid="historical-evidence-banner">
       <strong>历史非必要证据异常（未误伤最终候选）</strong>
-      <span>{{ review.evidenceIntegrity.summary }}</span>
+      <span>{{ freshReview.evidenceIntegrity.summary }}</span>
     </div>
 
     <div class="summary-strip">
@@ -431,8 +703,9 @@ onBeforeUnmount(() => {
       </div>
       <div>
         <span>当前最终候选</span>
-        <strong>{{ review?.header.finalCandidateId ?? '尚未生成' }}</strong>
-        <small v-if="review">共 {{ review.candidates.length }} 个候选 · 节点 {{ effectiveTask.progress.completedNodes }}/{{ effectiveTask.progress.totalNodes }}</small>
+        <strong>{{ freshReview?.header.finalCandidateId ?? '尚未生成' }}</strong>
+        <small v-if="freshReview">共 {{ freshReview.candidates.length }} 个候选 · 节点 {{ effectiveTask.progress.completedNodes }}/{{ effectiveTask.progress.totalNodes }}</small>
+        <small v-else>节点 {{ effectiveTask.progress.completedNodes }}/{{ effectiveTask.progress.totalNodes }}</small>
         <div class="progress-track" aria-label="节点完成进度"><span :style="{ width: `${progressPercent}%` }"></span></div>
       </div>
       <div>
@@ -453,8 +726,8 @@ onBeforeUnmount(() => {
         <strong>{{ effectiveTask.result.fixtureStatus === 'passed' && effectiveTask.result.fixtureDeliveryEligible ? '离线 Mock 演练通过' : historicalConclusionInvalid ? '当前结论无效' : statusLabel(effectiveTask.status) }}</strong>
       </div>
       <p>{{ statusMessage }}</p>
-      <ul v-if="review && review.header.activeBlockers.length > 0 && !effectiveTask.result.fixtureDeliveryEligible" class="top-blockers">
-        <li v-for="(blocker, idx) in review.header.activeBlockers.slice(0, 3)" :key="idx">[阻塞] {{ blocker }}</li>
+      <ul v-if="freshReview && freshReview.header.activeBlockers.length > 0 && !effectiveTask.result.fixtureDeliveryEligible" class="top-blockers">
+        <li v-for="(blocker, idx) in freshReview.header.activeBlockers.slice(0, 3)" :key="idx">[阻塞] {{ blocker }}</li>
       </ul>
       <dl v-if="effectiveTask.bindingIntegrity === 'valid'">
         <dt>真实交付授权</dt><dd>否（离线模式固定为 false）</dd>
@@ -494,41 +767,45 @@ onBeforeUnmount(() => {
         @keydown="onTabKeydown($event, idx)"
       >
         {{ tab.label }}
-        <span v-if="tab.key === 'diff' && review" class="tab-count">{{ review.candidates.length }}</span>
-        <span v-else-if="tab.key === 'acceptance' && review" class="tab-count">{{ (activeCandidate?.criteriaEvidence ?? review.fallbackCriteriaEvidence).length }}</span>
+        <span v-if="tab.key === 'diff' && freshReview" class="tab-count">{{ freshReview.candidates.length }}</span>
+        <span v-else-if="tab.key === 'acceptance' && freshReview" class="tab-count">{{ (activeCandidate?.criteriaEvidence ?? freshReview.fallbackCriteriaEvidence).length }}</span>
       </button>
     </div>
 
-    <div v-if="reviewLoading && !review && activeTab !== 'config'" class="state-box">正在加载任务审阅时间线、候选与验收证据…</div>
-    <div v-else-if="reviewError && !review && activeTab !== 'config'" class="inline-banner error" role="alert">
-      <strong>审阅数据加载失败</strong>
-      <span>{{ reviewError }}</span>
-      <button type="button" @click="fetchReview(props.task.taskId, false)">重试</button>
+    <div v-if="reviewError || reviewStateConflict" class="inline-banner error" role="alert" data-testid="review-refresh-error">
+      <strong>{{ reviewStateConflict ? '审阅缓存与最新任务状态冲突（已停用旧审阅结论）' : '审阅数据加载或刷新失败' }}</strong>
+      <span>
+        {{ reviewError ?? '最新任务状态或证据完整性已变化，旧审阅缓存不能继续作为当前有效结论展示。' }}
+      </span>
+      <button type="button" class="retry-inline-btn" :disabled="reviewLoading" @click="retryReviewSync">
+        {{ reviewLoading ? '重新加载中…' : '重试加载审阅' }}
+      </button>
     </div>
+    <div v-else-if="reviewLoading && !freshReview && activeTab !== 'config'" class="state-box">正在加载任务审阅时间线、候选与验收证据…</div>
 
     <section
-      v-if="activeTab === 'timeline' && review"
+      v-if="activeTab === 'timeline' && freshReview"
       id="review-panel-timeline"
       role="tabpanel"
       aria-labelledby="review-tab-timeline"
       class="tab-panel"
     >
       <TaskTimelineSection
-        :review="review"
+        :review="freshReview"
         @inspect-evidence="inspectEvidence"
         @select-candidate="(cid) => selectCandidate(cid, true)"
       />
     </section>
 
     <section
-      v-else-if="activeTab === 'diff' && review"
+      v-else-if="activeTab === 'diff' && freshReview"
       id="review-panel-diff"
       role="tabpanel"
       aria-labelledby="review-tab-diff"
       class="tab-panel"
     >
       <TaskCandidateDiffSection
-        :candidates="review.candidates"
+        :candidates="freshReview.candidates"
         :selected-candidate-id="selectedCandidateId"
         :selected-file="selectedFile"
         :diff-loading="diffLoading"
@@ -542,14 +819,14 @@ onBeforeUnmount(() => {
     </section>
 
     <section
-      v-else-if="activeTab === 'acceptance' && review"
+      v-else-if="activeTab === 'acceptance' && freshReview"
       id="review-panel-acceptance"
       role="tabpanel"
       aria-labelledby="review-tab-acceptance"
       class="tab-panel"
     >
       <TaskAcceptanceSection
-        :review="review"
+        :review="freshReview"
         :selected-candidate-id="selectedCandidateId"
         @select-candidate="(cid) => selectCandidate(cid, false)"
         @inspect-evidence="inspectEvidence"
@@ -557,13 +834,13 @@ onBeforeUnmount(() => {
     </section>
 
     <section
-      v-else-if="activeTab === 'delivery' && review"
+      v-else-if="activeTab === 'delivery' && freshReview"
       id="review-panel-delivery"
       role="tabpanel"
       aria-labelledby="review-tab-delivery"
       class="tab-panel"
     >
-      <TaskDeliverySummarySection :summary="review.deliverySummary" />
+      <TaskDeliverySummarySection :summary="freshReview.deliverySummary" />
     </section>
 
     <section
@@ -641,12 +918,12 @@ onBeforeUnmount(() => {
         <h3>证据完整性诊断</h3>
         <div class="evidence-line">
           <strong>登记证据核验</strong>
-          <span>总计 {{ review?.evidenceIntegrity.total ?? effectiveTask.evidence.total }} · 有效 {{ review?.evidenceIntegrity.valid ?? effectiveTask.evidence.valid }} · 异常 {{ review?.evidenceIntegrity.invalid ?? effectiveTask.evidence.invalid }}</span>
+          <span>总计 {{ freshReview?.evidenceIntegrity.total ?? effectiveTask.evidence.total }} · 有效 {{ freshReview?.evidenceIntegrity.valid ?? effectiveTask.evidence.valid }} · 异常 {{ freshReview?.evidenceIntegrity.invalid ?? effectiveTask.evidence.invalid }}</span>
         </div>
-        <p v-if="review" class="diag-summary">{{ review.evidenceIntegrity.summary }}</p>
-        <ul v-if="review && review.evidenceIntegrity.diagnostics.length > 0" class="diagnostics">
-          <li v-for="item in review.evidenceIntegrity.diagnostics" :key="item.evidenceId" :class="item.scope">
-            <strong>[{{ item.scope === 'final_candidate_critical' ? '必要证据异常' : '历史非必要证据' }}]</strong>
+        <p v-if="freshReview" class="diag-summary">{{ freshReview.evidenceIntegrity.summary }}</p>
+        <ul v-if="freshReview && freshReview.evidenceIntegrity.diagnostics.length > 0" class="diagnostics">
+          <li v-for="item in freshReview.evidenceIntegrity.diagnostics" :key="item.evidenceId" :class="item.scope">
+            <strong>[{{ item.issueKind === 'missing' ? '必要证据缺失' : item.issueKind === 'corrupted' ? '必要证据损坏/异常' : '历史非必要证据' }}]</strong>
             {{ item.affectedScopeLabel }} · <code>{{ item.filePath }}</code>：{{ item.reason }}
           </li>
         </ul>
@@ -676,6 +953,7 @@ onBeforeUnmount(() => {
 .inline-banner{padding:10px 12px;border-radius:7px;font-size:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;overflow-wrap:anywhere}
 .inline-banner.error{background:#fff0ef;color:#8e1c14;border:1px solid #efc0ba}
 .inline-banner.warn{background:#fff8e8;color:#6d5017;border:1px solid #edcf91}
+.retry-inline-btn{margin-left:auto;padding:4px 10px;font-size:11px;border-radius:6px;border:1px solid #d98c84;background:#fff;color:#8e1c14;font-weight:650}
 .summary-strip{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
 .summary-strip>div{border:1px solid var(--border);border-radius:8px;padding:10px 11px;display:grid;gap:5px;min-width:0}
 .summary-strip span{font-size:11px;color:var(--muted);font-weight:650}

@@ -487,11 +487,33 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       assert.match(accText, /互不替代/);
       await takeScreenshot(page, tmp, "03-review-acceptance-desktop.png");
 
-      // Open controlled evidence inspector drawer
+      // Open controlled evidence inspector drawer and wait for content to finish loading (P2-3)
       await page.locator('[data-testid="review-acceptance"] .ev-btn').first().click();
-      await page.locator('[data-testid="evidence-inspector"]').waitFor();
-      assert.match(await page.locator('[data-testid="evidence-inspector"]').innerText(), /完整可信/);
-      await page.locator('[data-testid="evidence-inspector"] button').click();
+      const inspector = page.locator('[data-testid="evidence-inspector"]');
+      await inspector.waitFor({ timeout: 15_000 });
+      await inspector.locator(".ev-pre").waitFor({ timeout: 15_000 });
+      assert.match(await inspector.innerText(), /完整可信/);
+      assert.ok((await inspector.locator(".ev-pre").innerText()).trim().length > 10, "controlled evidence content must be loaded before asserting");
+      await inspector.locator("button").click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="evidence-inspector"]') === null);
+
+      // P2-2: Delay Candidate B's evidence request by 600ms, immediately switch to Candidate A, verify no crosstalk
+      let delayedEvidenceOnce = false;
+      await page.route("**/api/tasks/*/evidences/*", async (route) => {
+        if (!delayedEvidenceOnce) {
+          delayedEvidenceOnce = true;
+          await new Promise((resolve) => setTimeout(resolve, 600));
+        }
+        await route.continue();
+      });
+      await page.locator('[data-testid="review-acceptance"] .ev-btn').first().click();
+      await page.locator('[data-testid="review-acceptance"] .switch-pill').nth(0).click();
+      await page.waitForTimeout(750);
+      await page.unroute("**/api/tasks/*/evidences/*");
+      assert.equal(await page.locator('[data-testid="evidence-inspector"]').count(), 0, "switching candidate must close inspector and ignore delayed previous-candidate evidence");
+      assert.doesNotMatch(await page.locator(".task-detail").innerText(), /完整可信/);
+      // Switch back to Candidate B before proceeding to Delivery tab
+      await page.locator('[data-testid="review-acceptance"] .switch-pill').nth(1).click();
 
       // 4. Delivery summary tab & copy commit suggestion (AC12: no side effects)
       await page.locator("#review-tab-delivery").click();
@@ -500,7 +522,7 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       assert.match(delivText, /fixtureDeliveryEligible/);
       assert.match(delivText, /realDeliveryAuthorized/);
       assert.match(delivText, /非 Reviewer 原始输出/);
-      assert.match(await page.locator('[data-testid="commit-suggestion-text"]').innerText(), /<script>window\.__xss=1</script>/);
+      assert.match(await page.locator('[data-testid="commit-suggestion-text"]').innerText(), /<script>window\.__xss=1<\/script>/);
       await page.locator('[data-testid="copy-commit-btn"]').click();
       await takeScreenshot(page, tmp, "04-review-delivery-desktop.png");
 
@@ -556,13 +578,39 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       const narrowDeliv = await page.evaluate(() => ({ width: window.innerWidth, scrollWidth: document.documentElement.scrollWidth }));
       assert.equal(narrowDeliv.scrollWidth <= narrowDeliv.width + 1, true, `delivery view overflows 390px: ${JSON.stringify(narrowDeliv)}`);
 
-      // 7. AC06: Corrupt final candidate critical evidence -> UI immediately shows critical banner & revokes eligibility
+      // 7. P1-5 & AC06: Corrupt final candidate critical review_report, block /review refresh, click refresh tasks ->
+      // neither task list nor task detail may keep showing passing/deliverable, and explicit error + retry must appear
       const stateStore = new SqliteStateStore({ dbPath: setup.db });
       const finalRevEv = stateStore.listEvidences(normalTaskId).filter((e) => e.evidenceType === "review_report").at(-1)!;
       stateStore.close();
       const finalRevAbs = path.join(setup.evidenceDir, normalTaskId, finalRevEv.filePath);
       const origRev = await readFile(finalRevAbs, "utf8");
       await writeFile(finalRevAbs, `${origRev}\n`, "utf8");
+
+      await page.route("**/api/tasks/*/review", async (route) => {
+        await route.abort("failed");
+      });
+      await page.getByRole("button", { name: "刷新任务", exact: true }).click();
+      await page.locator('[data-testid="review-refresh-error"]').waitFor({ timeout: 15_000 });
+      const selectedTaskListText = await page.locator(".task-list .task-item.selected").innerText();
+      assert.doesNotMatch(selectedTaskListText, /离线通过/, "task list must not keep showing passing after corruption");
+      assert.match(selectedTaskListText, /当前结论无效/);
+      const detailWhileReviewBlocked = await page.locator(".task-detail").innerText();
+      assert.doesNotMatch(detailWhileReviewBlocked, /✓ 离线可交付/, "task detail must not keep showing old delivery eligibility when /review fails");
+      assert.doesNotMatch(detailWhileReviewBlocked, /离线 Mock 演练通过/);
+      assert.doesNotMatch(detailWhileReviewBlocked, /满足（仅限离线 Mock 样例）/, "stale delivery summary must not masquerade as current");
+      assert.match(detailWhileReviewBlocked, /离线不可交付/);
+      assert.match(detailWhileReviewBlocked, /重试加载审阅/);
+      assert.equal(await page.locator('[data-testid="review-delivery-summary"]').count(), 0);
+
+      // Unblock /review and click retry -> fresh review loads with critical evidence banner & revoked eligibility
+      await page.unroute("**/api/tasks/*/review");
+      await page.locator('[data-testid="review-refresh-error"] button').click();
+      await page.locator('[data-testid="critical-evidence-banner"]').waitFor({ timeout: 15_000 });
+      assert.equal(await page.locator('[data-testid="review-refresh-error"]').count(), 0);
+      assert.match(await page.locator(".task-detail").innerText(), /离线不可交付/);
+
+      // Full reload also keeps critical banner & revoked eligibility
       await page.reload({ waitUntil: "domcontentloaded", timeout: 15_000 });
       await page.locator('[data-testid="critical-evidence-banner"]').waitFor({ timeout: 15_000 });
       assert.match(await page.locator(".task-detail").innerText(), /离线不可交付/);
@@ -575,6 +623,243 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       if (context !== undefined) await context.close().catch(() => {});
       await browser.close().catch(() => {});
       if (server !== undefined) await server.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("R2 P1-2: handles bidirectional list/review state conflicts, revokes affirmative authorization, and recovers via coordinated retry on desktop and 390px", { timeout: 120_000 }, async (t) => {
+    const browser = await launchBrowser(t);
+    if (browser === null) return;
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-v03b2-p12-browser-"));
+    let server: WorkbenchServerHandle | undefined;
+    let context: BrowserContext | undefined;
+    try {
+      const setup = await setupBrowserDb(tmp);
+      const taskId = await setup.seedTask({
+        key: "browser-r2-p12-bidir-0001",
+        title: "双向状态冲突与协调重试演示",
+        scenario: "normal",
+      });
+      const countsBefore = dbEventAndAttemptCounts(setup.db);
+
+      server = await startWorkbenchServer({
+        port: 0,
+        dbPath: setup.db,
+        evidenceBaseDir: setup.evidenceDir,
+        webDistDir: path.join(REPO_ROOT, "web", "dist"),
+        quiet: true,
+      });
+      context = await browser.newContext({ viewport: { width: 1440, height: 980 }, locale: "zh-CN" });
+      const page = await context.newPage();
+      page.setDefaultTimeout(10_000);
+      const runtimeErrors: string[] = [];
+      page.on("pageerror", (error) => runtimeErrors.push(error.message));
+      page.on("console", (message) => {
+        if (message.type() === "error" && !message.text().includes("Failed to load resource")) {
+          runtimeErrors.push(message.text());
+        }
+      });
+
+      // Capture healthy deliverable payloads deterministically from initial load
+      const listResPromise = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === "/api/tasks" && res.status() === 200,
+      );
+      const reviewResPromise = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === `/api/tasks/${taskId}/review` && res.status() === 200,
+      );
+      await page.goto(`${server.url}/?task=${encodeURIComponent(taskId)}&tab=delivery`, { waitUntil: "domcontentloaded", timeout: 15_000 });
+      const [initialListRes, initialReviewRes] = await Promise.all([listResPromise, reviewResPromise]);
+      const staleDeliverableListBody = await initialListRes.text();
+      const staleDeliverableReviewBody = await initialReviewRes.text();
+      await page.locator('[data-testid="review-delivery-summary"]').waitFor({ timeout: 15_000 });
+      await page.waitForFunction(() => document.querySelector(".task-detail")?.textContent?.includes("✓ 离线可交付"));
+      assert.ok(staleDeliverableListBody.length > 0, "should capture initial deliverable /api/tasks payload");
+      assert.ok(staleDeliverableReviewBody.length > 0, "should capture initial deliverable /review payload");
+
+      // A failed refresh and a delayed retry must not revive cached positive conclusions.
+      const reviewRoute = `**/api/tasks/${taskId}/review`;
+      const retry = page.locator('[data-testid="review-refresh-error"] button');
+      const assertNoApproval = async (): Promise<void> => {
+        assert.equal(await page.locator('[data-testid="review-delivery-summary"]').count(), 0);
+        assert.doesNotMatch(await page.locator(".task-detail").innerText(), /✓ 离线可交付|离线 Mock 演练通过|✓ 满足/);
+        assert.doesNotMatch(await page.locator(".task-item.selected").innerText(), /离线通过/);
+      };
+      await page.route(reviewRoute, route => route.abort());
+      await page.getByRole("button", { name: "刷新任务", exact: true }).click();
+      await retry.waitFor();
+      await assertNoApproval();
+      await page.unroute(reviewRoute);
+      let release!: () => void;
+      const delayed = new Promise<void>(resolve => { release = resolve; });
+      await page.route(reviewRoute, async route => {
+        await delayed;
+        await route.abort();
+      });
+      const requested = page.waitForRequest(reviewRoute);
+      await retry.click();
+      await requested;
+      try {
+        await assertNoApproval();
+      } finally {
+        release();
+      }
+      await page.locator('[data-testid="review-refresh-error"] button:enabled').waitFor();
+      await assertNoApproval();
+      await page.unroute(reviewRoute);
+      await retry.click();
+      await page.locator('[data-testid="review-delivery-summary"]').waitFor();
+      assert.match(await page.locator(".task-detail").innerText(), /✓ 离线可交付/);
+
+      // Corrupt final candidate review_report on disk so server now treats task as non-deliverable
+      const stateStore = new SqliteStateStore({ dbPath: setup.db });
+      const finalRevEv = stateStore.listEvidences(taskId).filter((e) => e.evidenceType === "review_report").at(-1)!;
+      stateStore.close();
+      const finalRevAbs = path.join(setup.evidenceDir, taskId, finalRevEv.filePath);
+      const origRev = await readFile(finalRevAbs, "utf8");
+      await writeFile(finalRevAbs, `${origRev}\n`, "utf8");
+
+      // Direction 1 (Forward conflict): /api/tasks returns stale DELIVERABLE first, /review returns real NON-DELIVERABLE second
+      let serveStaleListOnce = true;
+      await page.route("**/api/tasks", async (route) => {
+        if (serveStaleListOnce && new URL(route.request().url()).pathname === "/api/tasks") {
+          serveStaleListOnce = false;
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: staleDeliverableListBody,
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await page.getByRole("button", { name: "刷新任务", exact: true }).click();
+      await page.locator('[data-testid="review-refresh-error"]').waitFor({ timeout: 15_000 });
+
+      const detailForwardConflict = await page.locator(".task-detail").innerText();
+      assert.doesNotMatch(detailForwardConflict, /✓ 离线可交付/, "forward conflict must immediately revoke top deliverable badge");
+      assert.doesNotMatch(detailForwardConflict, /离线 Mock 演练通过/, "forward conflict must not keep showing passing summary");
+      assert.match(detailForwardConflict, /✕ 离线不可交付/);
+      assert.equal(await page.locator('[data-testid="review-delivery-summary"]').count(), 0, "conflicted review panels must not render");
+      const listForwardConflict = await page.locator(".task-list .task-item.selected").innerText();
+      assert.doesNotMatch(listForwardConflict, /离线通过/, "task list item must not keep showing passing during forward conflict");
+
+      // Click retry -> coordinated refresh updates BOTH /api/tasks/:id and /review and recovers cleanly
+      await page.unroute("**/api/tasks");
+      let syncedTaskDetail = false;
+      let syncedReview = false;
+      const trackRetry = (res: { url(): string; status(): number }): void => {
+        const pathname = new URL(res.url()).pathname;
+        if (pathname === `/api/tasks/${taskId}` && res.status() === 200) syncedTaskDetail = true;
+        if (pathname === `/api/tasks/${taskId}/review` && res.status() === 200) syncedReview = true;
+      };
+      page.on("response", trackRetry);
+      await page.locator('[data-testid="review-refresh-error"] button').click();
+      await page.locator('[data-testid="critical-evidence-banner"]').waitFor({ timeout: 15_000 });
+      page.off("response", trackRetry);
+      assert.equal(syncedTaskDetail, true, "retry must refresh /api/tasks/:taskId");
+      assert.equal(syncedReview, true, "retry must refresh /api/tasks/:taskId/review");
+      assert.equal(await page.locator('[data-testid="review-refresh-error"]').count(), 0);
+      assert.match(await page.locator(".task-detail").innerText(), /✕ 离线不可交付/);
+      assert.match(await page.locator(".task-list .task-item.selected").innerText(), /当前结论无效/);
+
+      // Direction 2 (Reverse conflict): /api/tasks returns real NON-DELIVERABLE, /review returns stale DELIVERABLE
+      let serveStaleReviewOnce = true;
+      let refreshRequests = 0;
+      await page.route(`**/api/tasks/${taskId}/review`, async (route) => {
+        refreshRequests += 1;
+        if (serveStaleReviewOnce) {
+          serveStaleReviewOnce = false;
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: staleDeliverableReviewBody,
+          });
+          return;
+        }
+        await route.continue();
+      });
+      await page.getByRole("button", { name: "刷新任务", exact: true }).click();
+      await page.locator('[data-testid="review-refresh-error"]').waitFor({ timeout: 15_000 });
+      const detailReverseConflict = await page.locator(".task-detail").innerText();
+      assert.equal(refreshRequests, 1, "manual refresh must dispatch only one review request");
+      assert.doesNotMatch(detailReverseConflict, /✓ 离线可交付/);
+      assert.doesNotMatch(detailReverseConflict, /离线 Mock 演练通过/);
+      assert.match(detailReverseConflict, /✕ 离线不可交付/);
+      assert.equal(await page.locator('[data-testid="review-delivery-summary"]').count(), 0);
+
+      // Click retry again -> recovers cleanly to non-deliverable critical banner
+      await page.unroute(`**/api/tasks/${taskId}/review`);
+      await page.locator('[data-testid="review-refresh-error"] button').click();
+      await page.locator('[data-testid="critical-evidence-banner"]').waitFor({ timeout: 15_000 });
+      assert.equal(await page.locator('[data-testid="review-refresh-error"]').count(), 0);
+      assert.match(await page.locator(".task-detail").innerText(), /✕ 离线不可交付/);
+
+      // 390px narrow screen verification under recovered critical state
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(150);
+      const narrowMetrics = await page.evaluate(() => ({ width: window.innerWidth, scrollWidth: document.documentElement.scrollWidth }));
+      assert.equal(narrowMetrics.scrollWidth <= narrowMetrics.width + 1, true, `recovered critical state overflows 390px: ${JSON.stringify(narrowMetrics)}`);
+
+      assert.deepEqual(dbEventAndAttemptCounts(setup.db), countsBefore);
+      assert.deepEqual(runtimeErrors, []);
+    } finally {
+      if (context !== undefined) await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+      if (server !== undefined) await server.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the user's task selection across a background poll and ignores late selections", async t => {
+    const browser = await launchBrowser(t);
+    if (browser === null) return;
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-selection-"));
+    let server: WorkbenchServerHandle | undefined;
+    try {
+      const setup = await setupBrowserDb(tmp);
+      const first = await setup.seedTask({ key: "selection-first-0001", title: "任务一", scenario: "normal" });
+      const second = await setup.seedTask({ key: "selection-second-0002", title: "任务二", scenario: "normal" });
+      server = await startWorkbenchServer({
+        port: 0, dbPath: setup.db, evidenceBaseDir: setup.evidenceDir,
+        webDistDir: path.join(REPO_ROOT, "web", "dist"), quiet: true,
+      });
+      const page = await browser.newPage();
+      page.setDefaultTimeout(10_000);
+      await page.route("**/api/tasks", async route => {
+        const response = await route.fetch();
+        const body: unknown = await response.json();
+        assert.ok(isRecord(body) && Array.isArray(body["tasks"]));
+        const sample: unknown = body["tasks"][0];
+        assert.ok(isRecord(sample) && isRecord(sample["recovery"]));
+        body["tasks"].push({ ...sample, taskId: "active", status: "running", recovery: { ...sample["recovery"], inFlight: true } });
+        await route.fulfill({ response, json: body });
+      });
+      await page.goto(`${server.url}/?task=${first}`);
+      await page.locator('[data-testid="review-timeline"]').waitFor();
+      const select = (id: string) => page.locator(".task-item").filter({ hasText: id }).click();
+      await page.route(`**/api/tasks/${second}`, async route => {
+        const response = await route.fetch();
+        await new Promise(resolve => setTimeout(resolve, 1150));
+        await route.fulfill({ response });
+      });
+      await select(second);
+      await page.waitForURL(url => url.searchParams.get("task") === second);
+      assert.match(await page.locator(".task-item.selected").innerText(), /任务二/);
+      await select(first);
+      await page.waitForURL(url => url.searchParams.get("task") === first);
+      const slow = page.waitForRequest(`**/api/tasks/${second}`);
+      await select(second);
+      await slow;
+      const fast = page.waitForResponse(`**/api/tasks/${first}`);
+      await select(first);
+      await fast;
+      await page.waitForTimeout(1250);
+      assert.equal(new URL(page.url()).searchParams.get("task"), first);
+      assert.match(await page.locator(".task-item.selected").innerText(), /任务一/);
+    } finally {
+      await browser.close();
+      await server?.close();
       await rm(tmp, { recursive: true, force: true });
     }
   });

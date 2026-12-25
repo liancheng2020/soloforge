@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { redactUnknown } from "../src/redaction.js";
@@ -126,6 +127,7 @@ async function seedTaskInDb(params: {
   readonly key: string;
   readonly title: string;
   readonly scenario: V02CScenario;
+  readonly maxStagesToExecute?: number;
 }): Promise<string> {
   const projectStore = new WorkbenchStore(params.db);
   const projectService = new ProjectService(projectStore);
@@ -253,7 +255,7 @@ async function seedTaskInDb(params: {
       scenario: params.scenario,
       limits,
       faults: {},
-      maxStagesToExecute: 30,
+      maxStagesToExecute: params.maxStagesToExecute ?? 30,
     });
     return taskId;
   } finally {
@@ -448,6 +450,246 @@ describe("V03-B2 review HTTP API security, isolation and compatibility", () => {
       // Registered repository untouched
       assert.equal(git(repo, "rev-parse", "HEAD"), headBefore);
       assert.equal(git(repo, "status", "--short"), "");
+    } finally {
+      await server.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces P1-2 candidate_diff registration, P1-3 evidence body identity without query params, and P1-4 stale-plan non-fallback over HTTP", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-v03b2-api-rework-"));
+    const db = path.join(tmp, "workbench.sqlite");
+    const evidenceDir = path.join(tmp, "task-evidence");
+    const repo = await createRepo(path.join(tmp, "review-api-rework-repo"));
+
+    const projectStore = new WorkbenchStore(db);
+    const projectService = new ProjectService(projectStore);
+    const project = await projectService.create({ path: repo, name: "Review API Rework Project" });
+    const roleStore = new RoleConfigStore(db);
+    const roleConfigService = new RoleConfigService(roleStore, {
+      getProject: (id): ProjectConfigurationContext | null => {
+        const item = projectStore.get(id);
+        return item === null ? null : { id: item.id, name: item.name, hardLimits: item.hardLimits };
+      },
+      listProjects: () => projectStore.list().map((item) => ({ id: item.id, name: item.name })),
+    });
+    const designer = roleConfigService.createConnection(connectionPayload("Rework API Designer", "openai"));
+    const developer = roleConfigService.createConnection(connectionPayload("Rework API Developer", "gateway"));
+    const tester = roleConfigService.createConnection(connectionPayload("Rework API Tester", "deepseek"));
+    const reviewer = roleConfigService.createConnection(connectionPayload("Rework API Reviewer", "openai"));
+    const makeRole = (
+      toolKind: RoleConfig["toolKind"],
+      connection: ConnectionView,
+      requestedModel: string,
+      family: string,
+      permissionMode: RoleConfig["permissionMode"],
+      allowedTools: string[],
+    ): RoleConfig => ({
+      toolKind,
+      connectionId: connection.id,
+      connectionVersion: connection.configVersion,
+      requestedModel,
+      expectedModelFamily: family,
+      strictModelVerification: true,
+      timeoutMs: 60_000,
+      maxLaunches: 3,
+      permissionMode,
+      allowedTools,
+    });
+    const template = roleConfigService.createTemplate({
+      name: "Rework API Four Roles",
+      description: "V03-B2 rework HTTP assertions",
+      independencePolicy: "independent_session",
+      roles: {
+        designer: makeRole("codex_cli", designer, "gpt-rw-designer", "openai", "plan", ["Read"]),
+        developer: makeRole("claude_code_cli", developer, "gemini-rw-developer", "gemini", "acceptEdits", ["Read", "Edit"]),
+        tester: makeRole("codex_cli", tester, "deepseek-rw-tester", "deepseek", "plan", ["Read"]),
+        reviewer: makeRole("codex_cli", reviewer, "gpt-rw-reviewer", "openai", "plan", ["Read"]),
+      },
+    });
+    roleConfigService.saveProjectBinding(project.id, { templateId: template.id, templateVersion: template.configVersion });
+    roleStore.close();
+    projectStore.close();
+
+    const taskDiffId = await seedTaskInDb({ db, evidenceDir, projectId: project.id, key: "api-rw-p12-0001", title: "HTTP P1-2 任务", scenario: "normal" });
+    const taskBodyId = await seedTaskInDb({ db, evidenceDir, projectId: project.id, key: "api-rw-p13-0002", title: "HTTP P1-3 任务", scenario: "normal" });
+    const taskStaleId = await seedTaskInDb({ db, evidenceDir, projectId: project.id, key: "api-rw-p14-0003", title: "HTTP P1-4 补测任务", scenario: "supplement_correct", maxStagesToExecute: 6 });
+
+    const server = await startWorkbenchServer({ port: 0, dbPath: db, evidenceBaseDir: evidenceDir, webDistDir: path.join(REPO_ROOT, "web", "dist"), quiet: true });
+    try {
+      const cookie = await sessionCookie(server);
+      const getHeaders = { Cookie: cookie };
+
+      // P1-4 over HTTP: stale plan must never report current passed verification or hardChecks
+      const staleRes = await jsonRequest(`${server.url}/api/tasks/${taskStaleId}/review`, { headers: getHeaders });
+      assert.equal(staleRes.status, 200);
+      const staleSummary = record(record(record(staleRes.json)["review"])["deliverySummary"]);
+      const staleVer = record(staleSummary["verificationSummary"]);
+      const staleRev = record(staleSummary["reviewSummary"]);
+      assert.equal(staleVer["status"], "stale");
+      assert.equal(staleVer["executed"], false);
+      assert.equal(staleVer["passed"], null);
+      assert.equal(staleVer["totalCases"], 0);
+      assert.equal(staleVer["hardChecksStatus"], "stale");
+      assert.equal(staleVer["hardChecksPassed"], 0);
+      assert.notEqual(staleVer["historicalFallback"], null);
+      assert.equal(staleRev["status"], "stale");
+      assert.equal(staleRev["executed"], false);
+
+      // P1-2 over HTTP: delete final candidate_diff row -> B1 list, B1 detail, B2 review, and Diff API all revoke
+      const diffRevBefore = await jsonRequest(`${server.url}/api/tasks/${taskDiffId}/review`, { headers: getHeaders });
+      const diffCands = record(record(diffRevBefore.json)["review"])["candidates"] as Record<string, unknown>[];
+      const diffCandBId = String(diffCands[1]!["candidateId"]);
+      const diffEvId = String(record(diffCands[1]!["diffSummary"])["evidenceId"]);
+      const sql1 = new DatabaseSync(db);
+      try {
+        sql1.prepare("DELETE FROM evidences WHERE evidence_id = ?").run(diffEvId);
+      } finally {
+        sql1.close();
+      }
+      const b1List = await jsonRequest(`${server.url}/api/tasks`, { headers: getHeaders });
+      const b1TaskInList = (record(b1List.json)["tasks"] as Record<string, unknown>[]).find((t) => t["taskId"] === taskDiffId)!;
+      assert.equal(record(b1TaskInList["result"])["fixtureDeliveryEligible"], false);
+      const b1Detail = await jsonRequest(`${server.url}/api/tasks/${taskDiffId}`, { headers: getHeaders });
+      assert.equal(record(record(record(b1Detail.json)["task"])["result"])["fixtureDeliveryEligible"], false);
+      const b2AfterDel = await jsonRequest(`${server.url}/api/tasks/${taskDiffId}/review`, { headers: getHeaders });
+      assert.equal(record(record(record(b2AfterDel.json)["review"])["deliverySummary"])["fixtureDeliveryEligible"], false);
+      const diffApiAfterDel = await jsonRequest(`${server.url}/api/tasks/${taskDiffId}/candidates/${diffCandBId}/diff`, { headers: getHeaders });
+      assert.equal(diffApiAfterDel.status, 200);
+      assert.equal(record(record(diffApiAfterDel.json)["diff"])["integrityValid"], false);
+
+      // P1-3 over HTTP: swap B's verification_report file_path & content_sha256 with A's report -> GET /evidences/:eid WITHOUT query params rejects
+      const bodyRevBefore = await jsonRequest(`${server.url}/api/tasks/${taskBodyId}/review`, { headers: getHeaders });
+      const bodyCands = record(record(bodyRevBefore.json)["review"])["candidates"] as Record<string, unknown>[];
+      const verEvAId = String((bodyCands[0]!["verifications"] as Record<string, unknown>[])[0]!["evidenceId"]);
+      const verEvBId = String((bodyCands[1]!["verifications"] as Record<string, unknown>[])[0]!["evidenceId"]);
+      const sql2 = new DatabaseSync(db);
+      try {
+        const rowA = sql2.prepare("SELECT file_path, content_sha256 FROM evidences WHERE evidence_id = ?").get(verEvAId) as { file_path: string; content_sha256: string };
+        sql2.prepare("UPDATE evidences SET file_path = ?, content_sha256 = ? WHERE evidence_id = ?").run(rowA.file_path, rowA.content_sha256, verEvBId);
+      } finally {
+        sql2.close();
+      }
+      const evNoQueryRes = await jsonRequest(`${server.url}/api/tasks/${taskBodyId}/evidences/${verEvBId}`, { headers: getHeaders });
+      assert.equal(evNoQueryRes.status, 200);
+      const evPayload = record(record(evNoQueryRes.json)["evidence"]);
+      assert.equal(record(evPayload["integrity"])["valid"], false);
+      assert.equal(evPayload["contentFormat"], "unavailable");
+      assert.equal(evPayload["content"], null);
+      const b2BodyAfter = await jsonRequest(`${server.url}/api/tasks/${taskBodyId}/review`, { headers: getHeaders });
+      assert.equal(record(record(record(b2BodyAfter.json)["review"])["deliverySummary"])["fixtureDeliveryEligible"], false);
+      const b1BodyAfter = await jsonRequest(`${server.url}/api/tasks/${taskBodyId}`, { headers: getHeaders });
+      assert.equal(record(record(record(b1BodyAfter.json)["task"])["result"])["fixtureDeliveryEligible"], false);
+    } finally {
+      await server.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces R2 P1-1 Tester identity/revision validation and R2 P2-1 missing required evidence diagnostics over HTTP", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-v03b2-api-r2-"));
+    const db = path.join(tmp, "workbench.sqlite");
+    const evidenceDir = path.join(tmp, "task-evidence");
+    const repo = await createRepo(path.join(tmp, "review-api-r2-repo"));
+
+    const projectStore = new WorkbenchStore(db);
+    const projectService = new ProjectService(projectStore);
+    const project = await projectService.create({ path: repo, name: "Review API R2 Project" });
+    const roleStore = new RoleConfigStore(db);
+    const roleConfigService = new RoleConfigService(roleStore, {
+      getProject: (id): ProjectConfigurationContext | null => {
+        const item = projectStore.get(id);
+        return item === null ? null : { id: item.id, name: item.name, hardLimits: item.hardLimits };
+      },
+      listProjects: () => projectStore.list().map((item) => ({ id: item.id, name: item.name })),
+    });
+    const designer = roleConfigService.createConnection(connectionPayload("R2 API Designer", "openai"));
+    const developer = roleConfigService.createConnection(connectionPayload("R2 API Developer", "gateway"));
+    const tester = roleConfigService.createConnection(connectionPayload("R2 API Tester", "deepseek"));
+    const reviewer = roleConfigService.createConnection(connectionPayload("R2 API Reviewer", "openai"));
+    const makeRole = (
+      toolKind: RoleConfig["toolKind"],
+      connection: ConnectionView,
+      requestedModel: string,
+      family: string,
+      permissionMode: RoleConfig["permissionMode"],
+      allowedTools: string[],
+    ): RoleConfig => ({
+      toolKind,
+      connectionId: connection.id,
+      connectionVersion: connection.configVersion,
+      requestedModel,
+      expectedModelFamily: family,
+      strictModelVerification: true,
+      timeoutMs: 60_000,
+      maxLaunches: 3,
+      permissionMode,
+      allowedTools,
+    });
+    const template = roleConfigService.createTemplate({
+      name: "R2 API Four Roles",
+      description: "V03-B2 round-2 HTTP assertions",
+      independencePolicy: "independent_session",
+      roles: {
+        designer: makeRole("codex_cli", designer, "gpt-r2-designer", "openai", "plan", ["Read"]),
+        developer: makeRole("claude_code_cli", developer, "gemini-r2-developer", "gemini", "acceptEdits", ["Read", "Edit"]),
+        tester: makeRole("codex_cli", tester, "deepseek-r2-tester", "deepseek", "plan", ["Read"]),
+        reviewer: makeRole("codex_cli", reviewer, "gpt-r2-reviewer", "openai", "plan", ["Read"]),
+      },
+    });
+    roleConfigService.saveProjectBinding(project.id, { templateId: template.id, templateVersion: template.configVersion });
+    roleStore.close();
+    projectStore.close();
+
+    const taskP11Id = await seedTaskInDb({ db, evidenceDir, projectId: project.id, key: "api-r2-p11-0001", title: "HTTP R2 P1-1 任务", scenario: "normal" });
+    const taskP21Id = await seedTaskInDb({ db, evidenceDir, projectId: project.id, key: "api-r2-p21-0002", title: "HTTP R2 P2-1 任务", scenario: "normal" });
+
+    const server = await startWorkbenchServer({ port: 0, dbPath: db, evidenceBaseDir: evidenceDir, webDistDir: path.join(REPO_ROOT, "web", "dist"), quiet: true });
+    try {
+      const cookie = await sessionCookie(server);
+      const getHeaders = { Cookie: cookie };
+
+      // R2 P1-1: clear node_id & attempt_id on test_plan & independent_cases -> B1/B2/controlled evidence all reject
+      const sql1 = new DatabaseSync(db);
+      let planEvId = "";
+      let casesEvId = "";
+      try {
+        planEvId = String((sql1.prepare("SELECT evidence_id FROM evidences WHERE task_id = ? AND evidence_type = 'test_plan' LIMIT 1").get(taskP11Id) as { evidence_id: string }).evidence_id);
+        casesEvId = String((sql1.prepare("SELECT evidence_id FROM evidences WHERE task_id = ? AND evidence_type = 'independent_cases' LIMIT 1").get(taskP11Id) as { evidence_id: string }).evidence_id);
+        sql1.prepare("UPDATE evidences SET node_id = NULL, attempt_id = NULL WHERE evidence_id IN (?, ?)").run(planEvId, casesEvId);
+      } finally {
+        sql1.close();
+      }
+      const p11List = await jsonRequest(`${server.url}/api/tasks`, { headers: getHeaders });
+      const p11ListTask = (record(p11List.json)["tasks"] as Record<string, unknown>[]).find((t) => t["taskId"] === taskP11Id)!;
+      assert.equal(record(p11ListTask["result"])["fixtureDeliveryEligible"], false);
+      const p11Review = await jsonRequest(`${server.url}/api/tasks/${taskP11Id}/review`, { headers: getHeaders });
+      assert.equal(record(record(record(p11Review.json)["review"])["deliverySummary"])["fixtureDeliveryEligible"], false);
+      assert.ok(Number(record(record(record(p11Review.json)["review"])["evidenceIntegrity"])["criticalInvalidCount"]) >= 1);
+      const p11PlanEv = await jsonRequest(`${server.url}/api/tasks/${taskP11Id}/evidences/${planEvId}`, { headers: getHeaders });
+      assert.equal(record(record(record(p11PlanEv.json)["evidence"])["integrity"])["valid"], false);
+      assert.equal(record(record(p11PlanEv.json)["evidence"])["contentFormat"], "unavailable");
+      const p11CasesEv = await jsonRequest(`${server.url}/api/tasks/${taskP11Id}/evidences/${casesEvId}`, { headers: getHeaders });
+      assert.equal(record(record(record(p11CasesEv.json)["evidence"])["integrity"])["valid"], false);
+      assert.equal(record(record(p11CasesEv.json)["evidence"])["contentFormat"], "unavailable");
+
+      // R2 P2-1: delete design_report over SQL -> HTTP review & B1 detail report missingCount >= 1 & issueKind === "missing"
+      const sql2 = new DatabaseSync(db);
+      try {
+        sql2.prepare("DELETE FROM evidences WHERE task_id = ? AND evidence_type = 'design_report'").run(taskP21Id);
+      } finally {
+        sql2.close();
+      }
+      const p21B1 = await jsonRequest(`${server.url}/api/tasks/${taskP21Id}`, { headers: getHeaders });
+      assert.equal(record(record(record(p21B1.json)["task"])["result"])["fixtureDeliveryEligible"], false);
+      assert.ok(Number(record(record(record(p21B1.json)["task"])["evidence"])["invalid"]) >= 1);
+      const p21Review = await jsonRequest(`${server.url}/api/tasks/${taskP21Id}/review`, { headers: getHeaders });
+      const p21Integrity = record(record(record(p21Review.json)["review"])["evidenceIntegrity"]);
+      assert.equal(record(record(record(p21Review.json)["review"])["deliverySummary"])["fixtureDeliveryEligible"], false);
+      assert.equal(p21Integrity["missingCount"], 1);
+      assert.equal(p21Integrity["criticalInvalidCount"], 1);
+      const p21Diags = p21Integrity["diagnostics"] as Record<string, unknown>[];
+      assert.equal(p21Diags.some((d) => d["evidenceType"] === "design_report" && d["issueKind"] === "missing"), true);
     } finally {
       await server.close();
       await rm(tmp, { recursive: true, force: true });

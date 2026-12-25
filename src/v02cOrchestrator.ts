@@ -72,6 +72,7 @@ import {
   type NumberedAcceptanceCriterion,
   type UsageDataSource,
 } from "./types.js";
+import { resolveLatestTesterPlan, validateTesterPlanPair } from "./workbenchEvidenceValidator.js";
 
 export interface V02CCreateTaskInput {
   readonly taskId: string;
@@ -1477,64 +1478,57 @@ export class V02COrchestrator {
     });
   }
 
-  private latestPlanEvidence(taskId: string, requirementVersion: number): EvidenceRecord | undefined {
-    const latestRevision = this.store
-      .listV02CPlanRevisions(taskId)
-      .filter((revision) => revision.requirementVersion === requirementVersion)
-      .sort((left, right) => left.revision - right.revision || left.id - right.id)
-      .at(-1);
-    if (latestRevision === undefined) return undefined;
-    const evidence = this.store.getEvidence(latestRevision.planEvidenceId);
-    if (
-      evidence === null ||
-      !evidence.valid ||
-      evidence.evidenceType !== "test_plan" ||
-      evidence.taskId !== taskId ||
-      evidence.requirementVersion !== requirementVersion ||
-      evidence.verificationPlanVersion !== latestRevision.verificationPlanVersion
-    ) {
-      return undefined;
-    }
-    return evidence;
-  }
-
   latestPlanArtifacts(taskId: string, requirementVersion: number): {
     readonly plan: V02BSealedTestPlan;
     readonly planEvidence: EvidenceRecord;
     readonly casesEvidence: EvidenceRecord;
   } | null {
-    const planEvidence = this.latestPlanEvidence(taskId, requirementVersion);
-    if (planEvidence === undefined) return null;
-    const casesEvidence = this.store
-      .listEvidences(taskId)
-      .find(
-        (ev) =>
-          ev.valid &&
-          ev.evidenceType === "independent_cases" &&
-          ev.nodeId === planEvidence.nodeId &&
-          ev.attemptId === planEvidence.attemptId &&
-          ev.requirementVersion === requirementVersion &&
-          ev.verificationPlanVersion === planEvidence.verificationPlanVersion,
-      );
-    if (casesEvidence === undefined) return null;
-    if (!evidenceDiskOk(this.evidenceBaseDir, planEvidence) || !evidenceDiskOk(this.evidenceBaseDir, casesEvidence)) {
-      return null;
-    }
-    const parsed = readJsonRecordSync(this.evidenceBaseDir, planEvidence.filePath);
-    if (!parsed.ok) return null;
-    const req = this.store.getRequirementVersion(taskId, requirementVersion);
     const task = this.store.getTask(taskId);
-    if (req === null || task === null) return null;
-    const validated = validateV02BSealedTestPlanContent(parsed.record, {
-      sourceMode: task.configSnapshot["sourceMode"],
-      taskId,
-      requirementVersion,
-      requirementDigest: req.requirementDigest,
-      baselineRef: task.baselineRef,
-      expectedPlanVersion: planEvidence.verificationPlanVersion,
-      expectedCriteriaIds: req.acceptanceCriteria.map((item) => item.id.trim()),
+    const req = this.store.getRequirementVersion(taskId, requirementVersion);
+    if (task === null || req === null) return null;
+    const revisions = this.store
+      .listV02CPlanRevisions(taskId)
+      .filter((revision) => revision.requirementVersion === requirementVersion)
+      .sort((left, right) => left.revision - right.revision || left.id - right.id);
+    const allEvidences = this.store.listEvidences(taskId);
+    const { revision: latestRevision } = resolveLatestTesterPlan(
+      requirementVersion, this.store.listNodes(taskId), allEvidences, revisions,
+    );
+    if (latestRevision === null) return null;
+    const matchingRevisions = revisions.filter(
+      (revision) => revision.verificationPlanVersion === latestRevision.verificationPlanVersion,
+    );
+    if (matchingRevisions.length !== 1) return null;
+    const planMatches = allEvidences.filter(
+      (ev) =>
+        ev.evidenceType === "test_plan" &&
+        ev.requirementVersion === requirementVersion &&
+        ev.verificationPlanVersion === latestRevision.verificationPlanVersion,
+    );
+    if (planMatches.length !== 1 || planMatches[0] === undefined) return null;
+    const planEvidence = planMatches[0];
+    if (planEvidence.evidenceId !== latestRevision.planEvidenceId) return null;
+    const casesMatches = allEvidences.filter(
+      (ev) =>
+        ev.evidenceType === "independent_cases" &&
+        ev.requirementVersion === requirementVersion &&
+        ev.verificationPlanVersion === latestRevision.verificationPlanVersion,
+    );
+    if (casesMatches.length !== 1 || casesMatches[0] === undefined) return null;
+    const casesEvidence = casesMatches[0];
+    const node = planEvidence.nodeId !== null ? this.store.getNode(planEvidence.nodeId) : null;
+    const attempt = planEvidence.attemptId !== null ? this.store.getAttempt(planEvidence.attemptId) : null;
+    const validated = validateTesterPlanPair({
+      task: { ...task, evidenceDir: this.evidenceBaseDir },
+      req,
+      planEv: planEvidence,
+      casesEv: casesEvidence,
+      node,
+      attempt,
+      matchingRevisions,
+      allowSuperseded: false,
     });
-    if (!validated.ok || validated.plan === undefined) return null;
+    if (!validated.valid || validated.plan === null) return null;
     return { plan: validated.plan, planEvidence, casesEvidence };
   }
 
@@ -1569,6 +1563,7 @@ export class V02COrchestrator {
     readonly requirementVersion: number;
     readonly candidate: CandidateRecord;
     readonly planVersion: string;
+    readonly planEvidence: EvidenceRecord;
   }): ExecutionNodeRecord {
     const nodes = this.store.listNodes(input.taskId);
     const existing = nodes.find(
@@ -1579,12 +1574,13 @@ export class V02COrchestrator {
     );
     if (existing !== undefined) return existing;
     const develop = this.store.getNode(input.candidate.nodeId);
-    const planEvidence = this.latestPlanEvidence(input.taskId, input.requirementVersion);
+    const { planEvidence } = input;
+    if (planEvidence.nodeId === null || planEvidence.verificationPlanVersion !== input.planVersion) {
+      throw new Error("Verification must depend on the sealed Tester plan for this version.");
+    }
     const deps: { dependsOnNodeId: string; dependencyType: "candidate" | "test_plan" }[] = [];
     if (develop !== null) deps.push({ dependsOnNodeId: develop.nodeId, dependencyType: "candidate" });
-    if (planEvidence?.nodeId !== null && planEvidence?.nodeId !== undefined) {
-      deps.push({ dependsOnNodeId: planEvidence.nodeId, dependencyType: "test_plan" });
-    }
+    deps.push({ dependsOnNodeId: planEvidence.nodeId, dependencyType: "test_plan" });
     return this.createNode({
       taskId: input.taskId,
       nodeKey: `verify:req-v${String(input.requirementVersion)}:cand-${input.candidate.candidateDigest.slice(0, 14)}:plan-${input.planVersion}`,
@@ -1996,6 +1992,7 @@ export class V02COrchestrator {
           requirementVersion: input.node.requirementVersion,
           candidate,
           planVersion: plan.verificationPlanVersion,
+          planEvidence,
         });
         this.setTaskStatus(
           task.taskId,
@@ -2114,6 +2111,7 @@ export class V02COrchestrator {
         requirementVersion: input.node.requirementVersion,
         candidate: finished.candidate,
         planVersion: plan.plan.verificationPlanVersion,
+        planEvidence: plan.planEvidence,
       });
       this.setTaskStatus(
         input.node.taskId,

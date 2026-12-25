@@ -6,11 +6,12 @@ V03-B2 在现有 Vue 3 + TypeScript 本地工作台的任务详情页中补全�
 
 ## 模块边界与复用关系
 
-- `src/diffParser.ts`：统一 Unified Diff 结构化解析器，按文件/Hunk/行号解析增删统计与上下文，内置敏感信息脱敏、二进制文件识别以及总字节数/总行数/单文件行数/单行长度安全截断。
-- `src/workbenchReviewService.ts`：只读审阅聚合、受控 Diff 解析与受控证据读取服务。直接复用现有 SQLite 任务表（`tasks`、`requirement_versions`、`execution_nodes`、`node_dependencies`、`execution_attempts`、`candidates`、`evidences`、`events` 及 `v02c_*` 增量表）、`WorkbenchTaskService` 冻结绑定与配置快照校验、`V02COrchestrator.verifyCandidateAuthorization()`、`resolveReworkHandoff()`、`inspectV02CHardChecks()` 以及 `v02bContracts.ts` 中的运行期报告/计划合同校验。不新增平行状态机，不复制前端授权判定。
+- `src/diffParser.ts`：统一 Unified Diff 结构化解析器，按文件/Hunk/行号解析增删统计与上下文，在 Hunk 行计数内准确区分代码行（含以 `---`、`+++` 开头的删增行）与真实文件头，O(1) 跟踪已输出行数与 Hunk/文件体积上限（延迟物化 Hunk、不输出空 Hunk 与空截断文件壳），统一单行截断契约（含后缀 `…（单行已截断）` 总长不超过 `maxLineChars`），保留完整 `fileSummaries` 与单文件按需读取能力。
+- `src/workbenchEvidenceValidator.ts`：V03-B1、V03-B2 与 `V02COrchestrator` 共享的登记证据完整性与合同校验器。统一执行路径隔离、逐段 `lstatSync` 防符号链接、SHA-256 校验、唯一有效 `candidate_diff` 登记核对、Tester `test_plan`/`independent_cases` 非空节点/尝试身份及 `v02c_plan_revisions` 修订一致性校验、按生命周期推导必要证据缺失诊断（区分未执行 / 缺失 / 损坏 / 历史失效），以及按 `evidenceType` 复用 `v02bContracts.ts` / `isV02CFourRoleReport` 的报告正文身份与合同校验，确保任务列表、任务详情、审阅视图、Diff 接口、受控证据抽屉与编排器授权口径完全一致。
+- `src/workbenchReviewService.ts`：只读审阅聚合、受控 Diff 解析与受控证据读取服务。直接复用现有 SQLite 任务表、`WorkbenchTaskService` 冻结绑定与配置快照校验、`workbenchEvidenceValidator.ts`、`V02COrchestrator.verifyCandidateAuthorization()`、`resolveReworkHandoff()`、`inspectV02CHardChecks()`。当前 `deliverySummary` 与 `hardChecks` 严格绑定当前最新测试方案，绝不回退旧测试方案冒充当前通过，历史方案记录单独标注为已过期展示。不新增平行状态机，不复制前端授权判定。
 - `src/workbench.ts`：在既有回环 HTTP 服务下扩展三个只读 `GET` 接口，完整复用 Host、同源 Origin/Fetch Metadata、HttpOnly 会话 Cookie、参数白名单与脱敏防护；保持 V03-B1 的 `/api/tasks*` 完全兼容，任务列表轮询不携带完整报告和 Diff。
 - `web/src/reviewTypes.ts`：审阅接口前端类型定义。
-- `web/src/components/TaskDetailPanel.vue`：顶部状态、当前最终候选、阻塞原因与交付资格概览，配合 WAI-ARIA 键盘可导航分区标签页（`执行时间线` / `候选与代码 Diff` / `逐项验收证据` / `交付摘要与提交建议` / `配置、额度与诊断`），通过请求序号与 `AbortController` 防止快速切换时旧响应覆盖新内容，并将当前任务、标签、候选与文件状态同步至 URL 以便刷新后只读恢复。
+- `web/src/components/TaskDetailPanel.vue`：顶部状态、当前最终候选、阻塞原因与交付资格概览，配合 WAI-ARIA 键盘可导航分区标签页（`执行时间线` / `候选与代码 Diff` / `逐项验收证据` / `交付摘要与提交建议` / `配置、额度与诊断`），通过请求序号与 `AbortController` 防止快速切换时旧响应覆盖新内容，切换候选时立即中止并清空证据抽屉防止跨候选串扰；当外部最新 `props.task` 与旧审阅缓存冲突或 `/review` 刷新失败时立即停用旧授权展示，始终呈现明确错误诊断与重试按钮。
 - `web/src/components/TaskTimelineSection.vue`：按需求版本、轮次、角色、节点与执行尝试展示真实执行时间线、前置依赖、耗时、失败原因、返工/补测标识、只读裁决记录、分歧分类与计划修订，明确区分离线 Mock 角色、程序验证器（非 Agent）与 Reviewer 独立判断。
 - `web/src/components/TaskCandidateDiffSection.vue`：候选切换与生命周期标识（当前最终候选 / 历史候选 / 已被替代 / 已失效 / 已退回）、三方独立门禁摘要、A→B 返工交接与文件对比、相对冻结基线的封存 Diff 审阅（文件切换、折叠、行号、增删标识与横向滚动）。
 - `web/src/components/TaskAcceptanceSection.vue`：以冻结 `acceptanceCriteria` 为核心的逐项验收视图，分开展示基线验证、候选验证、干净副本重放与硬性检查，隔离当前测试方案与历史过期方案结果，并明确区分程序验证通过、硬性检查通过、Reviewer 同意与编排器最终授权。
@@ -37,6 +38,11 @@ V03-B2 在现有 Vue 3 + TypeScript 本地工作台的任务详情页中补全�
 4. **四重门禁互不替代**：界面与后端均严格区分 `程序验证通过`、`硬性检查通过`、`Reviewer 同意` 与 `编排器最终授权`；程序用例通过但硬性检查失败时，不展示可交付；未执行或缺失记录明确标注缺失，不推断、不补造、不将未执行视为通过。
 5. **A→B 返工审阅口径**：每个候选均展示相对于冻结基线的真实封存 Diff，绝不将两份基线 Diff 简单拼接冒充版本间差异；A→B 的变化通过真实持久化的 `minimalFailureHandoff`、修改文件集合变化与重测重审结论完整呈现。
 6. **中文提交建议来源透明**：优先读取已通过 SHA-256 与结构校验的 Reviewer 审阅报告中的提交建议字段；当前封存报告未提供该字段时，基于冻结任务意图与候选元数据在本地确定性生成，并明确标注为“本地确定性生成（非 Reviewer 原始输出）”，不调用额外模型，不执行任何 Git 写入。
+
+## 补测与刷新
+
+- Tester 的执行轮次、输入版本必须匹配节点，封存的 `planPath`、`casesScriptPath` 必须匹配两份证据。已完成的补测轮次高于现存修订时，报告关键异常，旧方案仅作历史展示。
+- 手动刷新合并列表和审阅更新；后台轮询不会取消主动选择。审阅失败或冲突时停用旧结论，重试先同步任务再核验审阅，二者一致后才恢复资格展示。
 
 ## 离线复验命令
 

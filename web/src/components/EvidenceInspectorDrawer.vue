@@ -59,7 +59,7 @@ const formattedContent = computed(() => {
       </dl>
       <div v-if="!evidence.integrity.valid" class="inline-banner error" role="alert">
         <strong>拒绝展示未校验证据内容</strong>
-        <span>{{ evidence.integrity.reason }}</span>
+        <span><code v-if="evidence.integrity.code">{{ evidence.integrity.code }}</code> {{ evidence.integrity.reason }}</span>
       </div>
       <pre v-else class="ev-pre" tabindex="0">{{ formattedContent }}</pre>
     </template>

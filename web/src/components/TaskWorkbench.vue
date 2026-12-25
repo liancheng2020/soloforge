@@ -17,13 +17,16 @@ const tasks = ref<TaskView[]>([]);
 const selectedTaskId = ref<string | null>(null);
 const loading = ref(true);
 const refreshing = ref(false);
+const refreshNonce = ref(0);
 const showCreate = ref(false);
 const lookupInput = ref("");
 const error = ref<string | null>(null);
 const notice = ref<string | null>(null);
+const conflictedTaskIds = ref<Record<string, boolean>>({});
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let listSequence = 0;
 let selectSequence = 0;
+let listAbort: AbortController | null = null;
 let selectAbort: AbortController | null = null;
 let pollInFlight = false;
 let pollFailures = 0;
@@ -58,13 +61,27 @@ function fail(e: unknown, fallback: string): void {
   error.value = e instanceof Error && e.message.length > 0 ? e.message : fallback;
 }
 
-async function loadTasks(): Promise<void> {
+function isAbortError(e: unknown): boolean {
+  return e instanceof DOMException && e.name === "AbortError";
+}
+
+async function loadTasks(refreshReview = false): Promise<void> {
   const sequence = ++listSequence;
-  const data = await apiRequest<{ tasks: TaskView[] }>("/api/tasks");
-  if (disposed || sequence !== listSequence) return;
-  tasks.value = data.tasks;
-  if (selectedTaskId.value !== null && !data.tasks.some((item) => item.taskId === selectedTaskId.value)) {
-    selectedTaskId.value = null;
+  if (listAbort !== null) listAbort.abort();
+  const controller = new AbortController();
+  listAbort = controller;
+  try {
+    const data = await apiRequest<{ tasks: TaskView[] }>("/api/tasks", { signal: controller.signal });
+    if (disposed || sequence !== listSequence) return;
+    tasks.value = data.tasks;
+    // Publish the refreshed task and nonce in one Vue update.
+    if (refreshReview) refreshNonce.value += 1;
+    if (selectedTaskId.value !== null && !data.tasks.some((item) => item.taskId === selectedTaskId.value)) {
+      selectedTaskId.value = null;
+    }
+  } catch (e) {
+    if (disposed || sequence !== listSequence || isAbortError(e)) return;
+    throw e;
   }
 }
 function schedulePoll(): void {
@@ -78,6 +95,7 @@ function schedulePoll(): void {
   pollTimer = setTimeout(() => {
     pollTimer = undefined;
     if (disposed || pollInFlight || !hasActiveTasks.value) return;
+    if (refreshing.value) return; // refreshAll schedules the next poll on completion.
     pollInFlight = true;
     void loadTasks()
       .then(() => { pollFailures = 0; })
@@ -93,36 +111,61 @@ async function loadConfiguration(): Promise<void> {
   bundle.value = data;
 }
 
-async function selectTask(taskId: string, updateUrl = true): Promise<boolean> {
+async function syncTaskForDetail(taskId: string, select?: { updateUrl: boolean }): Promise<{ ok: boolean; superseded?: boolean; error?: string }> {
   const normalized = taskId.trim();
-  if (normalized.length === 0) return false;
+  if (normalized.length === 0) return { ok: false, error: "任务 ID 无效。" };
+  listSequence += 1;
   const seq = ++selectSequence;
+  if (listAbort !== null) listAbort.abort();
   if (selectAbort !== null) selectAbort.abort();
   const controller = new AbortController();
   selectAbort = controller;
-  error.value = null;
   try {
     const data = await apiRequest<{ task: TaskView }>(
       `/api/tasks/${encodeURIComponent(normalized)}`,
       { signal: controller.signal },
     );
-    if (disposed || seq !== selectSequence) return false;
+    if (disposed || seq !== selectSequence) {
+      return { ok: false, superseded: true };
+    }
+    // An overlapping poll may update the list, but cannot supersede user intent.
+    listSequence += 1;
+    listAbort?.abort();
     upsertTask(data.task);
-    selectedTaskId.value = data.task.taskId;
-    lookupInput.value = data.task.taskId;
-    if (updateUrl) replaceUrlTask(data.task.taskId);
-    return true;
+    if (select) {
+      selectedTaskId.value = data.task.taskId;
+      lookupInput.value = data.task.taskId;
+      refreshNonce.value += 1;
+      if (select.updateUrl) replaceUrlTask(data.task.taskId);
+    }
+    return { ok: true };
   } catch (e) {
-    if (disposed || seq !== selectSequence || (e instanceof DOMException && e.name === "AbortError")) return false;
-    fail(e, "无法读取该任务。");
-    return false;
+    if (disposed || seq !== selectSequence || isAbortError(e)) {
+      return { ok: false, superseded: true };
+    }
+    return { ok: false, error: e instanceof Error && e.message.length > 0 ? e.message : "重新同步任务状态失败。" };
+  }
+}
+async function selectTask(taskId: string, updateUrl = true): Promise<void> {
+  if (!taskId.trim()) return;
+  error.value = null;
+  const result = await syncTaskForDetail(taskId, { updateUrl });
+  if (!result.ok && !result.superseded) error.value = result.error ?? "无法读取该任务。";
+}
+function onTaskConflictChange(payload: { taskId: string; conflicted: boolean }): void {
+  if (payload.conflicted) {
+    conflictedTaskIds.value = { ...conflictedTaskIds.value, [payload.taskId]: true };
+  } else if (conflictedTaskIds.value[payload.taskId]) {
+    const next = { ...conflictedTaskIds.value };
+    delete next[payload.taskId];
+    conflictedTaskIds.value = next;
   }
 }
 async function refreshAll(): Promise<void> {
   error.value = null;
   refreshing.value = true;
   try {
-    await Promise.all([loadTasks(), loadConfiguration()]);
+    await Promise.all([loadTasks(true), loadConfiguration()]);
   } catch (e) {
     fail(e, "刷新任务失败。");
   } finally {
@@ -205,6 +248,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   disposed = true;
+  if (listAbort !== null) listAbort.abort();
   if (selectAbort !== null) selectAbort.abort();
   if (pollTimer !== undefined) clearTimeout(pollTimer);
   pollTimer = undefined;
@@ -225,13 +269,15 @@ function historicalConclusionInvalid(task: TaskView): boolean {
     !task.result.fixtureDeliveryEligible && task.result.diagnostic !== null;
 }
 function taskStatusLabel(task: TaskView): string {
-  if (task.result.fixtureDeliveryEligible) return "离线通过";
   if (historicalConclusionInvalid(task)) return "当前结论无效";
+  if (conflictedTaskIds.value[task.taskId] === true) return "状态冲突待核验";
+  if (task.result.fixtureDeliveryEligible) return "离线通过";
   return statusLabel(task.status);
 }
 function taskStatusClass(task: TaskView): string {
+  if (historicalConclusionInvalid(task) || conflictedTaskIds.value[task.taskId] === true) return "bad";
   if (task.result.fixtureDeliveryEligible) return "ok";
-  if (historicalConclusionInvalid(task) || task.status === "failed" || task.status === "blocked" || task.status === "needs_inspection") return "bad";
+  if (task.status === "failed" || task.status === "blocked" || task.status === "needs_inspection") return "bad";
   return "pending";
 }
 function nodeText(task: TaskView): string {
@@ -267,7 +313,13 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
 
       <div v-else-if="tasks.length > 0" class="task-layout">
         <aside class="task-list" aria-label="任务列表"><div class="list-caption"><span>最近任务</span><span>{{ tasks.length }} 条</span></div><button v-for="task in tasks" :key="task.taskId" type="button" class="task-item" :class="{ selected: task.taskId === selectedTaskId }" @click="selectTask(task.taskId)"><span class="task-item-top"><strong>{{ task.title }}</strong><span class="status-tag" :class="taskStatusClass(task)">{{ taskStatusLabel(task) }}</span></span><code>{{ task.taskId }}</code><span class="task-item-meta">{{ projectName(task) }}</span><span class="task-item-meta">{{ nodeText(task) }} · {{ task.progress.completedNodes }}/{{ task.progress.totalNodes }}</span><small>{{ dateText(task.updatedAt) }}</small></button></aside>
-        <TaskDetailPanel v-if="selectedTask" :task="selectedTask" />
+        <TaskDetailPanel
+          v-if="selectedTask"
+          :task="selectedTask"
+          :refresh-nonce="refreshNonce"
+          :sync-task="syncTaskForDetail"
+          @conflict-change="onTaskConflictChange"
+        />
         <section v-else class="panel empty"><p>请选择一个任务查看状态。</p></section>
       </div>
     </template>

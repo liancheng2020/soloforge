@@ -33,6 +33,11 @@ import type {
   WorkbenchStore,
 } from "./workbench.js";
 import { redactText, redactUnknown, sanitizeThrownError } from "./redaction.js";
+import {
+  auditTaskEvidences,
+  createEvidenceValidationContext,
+  type TaskEvidenceAudit,
+} from "./workbenchEvidenceValidator.js";
 import { normalizeTaskOptionalText, normalizeTaskRequiredText } from "../shared/taskIntent.js";
 
 export const V03B1_TASK_SCHEMA = "v03b1.offline-task-binding.1" as const;
@@ -1135,6 +1140,24 @@ export class WorkbenchTaskService {
     const completed = nodes.filter((node) => node.status === "completed").length;
     const evidenceIntegrity = detail?.evidenceIntegrity ?? [];
     const invalidEvidence = evidenceIntegrity.filter((item) => !item.valid);
+    let evidenceAudit: TaskEvidenceAudit | null = null;
+    const finalCandidate = detail === null
+      ? null
+      : ([...detail.candidates]
+          .filter((candidate) => candidate.requirementVersion === task.currentRequirementVersion)
+          .sort((left, right) => left.round - right.round || left.createdAt.localeCompare(right.createdAt) || left.candidateId.localeCompare(right.candidateId))
+          .at(-1) ?? null);
+    if (detail !== null && orchestrator !== null) {
+      const allPlanRevisions = this.stateStore.listV02CPlanRevisions(task.taskId);
+      evidenceAudit = auditTaskEvidences(
+        createEvidenceValidationContext(task, detail, orchestrator, allPlanRevisions),
+        {
+          finalCandidate,
+          failureObservations: this.stateStore.listV02CFailureObservations(task.taskId),
+          disagreements: this.stateStore.listV02CDisagreements(task.taskId),
+        },
+      );
+    }
     const inFlight = this.inFlight.has(task.taskId);
     const viewOnlyAfterRestart = !inFlight && (task.status === "queued" || task.status === "running" || task.status === "cancelling");
     let result: WorkbenchTaskView["result"] = detail === null
@@ -1186,17 +1209,39 @@ export class WorkbenchTaskService {
       result.fixtureStatus === "passed" &&
       detail !== null && orchestrator !== null
     ) {
-      const finalCandidate = [...detail.candidates]
-        .filter((candidate) => candidate.requirementVersion === task.currentRequirementVersion)
-        .sort((left, right) => left.round - right.round || left.createdAt.localeCompare(right.createdAt))
-        .at(-1);
-      if (finalCandidate === undefined) {
+      if (finalCandidate === null) {
         result = {
           ...result,
           integrityValid: false,
           fixtureStatus: null,
           fixtureDeliveryEligible: false,
           diagnostic: { code: "candidate_missing", message: "当前需求版本缺少最终候选，不能采信历史通过结论。" },
+        };
+      } else if (evidenceAudit !== null && evidenceAudit.finalCandidateDiffCheck !== null && !evidenceAudit.finalCandidateDiffCheck.valid) {
+        result = {
+          ...result,
+          integrityValid: false,
+          fixtureStatus: null,
+          fixtureDeliveryEligible: false,
+          diagnostic: {
+            code: evidenceAudit.finalCandidateDiffCheck.code ?? "candidate_diff_evidence_missing",
+            message: evidenceAudit.finalCandidateDiffCheck.reason,
+          },
+        };
+      } else if (
+        evidenceAudit !== null &&
+        (evidenceAudit.criticalInvalidCount > 0 || evidenceAudit.collabReportError !== null || evidenceAudit.designReportError !== null)
+      ) {
+        const failure = evidenceAudit.criticalFailure;
+        result = {
+          ...result,
+          integrityValid: false,
+          fixtureStatus: null,
+          fixtureDeliveryEligible: false,
+          diagnostic: {
+            code: failure?.code ?? (evidenceAudit.designReportError !== null ? "design_report_validation_failed" : evidenceAudit.collabReportError !== null ? "report_validation_failed" : "critical_evidence_integrity_failed"),
+            message: failure?.message ?? evidenceAudit.designReportError ?? evidenceAudit.collabReportError ?? "最终候选必要证据校验失败，当前结论不可采信。",
+          },
         };
       } else {
         const authorization = orchestrator.verifyCandidateAuthorization(task.taskId, finalCandidate.candidateId);
@@ -1254,15 +1299,22 @@ export class WorkbenchTaskService {
       usage,
       result,
       evidence: {
-        total: detail?.evidences.length ?? 0,
-        valid: evidenceIntegrity.filter((item) => item.valid).length,
-        invalid: invalidEvidence.length,
-        diagnostics: invalidEvidence.map((item) => ({
-          evidenceId: item.evidenceId,
-          evidenceType: item.evidenceType,
-          filePath: item.filePath,
-          reason: item.reason,
-        })),
+        total: evidenceAudit !== null ? evidenceAudit.total : (detail?.evidences.length ?? 0),
+        valid: evidenceAudit !== null ? evidenceAudit.valid : evidenceIntegrity.filter((item) => item.valid).length,
+        invalid: evidenceAudit !== null ? evidenceAudit.invalid : invalidEvidence.length,
+        diagnostics: evidenceAudit !== null
+          ? evidenceAudit.diagnostics.map((item) => ({
+              evidenceId: item.evidenceId,
+              evidenceType: item.evidenceType,
+              filePath: item.filePath,
+              reason: item.reason,
+            }))
+          : invalidEvidence.map((item) => ({
+              evidenceId: item.evidenceId,
+              evidenceType: item.evidenceType,
+              filePath: item.filePath,
+              reason: item.reason,
+            })),
       },
       recovery: {
         inFlight,

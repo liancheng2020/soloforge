@@ -251,7 +251,9 @@ function lineMarker(kind: string): string {
           <template v-else-if="diffResponse?.diff">
             <div v-if="diffResponse.diff.truncated" class="inline-banner warn" role="status">
               <strong>大 Diff 安全截断提示</strong>
-              <span>为防止页面卡顿，本次已省略 {{ diffResponse.diff.omittedLines }} 行内容；可按左侧单个文件切换查看。</span>
+              <span>
+                为防止页面卡顿，本次已省略 {{ diffResponse.diff.omittedLines }} 行内容<template v-if="diffResponse.diff.omittedHunks > 0">、{{ diffResponse.diff.omittedHunks }} 个差异块</template><template v-if="diffResponse.diff.omittedFiles > 0">、{{ diffResponse.diff.omittedFiles }} 个文件展开视图</template>；可按左侧单个文件切换查看。
+              </span>
             </div>
 
             <div class="diff-workspace">
@@ -333,7 +335,9 @@ function lineMarker(kind: string): string {
                         </tbody>
                       </table>
                     </div>
-                    <p v-if="file.truncated" class="trunc-note">该文件已安全截断，省略 {{ file.omittedLines }} 行。</p>
+                    <p v-if="file.truncated" class="trunc-note">
+                      该文件已安全截断，省略 {{ file.omittedLines }} 行<template v-if="file.omittedHunks > 0">、{{ file.omittedHunks }} 个差异块</template>。
+                    </p>
                   </div>
                 </article>
               </div>

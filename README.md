@@ -399,15 +399,15 @@ V03-B1 在现有工作台“任务”页开放新建、预览确认、启动、�
 - **离线复验与截图**：`test/workbenchTaskService.test.ts`（18 项）、`test/taskIntentNormalization.test.ts`（2 项）、`test/workbenchTaskApi.test.ts`（1 项）和 `test/workbenchTaskBrowser.test.ts`（4 项）覆盖上述规范化、状态门禁、跨项目路径、完整绑定摘要、TMPDIR 历史与环境分离、真实 `SIGKILL`、慢轮询、重新预览竞态、数据库任务/编排次数及桌面/窄屏。脱敏截图位于 [docs/screenshots/v03b1](docs/screenshots/v03b1)。
 - **当前开发自检**：`npm test` 固定以最多 3 个测试文件并发执行，全量为 **319 项通过、0 失败、0 跳过**（原有 294 项全部保留）。这仍是开发自检，不代表独立验收通过；V03-B1 不提供差异审阅、人工裁决界面、取消/恢复执行 UI、真实仓库执行、真实模型调用、后台守护、飞书通知或 Git 推送。
 
-## V03-B2 候选代码审阅与验收证据可视化（代码已落盘，待执行构建与测试自检）
+## V03-B2 候选代码审阅与验收证据可视化
 
 V03-B2 在既有“任务”页的任务详情视图中补全只读审阅能力，覆盖执行时间线、候选切换与相对冻结基线的封存 Diff、A→B 返工变化、逐项验收证据、硬性检查、Reviewer 结论与独立性核验、交付摘要以及确定性中文提交建议。详细接口、安全边界与证据关联说明见 [V03-B2 审阅说明](docs/v03b2-review.md)。
 
-- **复用既有编排与证据链**：新增 `src/workbenchReviewService.ts` 与 `src/diffParser.ts`，直接读取现有 SQLite 任务表和任务证据目录，复用 `WorkbenchTaskService` 冻结绑定校验、`V02COrchestrator.verifyCandidateAuthorization()`、`resolveReworkHandoff()`、`inspectV02CHardChecks()` 及 `v02bContracts.ts` 运行时合同校验；未新增平行状态机或前端授权复制逻辑。
-- **只读按需 API 与安全隔离**：在 `src/workbench.ts` 新增三个只读 `GET` 接口（`/api/tasks/:taskId/review`、`/api/tasks/:taskId/candidates/:candidateId/diff`、`/api/tasks/:taskId/evidences/:evidenceId`），延续回环 Host、同源 Origin/Fetch Metadata、HttpOnly 会话 Cookie、参数白名单与脱敏防护，拒绝任意本地文件路径、跨任务/跨候选/跨版本引用及符号链接逃逸；保持 `/api/tasks` 列表轮询精简。
-- **证据完整性分级与四重门禁**：区分“最终候选必要证据链”与“历史非必要证据”；前者损坏或为符号链接时立即撤销 `fixtureDeliveryEligible` 与授权展示，后者仅提示诊断而不误伤最终候选。界面明确区分程序验证、硬性检查、Reviewer 独立审阅与编排器最终授权，且 `realDeliveryAuthorized` 固定为 `false`。
-- **中文工作台审阅界面**：在 `TaskDetailPanel.vue` 中整合顶部结论/阻塞概览与键盘可导航分区（`TaskTimelineSection`、`TaskCandidateDiffSection`、`TaskAcceptanceSection`、`TaskDeliverySummarySection`、`EvidenceInspectorDrawer`），通过请求序号与 `AbortController` 防止快速切换串扰，支持 URL 刷新恢复、长代码横向滚动、文件折叠与 390px 窄屏适配。
-- **自动化测试与验证状态**：已新增 `test/workbenchReviewService.test.ts`、`test/workbenchReviewApi.test.ts` 与 `test/workbenchReviewBrowser.test.ts`（覆盖 AC01～AC14）；受本轮会话环境 auto-mode 分类器阻塞，尚未在终端执行 `npm run typecheck`、`npm run build`、`npm test`、演示命令与真实浏览器截图采集，待恢复命令执行后补充实测结果。
+- **复用既有编排与统一证据校验器**：新增 `src/workbenchEvidenceValidator.ts`、`src/workbenchReviewService.ts` 与 `src/diffParser.ts`，由 V03-B1 与 V03-B2 共享同一份登记证据与合同校验链：统一核对 `candidate_diff` 唯一有效登记记录、路径隔离、逐段防符号链接、SHA-256 与按 `evidenceType` 复用的 `v02bContracts.ts` / `isV02CFourRoleReport` 正文身份校验；Diff 解析器在 Hunk 行计数内区分 `---`/`+++` 代码行与文件头，避免误切文件；未新增平行状态机或前端授权复制逻辑。
+- **只读按需 API 与安全隔离**：在 `src/workbench.ts` 新增三个只读 `GET` 接口（`/api/tasks/:taskId/review`、`/api/tasks/:taskId/candidates/:candidateId/diff`、`/api/tasks/:taskId/evidences/:evidenceId`），延续回环 Host、同源 Origin/Fetch Metadata、HttpOnly 会话 Cookie、参数白名单与脱敏防护，拒绝任意本地文件路径、跨任务/跨候选/跨版本引用及符号链接逃逸；受控证据接口即便未传可选查询参数也始终执行正文身份合同校验，校验失败不返回可信正文；保持 `/api/tasks` 列表轮询精简。
+- **证据完整性分级、四重门禁与旧方案不回退**：区分“最终候选必要证据链”与“历史非必要证据”；前者缺失、损坏、身份不符或为符号链接时，任务列表、任务详情、审阅视图与 Diff 接口同步撤销 `fixtureDeliveryEligible` 与授权展示，后者仅提示诊断而不误伤最终候选。当前 `deliverySummary` 与 `hardChecks` 严格绑定当前最新测试方案，绝不回退旧方案冒充当前通过；`realDeliveryAuthorized` 固定为 `false`。
+- **中文工作台审阅界面**：在 `TaskDetailPanel.vue` 中整合顶部结论/阻塞概览与键盘可导航分区（`TaskTimelineSection`、`TaskCandidateDiffSection`、`TaskAcceptanceSection`、`TaskDeliverySummarySection`、`EvidenceInspectorDrawer`），通过请求序号与 `AbortController` 防止快速切换串扰，切换候选时立即中止并清空证据抽屉；当外部最新 `props.task` 与旧审阅缓存冲突或 `/review` 刷新失败时立即停用旧授权展示，始终呈现错误诊断与重试入口；支持 URL 刷新恢复、长代码横向滚动、文件折叠与 390px 窄屏适配。
+- **离线验证**：在 Node 24.14.1 隔离副本中通过类型检查、构建和 339 项测试（0 跳过），覆盖 Tester 产物错配、补测修订丢失、双向状态冲突、审阅重试和后台轮询。验证使用临时仓库、Mock 角色与真实浏览器，不代表真实模型或交付授权。
 
 ## V02 真实跨模型：当前已实现边界（待独立复核）
 

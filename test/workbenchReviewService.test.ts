@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
-import { parseUnifiedDiff } from "../src/diffParser.js";
+import { DIFF_LINE_TRUNCATION_SUFFIX, parseUnifiedDiff } from "../src/diffParser.js";
 import { redactUnknown } from "../src/redaction.js";
 import { RoleConfigService, type ProjectConfigurationContext } from "../src/roleConfigService.js";
 import { RoleConfigStore, insertSnapshotRecord } from "../src/roleConfigStore.js";
@@ -454,13 +454,42 @@ describe("V03-B2 WorkbenchReviewService", () => {
       assert.ok(pausedReview.timeline.planRevisions.length >= 2, "should have at least two plan revisions");
       const pausedCand = pausedReview.candidates.at(-1)!;
       assert.equal(pausedCand.threeWayGate.programmaticVerification.status, "stale");
+      assert.equal(pausedCand.threeWayGate.hardChecks.status, "stale");
       assert.equal(pausedCand.threeWayGate.reviewerJudgment.status, "stale");
       assert.equal(pausedCand.threeWayGate.orchestratorAuthorization.authorized, false);
+      assert.equal(pausedCand.hardChecks.length, 0, "stale old-plan hardChecks must not populate current hardChecks");
+      assert.equal(pausedCand.historicalHardChecks.length, 3, "old-plan hardChecks must be retained separately as historical");
+      assert.ok(pausedCand.historicalHardChecksPlanVersion !== null && pausedCand.historicalHardChecksPlanVersion !== pausedCand.currentPlanVersion);
       assert.equal(pausedReview.deliverySummary.fixtureDeliveryEligible, false);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.status, "stale");
+      assert.equal(pausedReview.deliverySummary.verificationSummary.executed, false);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.passed, null);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.totalCases, 0);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.passedCases, 0);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.cleanReplayVerified, null);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.hardChecksStatus, "stale");
+      assert.equal(pausedReview.deliverySummary.verificationSummary.hardChecksPassed, 0);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.hardChecksTotal, 0);
+      assert.ok(pausedReview.deliverySummary.verificationSummary.historicalFallback !== null);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.historicalFallback.passedCases, 4);
+      assert.equal(pausedReview.deliverySummary.verificationSummary.historicalFallback.totalCases, 4);
+      assert.equal(pausedReview.deliverySummary.reviewSummary.status, "stale");
+      assert.equal(pausedReview.deliverySummary.reviewSummary.executed, false);
+      assert.equal(pausedReview.deliverySummary.reviewSummary.verdict, null);
+      assert.ok(pausedReview.deliverySummary.reviewSummary.historicalFallback !== null);
       for (const ac of pausedCand.criteriaEvidence) {
         assert.equal(ac.status, "invalidated", "old plan results must be marked invalidated once plan v2 exists");
         assert.equal(ac.currentProgrammaticResults.length, 0);
         assert.ok(ac.historicalProgrammaticResults.length >= 1);
+        assert.equal(ac.verificationLayers.candidateVerification.executed, false);
+        assert.equal(ac.verificationLayers.candidateVerification.stale, true);
+        assert.equal(ac.verificationLayers.candidateVerification.passed, null);
+        assert.equal(ac.verificationLayers.cleanCopyReplay.executed, false);
+        assert.equal(ac.verificationLayers.cleanCopyReplay.stale, true);
+        assert.equal(ac.verificationLayers.cleanCopyReplay.passed, null);
+        assert.equal(ac.verificationLayers.hardChecks.executed, false);
+        assert.equal(ac.verificationLayers.hardChecks.stale, true);
+        assert.equal(ac.verificationLayers.hardChecks.passed, null);
       }
 
       // Run full supplement_correct to completion and verify both historical and current plan records are separated
@@ -729,7 +758,7 @@ describe("V03-B2 WorkbenchReviewService", () => {
       "@@ -1,2 +1,50 @@",
       " const a = '<script>alert(1)</script><img src=x onerror=alert(2)>';",
       "-const secret = 'sk-1234567890abcdef1234567890abcdef';",
-      "+const safe = 'x'.repeat(3000) + '<script>evil()</script>';",
+      `+const safe = '${"x".repeat(3000)}<script>evil()</script>';`,
     ];
     for (let i = 0; i < 45; i += 1) {
       lines.push(`+const line_${String(i)} = "${"A".repeat(120)}";`);
@@ -737,12 +766,571 @@ describe("V03-B2 WorkbenchReviewService", () => {
     const parsed = parseUnifiedDiff(lines.join("\n"), { maxTotalLines: 10, maxLinesPerFile: 10, maxLineChars: 120 });
     assert.equal(parsed.files.length, 1);
     assert.equal(parsed.truncated, true);
-    assert.ok(parsed.omittedLines > 0);
+    assert.equal(parsed.omittedLines, 38);
+    assert.equal(parsed.omittedHunks, 0);
+    assert.equal(parsed.omittedFiles, 0);
     assert.equal(parsed.additions, 46);
     assert.equal(parsed.deletions, 1);
     const firstLines = parsed.files[0]!.hunks[0]!.lines;
+    assert.equal(firstLines.length, 10, "maxTotalLines/maxLinesPerFile limit must cap emitted body lines at 10");
     assert.equal(firstLines[0]!.content.includes("<script>"), true, "raw text preserved for safe Vue text interpolation");
     assert.equal(firstLines[1]!.content.includes("sk-1234567890abcdef1234567890abcdef"), false, "secrets must be redacted");
     assert.equal(firstLines[2]!.lineTruncated, true);
+    assert.equal(firstLines[2]!.content.endsWith(DIFF_LINE_TRUNCATION_SUFFIX), true);
+    assert.equal(firstLines[2]!.content.length, 120, "truncated line including suffix must strictly satisfy maxLineChars");
+    assert.equal(firstLines[2]!.content.startsWith("const safe = '"), true);
+    assert.equal(firstLines[2]!.content.includes("evil()"), false, "tail beyond maxLineChars must be truncated");
+  });
+
+  it("P2-1: keeps hunk lines starting with --- or +++ inside the hunk and parses consecutive hunks and multi-file diffs", () => {
+    const diffText = [
+      "diff --git a/src/counter.ts b/src/counter.ts",
+      "--- a/src/counter.ts",
+      "+++ b/src/counter.ts",
+      "@@ -1,5 +1,5 @@",
+      " let count = 1;",
+      "---count;",
+      "+++count;",
+      "--- keep-delete-with-space;",
+      "+++ keep-add-with-space;",
+      " return count;",
+      "@@ -20,2 +20,3 @@",
+      " const tail = 1;",
+      "+const addedTail = 2;",
+      " export { tail };",
+      "\\ No newline at end of file",
+      "--- a/src/second.ts",
+      "+++ b/src/second.ts",
+      "@@ -1,1 +1,2 @@",
+      " export const second = 1;",
+      "+export const extra = 2;",
+    ].join("\n");
+    const parsed = parseUnifiedDiff(diffText);
+    assert.equal(parsed.files.length, 2);
+    assert.equal(parsed.fileSummaries.length, 2);
+    assert.equal(parsed.files[0]!.path, "src/counter.ts");
+    assert.equal(parsed.files[0]!.hunks.length, 2);
+    assert.equal(parsed.files[0]!.additions, 3);
+    assert.equal(parsed.files[0]!.deletions, 2);
+    const firstHunkLines = parsed.files[0]!.hunks[0]!.lines;
+    assert.equal(firstHunkLines.length, 6);
+    assert.equal(firstHunkLines[1]!.kind, "delete");
+    assert.equal(firstHunkLines[1]!.content, "--count;");
+    assert.equal(firstHunkLines[1]!.oldLineNumber, 2);
+    assert.equal(firstHunkLines[2]!.kind, "add");
+    assert.equal(firstHunkLines[2]!.content, "++count;");
+    assert.equal(firstHunkLines[2]!.newLineNumber, 2);
+    assert.equal(firstHunkLines[3]!.kind, "delete");
+    assert.equal(firstHunkLines[3]!.content, "-- keep-delete-with-space;");
+    assert.equal(firstHunkLines[4]!.kind, "add");
+    assert.equal(firstHunkLines[4]!.content, "++ keep-add-with-space;");
+    assert.equal(parsed.files[0]!.hunks[1]!.lines.at(-1)!.kind, "meta");
+    assert.equal(parsed.files[1]!.path, "src/second.ts");
+    assert.equal(parsed.files[1]!.additions, 1);
+    assert.equal(parsed.files[1]!.deletions, 0);
+  });
+
+  it("P1-2: revokes delivery eligibility across B1 list/detail, B2 review and Diff API when final candidate_diff registration is missing or digest-mismatched", async () => {
+    await withReviewFixture(async (fixture) => {
+      const taskId = await fixture.seedScenarioTask({
+        key: "review-p12-cand-diff-0001",
+        title: "P1-2 候选 Diff 登记反例",
+        scenario: "normal",
+      });
+      const initial = fixture.reviewService.getReview(taskId);
+      assert.equal(initial.deliverySummary.fixtureDeliveryEligible, true);
+      const candA = initial.candidates[0]!;
+      const candB = initial.candidates[1]!;
+      const diffEvA = fixture.stateStore.listEvidences(taskId).find((e) => e.evidenceType === "candidate_diff" && e.candidateId === candA.candidateId)!;
+      const diffEvB = fixture.stateStore.listEvidences(taskId).find((e) => e.evidenceType === "candidate_diff" && e.candidateId === candB.candidateId)!;
+
+      // Counterexample 1: Replace final candidate B's candidate_diff candidate_digest with candidate A's digest
+      const db1 = new DatabaseSync(fixture.db);
+      try {
+        db1.prepare("UPDATE evidences SET candidate_digest = ? WHERE evidence_id = ?").run(candA.candidateDigest, diffEvB.evidenceId);
+      } finally {
+        db1.close();
+      }
+      const listAfterMismatch = fixture.taskService.list().find((item) => item.taskId === taskId)!;
+      const getAfterMismatch = fixture.taskService.get(taskId);
+      const revAfterMismatch = fixture.reviewService.getReview(taskId);
+      const diffAfterMismatch = fixture.reviewService.getCandidateDiff(taskId, candB.candidateId);
+      assert.equal(listAfterMismatch.result.fixtureDeliveryEligible, false, "B1 list must revoke eligibility on mismatched candidate_diff digest");
+      assert.equal(getAfterMismatch.result.fixtureDeliveryEligible, false, "B1 detail must revoke eligibility on mismatched candidate_diff digest");
+      assert.equal(revAfterMismatch.deliverySummary.fixtureDeliveryEligible, false, "B2 review must revoke eligibility on mismatched candidate_diff digest");
+      assert.equal(revAfterMismatch.task.result.fixtureDeliveryEligible, false);
+      assert.equal(revAfterMismatch.candidates[1]!.threeWayGate.orchestratorAuthorization.authorized, false);
+      assert.equal(revAfterMismatch.candidates[1]!.diffSummary.integrityValid, false);
+      assert.equal(diffAfterMismatch.integrityValid, false);
+      assert.ok(revAfterMismatch.evidenceIntegrity.criticalInvalidCount >= 1);
+
+      // Counterexample 2: Delete final candidate B's candidate_diff DB registration row completely
+      const db2 = new DatabaseSync(fixture.db);
+      try {
+        db2.prepare("DELETE FROM evidences WHERE evidence_id = ?").run(diffEvB.evidenceId);
+      } finally {
+        db2.close();
+      }
+      const listAfterDelete = fixture.taskService.list().find((item) => item.taskId === taskId)!;
+      const getAfterDelete = fixture.taskService.get(taskId);
+      const revAfterDelete = fixture.reviewService.getReview(taskId);
+      const diffAfterDelete = fixture.reviewService.getCandidateDiff(taskId, candB.candidateId);
+      assert.equal(listAfterDelete.result.fixtureDeliveryEligible, false, "B1 list must revoke eligibility when candidate_diff row is missing");
+      assert.equal(getAfterDelete.result.fixtureDeliveryEligible, false, "B1 detail must revoke eligibility when candidate_diff row is missing");
+      assert.equal(revAfterDelete.deliverySummary.fixtureDeliveryEligible, false, "B2 review must revoke eligibility when candidate_diff row is missing");
+      assert.equal(revAfterDelete.candidates[1]!.threeWayGate.orchestratorAuthorization.authorized, false);
+      assert.equal(revAfterDelete.candidates[1]!.diffSummary.integrityValid, false);
+      assert.equal(diffAfterDelete.integrityValid, false);
+      assert.equal(diffAfterDelete.diff, null);
+      assert.ok(revAfterDelete.evidenceIntegrity.criticalInvalidCount >= 1);
+
+      // Restore B's row and delete A's historical candidate_diff row -> B must stay eligible
+      const db3 = new DatabaseSync(fixture.db);
+      try {
+        db3.prepare(
+          "INSERT INTO evidences (evidence_id, task_id, node_id, attempt_id, candidate_id, candidate_digest, requirement_version, verification_plan_version, evidence_type, content_sha256, file_path, summary_json, valid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run(
+          diffEvB.evidenceId,
+          diffEvB.taskId,
+          diffEvB.nodeId,
+          diffEvB.attemptId,
+          diffEvB.candidateId,
+          diffEvB.candidateDigest,
+          diffEvB.requirementVersion,
+          diffEvB.verificationPlanVersion,
+          diffEvB.evidenceType,
+          diffEvB.contentSha256,
+          diffEvB.filePath,
+          JSON.stringify(diffEvB.summary),
+          diffEvB.valid ? 1 : 0,
+          diffEvB.createdAt,
+        );
+        db3.prepare("DELETE FROM evidences WHERE evidence_id = ?").run(diffEvA.evidenceId);
+      } finally {
+        db3.close();
+      }
+      const revAfterHistDelete = fixture.reviewService.getReview(taskId);
+      assert.equal(revAfterHistDelete.deliverySummary.fixtureDeliveryEligible, true, "deleting historical non-critical candidate_diff must not revoke valid final candidate B");
+      assert.equal(revAfterHistDelete.candidates[0]!.diffSummary.integrityValid, false);
+      assert.equal(revAfterHistDelete.candidates[1]!.diffSummary.integrityValid, true);
+    });
+  });
+
+  it("P1-3: rejects report-body identity mismatch in controlled getEvidence (without query params) and revokes eligibility across B1/B2", async () => {
+    await withReviewFixture(async (fixture) => {
+      const taskId = await fixture.seedScenarioTask({
+        key: "review-p13-body-mismatch-0001",
+        title: "P1-3 证据正文身份不一致反例",
+        scenario: "normal",
+      });
+      const initial = fixture.reviewService.getReview(taskId);
+      assert.equal(initial.deliverySummary.fixtureDeliveryEligible, true);
+      const candA = initial.candidates[0]!;
+      const candB = initial.candidates[1]!;
+      const evidences = fixture.stateStore.listEvidences(taskId);
+      const verEvA = evidences.find((e) => e.evidenceType === "verification_report" && e.candidateId === candA.candidateId)!;
+      const verEvB = evidences.find((e) => e.evidenceType === "verification_report" && e.candidateId === candB.candidateId)!;
+
+      // Replace candidate B's verification_report file_path & content_sha256 with candidate A's real verification report
+      const db = new DatabaseSync(fixture.db);
+      try {
+        db.prepare("UPDATE evidences SET file_path = ?, content_sha256 = ? WHERE evidence_id = ?")
+          .run(verEvA.filePath, verEvA.contentSha256, verEvB.evidenceId);
+      } finally {
+        db.close();
+      }
+
+      // Controlled getEvidence WITHOUT optional query params must still validate report body identity and refuse trusted body
+      const evRes = fixture.reviewService.getEvidence(taskId, verEvB.evidenceId);
+      assert.equal(evRes.integrity.valid, false, "getEvidence must reject body identity mismatch even without query params");
+      assert.ok(evRes.integrity.code !== null);
+      assert.equal(evRes.contentFormat, "unavailable");
+      assert.equal(evRes.content, null);
+
+      // B1 list, B1 detail, B2 review and AC matrix must all reflect the revocation consistently
+      const listTask = fixture.taskService.list().find((item) => item.taskId === taskId)!;
+      const detailTask = fixture.taskService.get(taskId);
+      const rev = fixture.reviewService.getReview(taskId);
+      assert.equal(listTask.result.fixtureDeliveryEligible, false);
+      assert.equal(detailTask.result.fixtureDeliveryEligible, false);
+      assert.equal(rev.deliverySummary.fixtureDeliveryEligible, false);
+      assert.equal(rev.candidates[1]!.threeWayGate.orchestratorAuthorization.authorized, false);
+      assert.equal(rev.candidates[1]!.threeWayGate.programmaticVerification.status, "invalid_evidence");
+      assert.equal(rev.candidates[1]!.criteriaEvidence.every((ac) => ac.status === "invalidated"), true);
+      assert.ok(rev.evidenceIntegrity.criticalInvalidCount >= 1);
+    });
+  });
+
+  it("R2 P2-3: bounds 5000-hunk and 150-file diffs with zero empty hunks while preserving exact counts, line numbers and per-file reading", () => {
+    // 1. 5000 hunks in a single file with 10-line body limit
+    const hugeLines: string[] = [
+      "diff --git a/src/huge-hunks.ts b/src/huge-hunks.ts",
+      "--- a/src/huge-hunks.ts",
+      "+++ b/src/huge-hunks.ts",
+    ];
+    for (let i = 0; i < 5000; i += 1) {
+      const lineNo = i * 10 + 1;
+      hugeLines.push(`@@ -${String(lineNo)},1 +${String(lineNo)},1 @@ fn_${String(i)}`);
+      hugeLines.push(`-const old_${String(i)} = ${String(i)};`);
+      hugeLines.push(`+const next_${String(i)} = ${String(i + 1)};`);
+    }
+    const parsedHuge = parseUnifiedDiff(hugeLines.join("\n"), { maxTotalLines: 10, maxLinesPerFile: 10 });
+    assert.equal(parsedHuge.files.length, 1);
+    assert.equal(parsedHuge.fileSummaries.length, 1);
+    assert.equal(parsedHuge.additions, 5000);
+    assert.equal(parsedHuge.deletions, 5000);
+    assert.equal(parsedHuge.truncated, true);
+    assert.equal(parsedHuge.omittedLines, 9990);
+    assert.equal(parsedHuge.omittedHunks, 4995);
+    assert.equal(parsedHuge.omittedFiles, 0);
+    const hugeFile = parsedHuge.files[0]!;
+    assert.equal(hugeFile.hunks.length, 5, "must NOT emit 4995 empty hunks");
+    assert.equal(hugeFile.omittedHunks, 4995);
+    assert.equal(hugeFile.omittedLines, 9990);
+    assert.equal(hugeFile.hunks.every((h) => h.lines.length > 0), true, "zero empty hunks permitted");
+    assert.equal(hugeFile.hunks.reduce((sum, h) => sum + h.lines.length, 0), 10);
+    assert.equal(hugeFile.hunks[0]!.lines[0]!.oldLineNumber, 1);
+    assert.equal(hugeFile.hunks[0]!.lines[1]!.newLineNumber, 1);
+    assert.equal(hugeFile.hunks[4]!.lines[0]!.oldLineNumber, 41);
+    assert.equal(hugeFile.hunks[4]!.lines[1]!.newLineNumber, 41);
+
+    // 2. 150 files x 5 hunks each -> bounded structure + accurate fileSummaries + full per-file lookup
+    const multiLines: string[] = [];
+    for (let f = 0; f < 150; f += 1) {
+      const filePath = `src/stress-file-${String(f)}.ts`;
+      multiLines.push(`diff --git a/${filePath} b/${filePath}`);
+      multiLines.push(`--- a/${filePath}`);
+      multiLines.push(`+++ b/${filePath}`);
+      for (let h = 0; h < 5; h += 1) {
+        const ln = h * 20 + 1;
+        multiLines.push(`@@ -${String(ln)},1 +${String(ln)},1 @@`);
+        multiLines.push(`-export const f${String(f)}_h${String(h)} = 0;`);
+        multiLines.push(`+export const f${String(f)}_h${String(h)} = 1;`);
+      }
+    }
+    const multiDiffText = multiLines.join("\n");
+    const parsedMulti = parseUnifiedDiff(multiDiffText, {
+      maxTotalLines: 20,
+      maxLinesPerFile: 10,
+      maxTotalHunks: 10,
+      maxHunksPerFile: 5,
+      maxFiles: 5,
+    });
+    assert.equal(parsedMulti.fileSummaries.length, 150, "all 150 files must remain selectable in fileSummaries");
+    assert.equal(parsedMulti.additions, 750);
+    assert.equal(parsedMulti.deletions, 750);
+    assert.equal(parsedMulti.truncated, true);
+    assert.ok(parsedMulti.files.length <= 5 && parsedMulti.files.length >= 1);
+    assert.ok(parsedMulti.omittedFiles >= 145);
+    assert.ok(parsedMulti.omittedHunks >= 740);
+    assert.ok(parsedMulti.omittedLines >= 1480);
+    assert.equal(parsedMulti.files.every((file) => file.hunks.length > 0 && file.hunks.every((h) => h.lines.length > 0)), true);
+    const totalEmittedHunks = parsedMulti.files.reduce((sum, file) => sum + file.hunks.length, 0);
+    const totalEmittedLines = parsedMulti.files.reduce(
+      (sum, file) => sum + file.hunks.reduce((hs, h) => hs + h.lines.length, 0),
+      0,
+    );
+    assert.ok(totalEmittedHunks <= 10);
+    assert.ok(totalEmittedLines <= 20);
+
+    // Per-file lookup of the 150th file must return all 5 hunks with exact line numbers
+    const singleFile = parseUnifiedDiff(multiDiffText, { fileFilter: "src/stress-file-149.ts" });
+    assert.equal(singleFile.selectedFile, "src/stress-file-149.ts");
+    assert.equal(singleFile.selectedFileFound, true);
+    assert.equal(singleFile.fileSummaries.length, 150);
+    assert.equal(singleFile.files.length, 1);
+    assert.equal(singleFile.files[0]!.path, "src/stress-file-149.ts");
+    assert.equal(singleFile.files[0]!.hunks.length, 5);
+    assert.equal(singleFile.files[0]!.additions, 5);
+    assert.equal(singleFile.files[0]!.deletions, 5);
+    assert.equal(singleFile.files[0]!.hunks[4]!.lines[0]!.oldLineNumber, 81);
+    assert.equal(singleFile.files[0]!.hunks[4]!.lines[1]!.newLineNumber, 81);
+  });
+
+  it("R2 P1-1: enforces Tester execution identity and plan revision matching for test_plan and independent_cases across B1, B2, controlled evidence, AC matrix and orchestrator", async () => {
+    await withReviewFixture(async (fixture) => {
+      const taskId = await fixture.seedScenarioTask({
+        key: "review-r2-p11-tester-identity-0001",
+        title: "R2 P1-1 Tester 身份与方案修订一致性反例",
+        scenario: "normal",
+      });
+      const initial = fixture.reviewService.getReview(taskId);
+      assert.equal(initial.deliverySummary.fixtureDeliveryEligible, true);
+      const candB = initial.candidates[1]!;
+      const taskRecord = fixture.stateStore.getTask(taskId)!;
+      const orchestrator = new V02COrchestrator(fixture.stateStore, taskRecord.evidenceDir);
+      const evidences = fixture.stateStore.listEvidences(taskId);
+      const planEv = evidences.find((e) => e.evidenceType === "test_plan")!;
+      const casesEv = evidences.find((e) => e.evidenceType === "independent_cases")!;
+      const devEv = evidences.find((e) => e.evidenceType === "developer_report" && e.candidateId === candB.candidateId)!;
+      const planRev = fixture.stateStore.listV02CPlanRevisions(taskId)[0]!;
+
+      const assertAllSurfacesRejected = (label: string): void => {
+        const auth = orchestrator.verifyCandidateAuthorization(taskId, candB.candidateId);
+        assert.equal(auth.authorized, false, `${label}: orchestrator must reject authorization`);
+        const listTask = fixture.taskService.list().find((item) => item.taskId === taskId)!;
+        const detailTask = fixture.taskService.get(taskId);
+        const review = fixture.reviewService.getReview(taskId);
+        const controlledPlan = fixture.reviewService.getEvidence(taskId, planEv.evidenceId);
+        const controlledCases = fixture.reviewService.getEvidence(taskId, casesEv.evidenceId);
+        assert.equal(listTask.result.fixtureDeliveryEligible, false, `${label}: B1 list must revoke eligibility`);
+        assert.equal(detailTask.result.fixtureDeliveryEligible, false, `${label}: B1 detail must revoke eligibility`);
+        assert.ok(detailTask.evidence.invalid >= 1, `${label}: B1 evidence stats must report invalid`);
+        assert.equal(review.deliverySummary.fixtureDeliveryEligible, false, `${label}: B2 review must revoke eligibility`);
+        assert.equal(review.task.result.fixtureDeliveryEligible, false, `${label}: B2 task view must revoke eligibility`);
+        assert.ok(review.evidenceIntegrity.criticalInvalidCount >= 1, `${label}: B2 integrity must flag critical invalid`);
+        assert.equal(review.candidates[1]!.threeWayGate.orchestratorAuthorization.authorized, false, `${label}: candidate auth must be false`);
+        assert.equal(review.candidates[1]!.criteriaEvidence.every((ac) => ac.status === "invalidated"), true, `${label}: AC matrix must invalidate`);
+        assert.equal(controlledPlan.integrity.valid, false, `${label}: controlled test_plan must be rejected`);
+        assert.equal(controlledPlan.contentFormat, "unavailable");
+        assert.equal(controlledPlan.content, null);
+        assert.equal(controlledCases.integrity.valid, false, `${label}: controlled independent_cases must be rejected`);
+        assert.equal(controlledCases.contentFormat, "unavailable");
+        assert.equal(controlledCases.content, null);
+      };
+
+      const tester = fixture.stateStore.getAttempt(planEv.attemptId!)!;
+      const db = new DatabaseSync(fixture.db);
+      try {
+        const update = db.prepare("UPDATE execution_attempts SET round = ?, input_version = ?, artifact_refs_json = ? WHERE attempt_id = ?");
+        for (const change of [
+          { round: tester.round + 1 },
+          { inputVersion: "unrelated-input" },
+          { artifactRefs: { ...tester.artifactRefs, planPath: "other/plan.json" } },
+          { artifactRefs: { ...tester.artifactRefs, casesScriptPath: "other/cases.mjs" } },
+        ]) {
+          const changed = { ...tester, ...change };
+          update.run(changed.round, changed.inputVersion, JSON.stringify(changed.artifactRefs), tester.attemptId);
+          assertAllSurfacesRejected(Object.keys(change).join(","));
+        }
+        update.run(tester.round, tester.inputVersion, JSON.stringify(tester.artifactRefs), tester.attemptId);
+        assert.equal(orchestrator.verifyCandidateAuthorization(taskId, candB.candidateId).authorized, true);
+      } finally {
+        db.close();
+      }
+
+      // Counterexample 1: Clear node_id and attempt_id on BOTH test_plan and independent_cases
+      const db1 = new DatabaseSync(fixture.db);
+      try {
+        db1.prepare("UPDATE evidences SET node_id = NULL, attempt_id = NULL WHERE evidence_id IN (?, ?)").run(planEv.evidenceId, casesEv.evidenceId);
+      } finally {
+        db1.close();
+      }
+      assertAllSurfacesRejected("counterexample-1-null-node-and-attempt");
+
+      // Counterexample 2: Restore test_plan, bind independent_cases to Developer node/attempt
+      const db2 = new DatabaseSync(fixture.db);
+      try {
+        db2.prepare("UPDATE evidences SET node_id = ?, attempt_id = ? WHERE evidence_id = ?").run(planEv.nodeId, planEv.attemptId, planEv.evidenceId);
+        db2.prepare("UPDATE evidences SET node_id = ?, attempt_id = ? WHERE evidence_id = ?").run(devEv.nodeId, devEv.attemptId, casesEv.evidenceId);
+      } finally {
+        db2.close();
+      }
+      assertAllSurfacesRejected("counterexample-2-cases-bound-to-developer");
+
+      // Counterexample 3a: Restore cases binding, mismatch plan revision record (wrong plan_evidence_id & tester_session_id)
+      const db3 = new DatabaseSync(fixture.db);
+      try {
+        db3.prepare("UPDATE evidences SET node_id = ?, attempt_id = ? WHERE evidence_id = ?").run(casesEv.nodeId, casesEv.attemptId, casesEv.evidenceId);
+        db3.prepare("UPDATE v02c_plan_revisions SET plan_evidence_id = ?, tester_session_id = ? WHERE id = ?")
+          .run("ev-mismatched-plan", "session-mismatched", planRev.id);
+      } finally {
+        db3.close();
+      }
+      assertAllSurfacesRejected("counterexample-3a-mismatched-plan-revision");
+
+      // Counterexample 3b: Delete current plan revision record completely
+      const db4 = new DatabaseSync(fixture.db);
+      try {
+        db4.prepare("DELETE FROM v02c_plan_revisions WHERE id = ?").run(planRev.id);
+      } finally {
+        db4.close();
+      }
+      assertAllSurfacesRejected("counterexample-3b-deleted-plan-revision");
+    });
+  });
+
+  it("does not promote historical results when the latest supplemental revision disappears", async () => {
+    await withReviewFixture(async (fixture) => {
+      for (const maxStagesToExecute of [6, 30]) {
+        const id = await fixture.seedScenarioTask({
+          key: `review-missing-revision-${maxStagesToExecute}`,
+          title: "最新补测修订丢失",
+          scenario: "supplement_correct",
+          maxStagesToExecute,
+        });
+        const task = fixture.stateStore.getTask(id)!;
+        const orchestrator = new V02COrchestrator(fixture.stateStore, task.evidenceDir);
+        const plan = orchestrator.latestPlanArtifacts(id, task.currentRequirementVersion)!;
+        assert.equal(plan.plan.planRevision, 2);
+        const db = new DatabaseSync(fixture.db);
+        try {
+          assert.equal(db.prepare("DELETE FROM v02c_plan_revisions WHERE task_id = ? AND revision = 2").run(id).changes, 1);
+        } finally {
+          db.close();
+        }
+        const review = fixture.reviewService.getReview(id);
+        const candidate = review.candidates.at(-1)!;
+        assert.equal(orchestrator.latestPlanArtifacts(id, task.currentRequirementVersion), null);
+        assert.equal(candidate.currentPlanVersion, plan.plan.verificationPlanVersion);
+        assert.ok(review.evidenceIntegrity.criticalInvalidCount > 0);
+        assert.equal(review.deliverySummary.fixtureDeliveryEligible, false);
+        assert.equal(fixture.taskService.get(id).result.fixtureDeliveryEligible, false);
+        assert.equal(review.deliverySummary.verificationSummary.passedCases, 0);
+        assert.equal(candidate.hardChecks.length, 0);
+        assert.ok(candidate.criteriaEvidence.every(ac => ac.status === "invalidated" && ac.reviewerCurrent === null));
+        assert.ok(candidate.verifications.some(v => !v.isCurrentPlan && v.integrityValid));
+        assert.equal(fixture.reviewService.getEvidence(id, plan.planEvidence.evidenceId).integrity.valid, false);
+      }
+    });
+  });
+
+  it("R2 P2-1: diagnoses missing required evidences (design_report, review_report, collab_report) and distinguishes not_executed, missing, corrupted and historical_invalid", async () => {
+    await withReviewFixture(async (fixture) => {
+      const taskId = await fixture.seedScenarioTask({
+        key: "review-r2-p21-missing-required-0001",
+        title: "R2 P2-1 必要证据缺失诊断",
+        scenario: "normal",
+      });
+      const queuedId = await fixture.seedScenarioTask({
+        key: "review-r2-p21-queued-0002",
+        title: "R2 P2-1 未执行排队态",
+        scenario: "normal",
+        run: false,
+      });
+      const hardFailId = await fixture.seedScenarioTask({
+        key: "review-r2-p21-hardfail-0003",
+        title: "R2 P2-1 Reviewer 未执行态",
+        scenario: "authority_violation",
+      });
+      const pausedSupplementId = await fixture.seedScenarioTask({
+        key: "review-r2-p21-stale-0004",
+        title: "R2 P2-1 补测过期态",
+        scenario: "supplement_correct",
+        maxStagesToExecute: 6,
+      });
+
+      // Baseline lifecycle checks: not_executed & stale must NOT produce false missing diagnostics
+      const queuedRev = fixture.reviewService.getReview(queuedId);
+      assert.equal(queuedRev.evidenceIntegrity.missingCount, 0);
+      assert.equal(queuedRev.evidenceIntegrity.criticalInvalidCount, 0);
+      assert.equal(queuedRev.deliverySummary.verificationSummary.status, "not_executed");
+      assert.equal(queuedRev.deliverySummary.reviewSummary.status, "not_executed");
+
+      const hardRev = fixture.reviewService.getReview(hardFailId);
+      assert.equal(hardRev.evidenceIntegrity.missingCount, 0);
+      assert.equal(hardRev.evidenceIntegrity.criticalInvalidCount, 0);
+      assert.equal(hardRev.deliverySummary.reviewSummary.status, "not_executed");
+
+      const staleRev = fixture.reviewService.getReview(pausedSupplementId);
+      assert.equal(staleRev.evidenceIntegrity.missingCount, 0);
+      assert.equal(staleRev.evidenceIntegrity.criticalInvalidCount, 0);
+      assert.equal(staleRev.deliverySummary.verificationSummary.status, "stale");
+      assert.equal(staleRev.deliverySummary.reviewSummary.status, "stale");
+
+      const initial = fixture.reviewService.getReview(taskId);
+      assert.equal(initial.deliverySummary.fixtureDeliveryEligible, true);
+      assert.equal(initial.evidenceIntegrity.missingCount, 0);
+      assert.equal(initial.evidenceIntegrity.corruptedCount, 0);
+      const candB = initial.candidates[1]!;
+      const allEvs = fixture.stateStore.listEvidences(taskId);
+      const designEv = allEvs.find((e) => e.evidenceType === "design_report")!;
+      const reviewEv = allEvs.find((e) => e.evidenceType === "review_report" && e.candidateId === candB.candidateId)!;
+      const collabEv = allEvs.find((e) => e.evidenceType === "collab_report")!;
+
+      const restoreEvidenceRow = (ev: typeof designEv): void => {
+        const db = new DatabaseSync(fixture.db);
+        try {
+          db.prepare(
+            "INSERT INTO evidences (evidence_id, task_id, node_id, attempt_id, candidate_id, candidate_digest, requirement_version, verification_plan_version, evidence_type, content_sha256, file_path, summary_json, valid, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          ).run(
+            ev.evidenceId,
+            ev.taskId,
+            ev.nodeId,
+            ev.attemptId,
+            ev.candidateId,
+            ev.candidateDigest,
+            ev.requirementVersion,
+            ev.verificationPlanVersion,
+            ev.evidenceType,
+            ev.contentSha256,
+            ev.filePath,
+            JSON.stringify(ev.summary),
+            ev.valid ? 1 : 0,
+            ev.createdAt,
+          );
+        } finally {
+          db.close();
+        }
+      };
+
+      const deleteEvidenceRow = (evidenceId: string): void => {
+        const db = new DatabaseSync(fixture.db);
+        try {
+          db.prepare("DELETE FROM evidences WHERE evidence_id = ?").run(evidenceId);
+        } finally {
+          db.close();
+        }
+      };
+
+      // 1. Delete design_report
+      deleteEvidenceRow(designEv.evidenceId);
+      const afterDesignDel = fixture.reviewService.getReview(taskId);
+      const b1AfterDesignDel = fixture.taskService.get(taskId);
+      assert.equal(b1AfterDesignDel.result.fixtureDeliveryEligible, false);
+      assert.ok(b1AfterDesignDel.evidence.invalid >= 1);
+      assert.equal(afterDesignDel.deliverySummary.fixtureDeliveryEligible, false);
+      assert.equal(afterDesignDel.evidenceIntegrity.missingCount, 1);
+      assert.equal(afterDesignDel.evidenceIntegrity.criticalInvalidCount, 1);
+      assert.equal(afterDesignDel.evidenceIntegrity.invalid, 1);
+      assert.equal(
+        afterDesignDel.evidenceIntegrity.diagnostics.some(
+          (d) => d.evidenceType === "design_report" && d.issueKind === "missing" && d.scope === "final_candidate_critical",
+        ),
+        true,
+      );
+      assert.equal(afterDesignDel.candidates[1]!.criteriaEvidence.every((ac) => ac.status === "invalidated"), true);
+      restoreEvidenceRow(designEv);
+
+      // 2. Delete review_report of final candidate
+      deleteEvidenceRow(reviewEv.evidenceId);
+      const afterReviewDel = fixture.reviewService.getReview(taskId);
+      const b1AfterReviewDel = fixture.taskService.get(taskId);
+      assert.equal(b1AfterReviewDel.result.fixtureDeliveryEligible, false);
+      assert.ok(b1AfterReviewDel.evidence.invalid >= 1);
+      assert.equal(afterReviewDel.deliverySummary.fixtureDeliveryEligible, false);
+      assert.equal(afterReviewDel.evidenceIntegrity.missingCount, 1);
+      assert.equal(afterReviewDel.evidenceIntegrity.criticalInvalidCount, 1);
+      assert.equal(afterReviewDel.evidenceIntegrity.invalid, 1);
+      assert.equal(
+        afterReviewDel.evidenceIntegrity.diagnostics.some(
+          (d) => d.evidenceType === "review_report" && d.issueKind === "missing" && d.scope === "final_candidate_critical",
+        ),
+        true,
+      );
+      assert.equal(afterReviewDel.candidates[1]!.threeWayGate.reviewerJudgment.status, "invalid_evidence");
+      assert.equal(afterReviewDel.deliverySummary.reviewSummary.status, "missing");
+      assert.equal(afterReviewDel.candidates[1]!.criteriaEvidence.every((ac) => ac.status === "invalidated"), true);
+      restoreEvidenceRow(reviewEv);
+
+      // 3. Delete collab_report
+      deleteEvidenceRow(collabEv.evidenceId);
+      const afterCollabDel = fixture.reviewService.getReview(taskId);
+      const b1AfterCollabDel = fixture.taskService.get(taskId);
+      assert.equal(b1AfterCollabDel.result.fixtureDeliveryEligible, false);
+      assert.ok(b1AfterCollabDel.evidence.invalid >= 1);
+      assert.equal(afterCollabDel.deliverySummary.fixtureDeliveryEligible, false);
+      assert.equal(afterCollabDel.evidenceIntegrity.missingCount, 1);
+      assert.equal(afterCollabDel.evidenceIntegrity.criticalInvalidCount, 1);
+      assert.equal(afterCollabDel.evidenceIntegrity.invalid, 1);
+      assert.equal(
+        afterCollabDel.evidenceIntegrity.diagnostics.some(
+          (d) => d.evidenceType === "collab_report" && d.issueKind === "missing" && d.scope === "final_candidate_critical",
+        ),
+        true,
+      );
+      assert.equal(afterCollabDel.candidates[1]!.criteriaEvidence.every((ac) => ac.status === "invalidated"), true);
+      restoreEvidenceRow(collabEv);
+    });
   });
 });

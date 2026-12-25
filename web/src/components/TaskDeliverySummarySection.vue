@@ -94,7 +94,7 @@ async function copyCommitMessage(): Promise<void> {
           </ul>
         </dd>
         <dt>程序验证摘要</dt>
-        <dd>
+        <dd data-testid="delivery-verification-summary">
           <template v-if="summary.verificationSummary.executed">
             {{ summary.verificationSummary.passed ? '✓ 通过' : '✕ 未通过' }} ·
             用例 {{ summary.verificationSummary.passedCases }}/{{ summary.verificationSummary.totalCases }}
@@ -103,17 +103,61 @@ async function copyCommitMessage(): Promise<void> {
             干净副本重放：{{ summary.verificationSummary.cleanReplayVerified ? '已验证' : '未通过' }} ·
             硬性检查：{{ summary.verificationSummary.hardChecksPassed }}/{{ summary.verificationSummary.hardChecksTotal }}
           </template>
-          <template v-else>尚未执行程序验证</template>
+          <template v-else-if="summary.verificationSummary.status === 'stale'">
+            <strong class="state-stale">⊘ 当前方案尚未重测（旧方案已过期）</strong>
+            <span v-if="summary.verificationSummary.planVersion"> · 当前方案 <code>{{ summary.verificationSummary.planVersion }}</code></span>
+            <span v-if="summary.verificationSummary.diagnostic"> · {{ summary.verificationSummary.diagnostic }}</span>
+          </template>
+          <template v-else-if="summary.verificationSummary.status === 'missing'">
+            <strong class="state-bad">✕ 当前程序验证必要证据缺失</strong>
+            <span v-if="summary.verificationSummary.diagnostic"> · {{ summary.verificationSummary.diagnostic }}</span>
+          </template>
+          <template v-else-if="summary.verificationSummary.status === 'corrupted'">
+            <strong class="state-bad">✕ 当前程序验证证据损坏</strong>
+            <span v-if="summary.verificationSummary.diagnostic"> · {{ summary.verificationSummary.diagnostic }}</span>
+          </template>
+          <template v-else>
+            <span>尚未执行程序验证</span>
+            <span v-if="summary.verificationSummary.diagnostic"> · {{ summary.verificationSummary.diagnostic }}</span>
+          </template>
+          <p v-if="summary.verificationSummary.historicalFallback" class="historical-fallback" data-testid="delivery-verification-historical">
+            历史方案记录（{{ summary.verificationSummary.historicalFallback.statusLabel }}，不代表当前结论）：
+            方案 <code>{{ summary.verificationSummary.historicalFallback.planVersion ?? '—' }}</code> ·
+            用例 {{ summary.verificationSummary.historicalFallback.passedCases }}/{{ summary.verificationSummary.historicalFallback.totalCases }} ·
+            干净副本重放：{{ summary.verificationSummary.historicalFallback.cleanReplayVerified ? '曾通过' : '未通过' }} ·
+            硬性检查：{{ summary.verificationSummary.historicalFallback.hardChecksPassed }}/{{ summary.verificationSummary.historicalFallback.hardChecksTotal }}
+          </p>
         </dd>
         <dt>独立审阅摘要</dt>
-        <dd>
+        <dd data-testid="delivery-review-summary">
           <template v-if="summary.reviewSummary.executed">
-            结论 <code>{{ summary.reviewSummary.verdict }}</code> ·
+            结论 <code>{{ summary.reviewSummary.verdict }}</code>
+            <span v-if="summary.reviewSummary.planVersion">（方案 <code>{{ summary.reviewSummary.planVersion }}</code>）</span> ·
             新会话核验：{{ summary.reviewSummary.freshSessionVerified ? '✓ 通过' : '✕ 未通过' }} ·
             独立性策略 <code>{{ summary.reviewSummary.independencePolicy }}</code> →
             实际层级 <code>{{ summary.reviewSummary.independenceEffectiveLevel ?? 'unverified' }}</code>
           </template>
-          <template v-else>Reviewer 尚未执行独立审阅</template>
+          <template v-else-if="summary.reviewSummary.status === 'stale'">
+            <strong class="state-stale">⊘ 当前方案尚未完成独立审阅（旧方案已过期）</strong>
+            <span v-if="summary.reviewSummary.diagnostic"> · {{ summary.reviewSummary.diagnostic }}</span>
+          </template>
+          <template v-else-if="summary.reviewSummary.status === 'missing'">
+            <strong class="state-bad">✕ 当前审阅必要证据缺失</strong>
+            <span v-if="summary.reviewSummary.diagnostic"> · {{ summary.reviewSummary.diagnostic }}</span>
+          </template>
+          <template v-else-if="summary.reviewSummary.status === 'corrupted'">
+            <strong class="state-bad">✕ 当前审阅证据损坏</strong>
+            <span v-if="summary.reviewSummary.diagnostic"> · {{ summary.reviewSummary.diagnostic }}</span>
+          </template>
+          <template v-else>
+            <span>Reviewer 尚未执行独立审阅</span>
+            <span v-if="summary.reviewSummary.diagnostic"> · {{ summary.reviewSummary.diagnostic }}</span>
+          </template>
+          <p v-if="summary.reviewSummary.historicalFallback" class="historical-fallback" data-testid="delivery-review-historical">
+            历史方案审阅（{{ summary.reviewSummary.historicalFallback.statusLabel }}，不代表当前结论）：
+            方案 <code>{{ summary.reviewSummary.historicalFallback.planVersion ?? '—' }}</code> ·
+            结论 <code>{{ summary.reviewSummary.historicalFallback.verdict ?? '—' }}</code>
+          </p>
         </dd>
       </dl>
     </section>
@@ -172,6 +216,9 @@ async function copyCommitMessage(): Promise<void> {
 .kv-grid{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 12px;margin:0;font-size:12px}
 .kv-grid dt{color:var(--muted)}
 .kv-grid dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.state-stale{color:#8a4f08}
+.state-bad{color:#b42318}
+.historical-fallback{margin:5px 0 0;padding:6px 8px;border-radius:6px;background:#fafbfd;border:1px dashed #d5dce7;color:#52627a;font-size:11px;line-height:1.45;overflow-wrap:anywhere}
 .add-stat{color:#146844;font-weight:650;font-family:var(--mono)}
 .del-stat{color:#b42318;font-weight:650;font-family:var(--mono);margin-left:6px}
 .file-chips{list-style:none;padding:0;margin:5px 0 0;display:flex;gap:5px;flex-wrap:wrap}
