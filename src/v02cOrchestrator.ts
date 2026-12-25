@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot } from "./adapterCommon.js";
 import { isShortModelAlias } from "./executionConfig.js";
+import { isPidAlive } from "./processExecutor.js";
 import { resolveEvidencePath } from "./redaction.js";
 import { SqliteStateStore } from "./stateStore.js";
 import {
@@ -3374,7 +3375,11 @@ export class V02COrchestrator {
     return inspectV02CHardChecks({ candidate, diffText, verifierReport: checked.report });
   }
 
-  inspectRecovery(taskId: string): RecoveryInspectionResult {
+  inspectRecovery(
+    taskId: string,
+    options?: { readonly readOnly?: boolean },
+  ): RecoveryInspectionResult {
+    const readOnly = options?.readOnly === true;
     const task = this.store.getTask(taskId);
     if (task === null) throw new Error(`Task not found: ${taskId}`);
     const lease = this.store.getWorkspaceLease(task.workspaceKey);
@@ -3400,9 +3405,30 @@ export class V02COrchestrator {
     const unsealed = attempts
       .filter((att) => att.status === "unconfirmed_exit" || att.status === "unknown_outcome" || att.exitConfirmed === false)
       .map((att) => att.attemptId);
+    const runningAttempts = attempts
+      .filter((att) => att.status === "running")
+      .map((att) => att.attemptId);
+    const leaseActiveAlive =
+      lease !== null &&
+      lease.status === "active" &&
+      (isPidAlive(lease.holderPid) || (lease.childPid !== null && isPidAlive(lease.childPid)));
+    const leaseActiveDead =
+      lease !== null &&
+      lease.status === "active" &&
+      !leaseActiveAlive;
+    const leaseHeldByOtherWaiting =
+      lease !== null &&
+      lease.status === "waiting_decision" &&
+      lease.taskId !== taskId;
+
     if (task.status === "waiting_decision") {
-      const decisions = this.refreshDecisions(taskId);
-      const pending = decisions.filter((item) => item.status === "pending").at(-1);
+      const nowMs = this.nowMs();
+      const decisions = readOnly
+        ? this.store.listV02CDecisions(taskId)
+        : this.refreshDecisions(taskId);
+      const pending = decisions
+        .filter((item) => item.status === "pending" && Date.parse(item.expiresAt) > nowMs)
+        .at(-1);
       blockers.push(
         pending !== undefined
           ? `Waiting for human decision ${pending.decisionId} (expires ${pending.expiresAt}); no model queries are issued while waiting.`
@@ -3426,21 +3452,53 @@ export class V02COrchestrator {
         summary: blockers.join(" "),
       };
     }
+    if (lease !== null && (leaseActiveAlive || leaseHeldByOtherWaiting)) {
+      const busyReason = leaseHeldByOtherWaiting
+        ? `Workspace "${task.workspaceKey}" is reserved by waiting task ${lease.taskId}.`
+        : `Workspace "${task.workspaceKey}" is actively held by task ${lease.taskId} (pid=${String(lease.holderPid)}${lease.childPid !== null ? `, childPid=${String(lease.childPid)}` : ""}).`;
+      return {
+        taskId,
+        verdict: "blocked_active_writer",
+        canResume: false,
+        taskStatus: task.status,
+        requiresExplicitPaidAuthorization: false,
+        nextReadyNodeIds: [],
+        blockers: [busyReason],
+        failureCodes: ["writer_lease_busy"],
+        workspaceLease: lease,
+        writerLockPresent: true,
+        writerLockStatus: "active",
+        unsealedAttemptIds: [...new Set([...unsealed, ...runningAttempts])],
+        evidenceFailures,
+        summary: busyReason,
+      };
+    }
     if (lease !== null && lease.status === "blocked_unconfirmed_exit") {
       blockers.push(`Workspace writer lease remains blocked: ${lease.reason}`);
       failureCodes.push("writer_blocked_unconfirmed_exit");
+    }
+    if (lease !== null && leaseActiveDead) {
+      blockers.push(
+        `Stale active workspace lease from task ${lease.taskId} (dead pid=${String(lease.holderPid)}) was not cleanly released; refusing resume until inspected.`,
+      );
+      failureCodes.push("writer_lease_blocked");
     }
     if (evidenceFailures.length > 0) {
       blockers.push(`${String(evidenceFailures.length)} persisted evidence file(s) failed disk integrity verification.`);
       failureCodes.push("evidence_digest_mismatch");
     }
+    const allUnsealed = [...new Set([...unsealed, ...runningAttempts])];
     if (unsealed.length > 0) {
       blockers.push(`${String(unsealed.length)} attempt(s) have unconfirmed or unknown process outcomes.`);
       failureCodes.push("exit_unconfirmed");
     }
+    if (runningAttempts.length > 0) {
+      blockers.push(`${String(runningAttempts.length)} attempt(s) remain in running status without a live writer lease; process outcome is unknown.`);
+      failureCodes.push("unknown_process_state");
+    }
     if (blockers.length > 0) {
       let inspectedTask = task;
-      if (task.status !== "needs_inspection" && canTransitionTask(task.status, "needs_inspection")) {
+      if (!readOnly && task.status !== "needs_inspection" && canTransitionTask(task.status, "needs_inspection")) {
         inspectedTask = this.setTaskStatus(
           taskId,
           "needs_inspection",
@@ -3458,9 +3516,9 @@ export class V02COrchestrator {
         blockers,
         failureCodes: [...new Set(failureCodes)],
         workspaceLease: lease,
-        writerLockPresent: false,
-        writerLockStatus: null,
-        unsealedAttemptIds: unsealed,
+        writerLockPresent: lease !== null && (lease.status === "blocked_unconfirmed_exit" || leaseActiveDead),
+        writerLockStatus: lease?.status === "blocked_unconfirmed_exit" ? "blocked_unconfirmed_exit" : leaseActiveDead ? "stale_dead" : null,
+        unsealedAttemptIds: allUnsealed,
         evidenceFailures,
         summary: blockers.join(" "),
       };
@@ -3483,6 +3541,44 @@ export class V02COrchestrator {
         summary: "Task is cancelled; evidence is preserved for audit.",
       };
     }
+    if (task.status === "cancelling") {
+      const reason = "Task cancellation was requested and has not been finalized; confirm cancellation instead of resuming.";
+      return {
+        taskId,
+        verdict: "needs_inspection",
+        canResume: false,
+        taskStatus: task.status,
+        requiresExplicitPaidAuthorization: false,
+        nextReadyNodeIds: [],
+        blockers: [reason],
+        failureCodes: ["task_cancelled"],
+        workspaceLease: lease,
+        writerLockPresent: false,
+        writerLockStatus: null,
+        unsealedAttemptIds: [],
+        evidenceFailures,
+        summary: reason,
+      };
+    }
+    if (task.status === "needs_inspection") {
+      const reason = task.statusReason ?? "Task requires manual inspection before any resume or delivery.";
+      return {
+        taskId,
+        verdict: "needs_inspection",
+        canResume: false,
+        taskStatus: task.status,
+        requiresExplicitPaidAuthorization: false,
+        nextReadyNodeIds: [],
+        blockers: [reason],
+        failureCodes: task.failureCode !== null ? [task.failureCode] : ["unknown_process_state"],
+        workspaceLease: lease,
+        writerLockPresent: false,
+        writerLockStatus: null,
+        unsealedAttemptIds: [],
+        evidenceFailures,
+        summary: reason,
+      };
+    }
     if (task.status === "ready_for_delivery" || task.status === "completed") {
       const latest = this.store
         .listCandidates(taskId)
@@ -3491,12 +3587,14 @@ export class V02COrchestrator {
       const auth = latest !== undefined ? this.verifyCandidateAuthorization(taskId, latest.candidateId) : null;
       if (auth?.authorized !== true) {
         const reason = auth?.reason ?? "No authorized candidate exists for the current requirement.";
-        const inspected = this.setTaskStatus(
-          taskId,
-          "needs_inspection",
-          `Terminal local authorization re-check failed: ${reason}`,
-          auth?.failureCode ?? "candidate_not_authorized",
-        );
+        const inspected = readOnly
+          ? task
+          : this.setTaskStatus(
+              taskId,
+              "needs_inspection",
+              `Terminal local authorization re-check failed: ${reason}`,
+              auth?.failureCode ?? "candidate_not_authorized",
+            );
         return {
           taskId,
           verdict: "needs_inspection",
@@ -3531,13 +3629,32 @@ export class V02COrchestrator {
         summary: "Task is already ready_for_delivery and local authorization re-check passed.",
       };
     }
+    if (task.status === "blocked" || task.status === "failed") {
+      const reason = task.statusReason ?? `Task stopped in terminal status ${task.status}.`;
+      return {
+        taskId,
+        verdict: "already_terminal",
+        canResume: false,
+        taskStatus: task.status,
+        requiresExplicitPaidAuthorization: false,
+        nextReadyNodeIds: [],
+        blockers: [reason],
+        failureCodes: task.failureCode !== null ? [task.failureCode] : [],
+        workspaceLease: lease,
+        writerLockPresent: false,
+        writerLockStatus: null,
+        unsealedAttemptIds: [],
+        evidenceFailures,
+        summary: reason,
+      };
+    }
     const readyNodes = this.store
       .listNodes(taskId)
       .filter((node) => node.requirementVersion === task.currentRequirementVersion && node.status === "ready");
     if (readyNodes.length === 0) {
       return {
         taskId,
-        verdict: task.status === "blocked" || task.status === "failed" ? "already_terminal" : "needs_inspection",
+        verdict: "needs_inspection",
         canResume: false,
         taskStatus: task.status,
         requiresExplicitPaidAuthorization: false,

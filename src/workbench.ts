@@ -1288,6 +1288,40 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
             });
             return;
           }
+          const taskRecoveryMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/recovery$/.exec(url.pathname);
+          if (taskRecoveryMatch !== null) {
+            if (method !== "GET") throw new WorkbenchError(405, "method_not_allowed", "任务恢复检查接口只支持只读 GET。");
+            rejectDisallowedQueryParams(url, new Set());
+            sendJson(res, 200, taskService.inspectRecovery(taskRecoveryMatch[1]!));
+            return;
+          }
+          const taskDecisionMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/decisions\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
+          if (taskDecisionMatch !== null) {
+            if (method !== "POST") throw new WorkbenchError(405, "method_not_allowed", "人工裁决提交接口只支持 POST。");
+            rejectDisallowedQueryParams(url, new Set());
+            const body = await readJsonBody(req);
+            const decision = await taskService.decide(taskDecisionMatch[1]!, taskDecisionMatch[2]!, body);
+            sendJson(res, 200, { decision, task: decision.task });
+            return;
+          }
+          const taskCancelMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/cancel$/.exec(url.pathname);
+          if (taskCancelMatch !== null) {
+            if (method !== "POST") throw new WorkbenchError(405, "method_not_allowed", "任务取消接口只支持 POST。");
+            rejectDisallowedQueryParams(url, new Set());
+            const body = await readJsonBody(req);
+            const cancellation = await taskService.cancel(taskCancelMatch[1]!, body);
+            sendJson(res, 200, { cancellation, task: cancellation.task });
+            return;
+          }
+          const taskResumeMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/resume$/.exec(url.pathname);
+          if (taskResumeMatch !== null) {
+            if (method !== "POST") throw new WorkbenchError(405, "method_not_allowed", "任务安全恢复接口只支持 POST。");
+            rejectDisallowedQueryParams(url, new Set());
+            const body = await readJsonBody(req);
+            const recovery = await taskService.resume(taskResumeMatch[1]!, body);
+            sendJson(res, 200, { recovery, task: recovery.task });
+            return;
+          }
           const taskMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
           if (taskMatch !== null && method === "GET") {
             sendJson(res, 200, { task: taskService.get(taskMatch[1]!) });

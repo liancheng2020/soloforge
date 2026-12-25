@@ -409,6 +409,15 @@ V03-B2 在既有“任务”页的任务详情视图中补全只读审阅能力�
 - **中文工作台审阅界面**：在 `TaskDetailPanel.vue` 中整合顶部结论/阻塞概览与键盘可导航分区（`TaskTimelineSection`、`TaskCandidateDiffSection`、`TaskAcceptanceSection`、`TaskDeliverySummarySection`、`EvidenceInspectorDrawer`），通过请求序号与 `AbortController` 防止快速切换串扰，切换候选时立即中止并清空证据抽屉；当外部最新 `props.task` 与旧审阅缓存冲突或 `/review` 刷新失败时立即停用旧授权展示，始终呈现错误诊断与重试入口；支持 URL 刷新恢复、长代码横向滚动、文件折叠与 390px 窄屏适配。
 - **离线验证**：在 Node 24.14.1 隔离副本中通过类型检查、构建和 339 项测试（0 跳过），覆盖 Tester 产物错配、补测修订丢失、双向状态冲突、审阅重试和后台轮询。验证使用临时仓库、Mock 角色与真实浏览器，不代表真实模型或交付授权。
 
+## V03-B3 本地人工裁决、任务取消与安全恢复
+
+V03-B3 在既有“任务”页的任务详情视图中补全本地人工裁决、二次确认任务取消与手动安全恢复控制，复用既有 `V02COrchestrator`、`resumeV02CFourRoleTask` 与回环 HTTP 安全边界。详细说明见 [V03-B3 控制与恢复说明](docs/v03b3-controls.md)。
+
+- **本地人工裁决**：展示待裁决问题、描述、选项、推荐标识、需求变更标识、影响、关联证据与过期时间；后端 `POST /api/tasks/:taskId/decisions/:decisionId` 统一校验归属、选项合法性、过期状态、`stateVersion` 并发与幂等重放。涉及需求变更的选项会创建新需求版本并作废旧验证/审阅/授权记录；裁决不得绕过硬性检查、独立审阅、预算与交付门禁。
+- **诚实取消（二次确认）**：支持取消 `queued` / `running` / `waiting_decision` / `cancelling` 任务，`POST /api/tasks/:taskId/cancel` 触发 `AbortController` 并在限定窗口内等待退出确认；仅确认进程退出并释放租约后才返回 `cancelled`，未确认退出时如实保留 `cancelling` 或转入 `needs_inspection`，绝不伪造已取消；已取消任务拒绝迟到裁决或恢复。
+- **安全恢复**：`GET /api/tasks/:taskId/recovery` 仅只读展示恢复结论、阻断项、未封存尝试、证据异常与租约状态；刷新页面绝不自动续跑。`POST /api/tasks/:taskId/resume` 经绑定、快照、路径隔离与 `inspectRecovery()` 核查后，严格复用原冻结配置、剩余预算与已验证证据继续执行，运行中重复触发幂等保护。
+- **新增测试**：`test/workbenchControlsService.test.ts`、`test/workbenchControlsApi.test.ts` 与 `test/workbenchControlsBrowser.test.ts` 覆盖服务层、HTTP API、重启恢复、租约异常与桌面/390px 浏览器场景；保持 `realDeliveryAuthorized=false`，不包含 v0.4 后台守护、飞书通知或远端推送。
+
 ## V02 真实跨模型：当前已实现边界（待独立复核）
 
 四份角色配置和显式授权同时提供时，`four_role_v02c` 使用外部 CLI。未提供配置的普通演示仍是 Mock，Fake CLI 只能通过测试钩子注入。可用 `npm run build` 后执行 `node --test dist/test/v02External.test.js` 离线复现外部进程链路；这不证明上游模型身份或真实计费。

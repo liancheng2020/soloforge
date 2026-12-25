@@ -138,6 +138,7 @@ async function syncTaskForDetail(taskId: string, select?: { updateUrl: boolean }
       refreshNonce.value += 1;
       if (select.updateUrl) replaceUrlTask(data.task.taskId);
     }
+    schedulePoll();
     return { ok: true };
   } catch (e) {
     if (disposed || seq !== selectSequence || isAbortError(e)) {
@@ -151,6 +152,15 @@ async function selectTask(taskId: string, updateUrl = true): Promise<void> {
   error.value = null;
   const result = await syncTaskForDetail(taskId, { updateUrl });
   if (!result.ok && !result.superseded) error.value = result.error ?? "无法读取该任务。";
+}
+function onTaskUpdated(updated: TaskView): void {
+  listSequence += 1;
+  listAbort?.abort();
+  upsertTask(updated);
+  if (selectedTaskId.value === updated.taskId) {
+    refreshNonce.value += 1;
+  }
+  schedulePoll();
 }
 function onTaskConflictChange(payload: { taskId: string; conflicted: boolean }): void {
   if (payload.conflicted) {
@@ -319,6 +329,7 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
           :refresh-nonce="refreshNonce"
           :sync-task="syncTaskForDetail"
           @conflict-change="onTaskConflictChange"
+          @task-updated="onTaskUpdated"
         />
         <section v-else class="panel empty"><p>请选择一个任务查看状态。</p></section>
       </div>

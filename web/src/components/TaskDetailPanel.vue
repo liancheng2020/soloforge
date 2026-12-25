@@ -15,6 +15,7 @@ import TaskCandidateDiffSection from "./TaskCandidateDiffSection.vue";
 import TaskAcceptanceSection from "./TaskAcceptanceSection.vue";
 import TaskDeliverySummarySection from "./TaskDeliverySummarySection.vue";
 import EvidenceInspectorDrawer from "./EvidenceInspectorDrawer.vue";
+import TaskControlPanel from "./TaskControlPanel.vue";
 
 const props = defineProps<{
   task: TaskView;
@@ -24,6 +25,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   conflictChange: [payload: { taskId: string; conflicted: boolean }];
+  taskUpdated: [task: TaskView];
 }>();
 
 const VALID_TABS: readonly ReviewTabKey[] = ["timeline", "diff", "acceptance", "delivery", "config"];
@@ -742,6 +744,14 @@ onBeforeUnmount(() => {
         <dt>失败/停止代码</dt><dd><code>{{ effectiveTask.failureCode ?? '无' }}</code></dd>
       </dl>
     </div>
+
+    <TaskControlPanel
+      :task="effectiveTask"
+      :decisions="freshReview?.timeline.decisions ?? []"
+      :review-ready="canRenderReviewPanels"
+      @task-updated="emit('taskUpdated', $event)"
+      @inspect-evidence="inspectEvidence"
+    />
 
     <EvidenceInspectorDrawer
       :open="inspectorOpen"

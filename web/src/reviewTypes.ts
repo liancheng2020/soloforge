@@ -91,6 +91,11 @@ export interface ReviewDecisionOption {
   label: string;
   impact: string;
   recommended: boolean;
+  requirementChange?: {
+    rawRequirement?: string;
+    acceptanceCriteria?: Array<{ id: string; description: string }>;
+    summary?: string;
+  };
 }
 
 export interface ReviewDecisionRecord {

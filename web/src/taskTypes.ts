@@ -181,7 +181,83 @@ export interface TaskView {
     invalid: number;
     diagnostics: { evidenceId: string; evidenceType: string; filePath: string; reason: string }[];
   };
-  recovery: { inFlight: boolean; viewOnlyAfterRestart: boolean; notice: string | null };
+  pendingDecisionCount: number;
+  controls: TaskControlsView;
+  recovery: TaskRecoveryView;
+}
+
+export type TaskRecoveryVerdict =
+  | "resumable"
+  | "waiting_decision"
+  | "needs_inspection"
+  | "cancelled"
+  | "already_terminal"
+  | "blocked_active_writer";
+
+export interface TaskWorkspaceLeaseView {
+  status: "active" | "waiting_decision" | "blocked_unconfirmed_exit";
+  taskId: string;
+  holderPid: number;
+  childPid: number | null;
+  reason: string;
+  expiresAt: string;
+}
+
+export interface TaskControlsView {
+  canDecide: boolean;
+  canCancel: boolean;
+  cancelDisabledReason: string | null;
+  canResume: boolean;
+  resumeDisabledReason: string | null;
+}
+
+export interface TaskRecoveryView {
+  inFlight: boolean;
+  viewOnlyAfterRestart: boolean;
+  notice: string | null;
+  verdict: TaskRecoveryVerdict | null;
+  canResume: boolean;
+  blockers: string[];
+  failureCodes: string[];
+  nextReadyNodeIds: string[];
+  unsealedAttemptIds: string[];
+  evidenceFailureCount: number;
+  workspaceLease: TaskWorkspaceLeaseView | null;
+  summary: string | null;
+}
+
+export interface TaskDecisionActionResult {
+  accepted: boolean;
+  idempotent: boolean;
+  decisionId: string;
+  selectedOption: string;
+  resultingRequirementVersion: number | null;
+  requirementUpgraded: boolean;
+  reason: string;
+  autoResumed: boolean;
+  resumeError: { code: string; message: string } | null;
+  task: TaskView;
+}
+
+export interface TaskCancelActionResult {
+  cancelled: boolean;
+  alreadyCancelled: boolean;
+  cancellationRequested: boolean;
+  cancellationState: "cancelled" | "cancelling" | "needs_inspection";
+  activeHolderPid: number | null;
+  preservedEvidenceCount: number;
+  reason: string;
+  task: TaskView;
+}
+
+export interface TaskResumeActionResult {
+  started: boolean;
+  alreadyRunning: boolean;
+  idempotent: boolean;
+  verdict: TaskRecoveryVerdict;
+  nextReadyNodeIds: string[];
+  reason: string;
+  task: TaskView;
 }
 
 export type TaskOverrideDraft = Partial<Record<AgentRole, RoleConfigPatch>>;

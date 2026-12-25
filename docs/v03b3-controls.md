@@ -1,0 +1,53 @@
+# V03-B3 本地人工裁决、任务取消与安全恢复
+
+V03-B3 在现有 Vue 3 + TypeScript 本地工作台与回环 HTTP 服务上，补全任务详情页的**本地人工裁决**、**任务取消（二次确认）**与**安全恢复**闭环。所有状态推进、版本升级、租约检查与幂等校验均由后端编排器（`V02COrchestrator`、`resumeV02CFourRoleTask`）与 SQLite 事务完成，前端只发起受控请求并展示持久化事实。
+
+本轮严格保持离线边界：不接入真实模型或付费 API，不修改真实用户仓库，不开放 v0.4 后台守护、飞书通知或远程审批，不执行 `git commit` / `git push`，且 `realDeliveryAuthorized` 固定为 `false`。
+
+## 模块边界与复用关系
+
+- `src/v02cOrchestrator.ts`：增强 `inspectRecovery(taskId, { readOnly })`。
+  - 支持只读模式（`readOnly: true`），供 `GET /api/tasks*`、`/review`、`/recovery` 无副作用检查恢复状态与租约异常。
+  - 非只读模式下检查活跃写锁（`blocked_active_writer`）、失联进程残留租约、未确认退出阻断（`blocked_unconfirmed_exit`）、未封存/孤儿 `running` 尝试及磁盘证据完整性，存在异常时按状态机转入 `needs_inspection` 并拒绝恢复。
+  - 继续复用 `decide()` 与 `cancelTask()`，不新增平行状态机。
+- `src/workbenchTaskService.ts`：
+  - 在 `WorkbenchTaskView` 中扩展 `pendingDecisionCount`、`controls`（`canDecide`、`canCancel`、`cancelDisabledReason`、`canResume`、`resumeDisabledReason`）与结构化 `recovery` 检查字段，同时保持 `recovery.inFlight`、`recovery.viewOnlyAfterRestart` 与 `recovery.notice` 向后兼容。
+  - 将 `inFlight` 升级为带 `AbortController` 的执行追踪表，支持启动与恢复两种模式（`runV02CFourRoleTask` / `resumeV02CFourRoleTask`），并在取消时主动向在途执行发送中止信号。
+  - 新增 `inspectRecovery()`、`decide()`、`cancel()`、`resume()` 四个服务端控制方法：统一校验绑定完整性、冻结配置快照有效性、运行时路径隔离、任务归属、`stateVersion` / `requirementVersion` 乐观并发、幂等重放与退出确认。
+- `src/workbenchReviewService.ts`：同步更新待裁决与重启恢复提示文案，保持 `/review`、`/diff`、`/evidences/:id` 严格只读。
+- `src/workbench.ts`：扩展四个受保护 HTTP 接口，复用回环 Host、同源 Origin/Fetch Metadata、HttpOnly 会话 Cookie、256KB JSON 上限、查询参数白名单与脱敏防护。
+- `web/src/components/TaskControlPanel.vue`、`TaskDetailPanel.vue`、`TaskWorkbench.vue`、`web/src/taskTypes.ts`、`web/src/reviewTypes.ts`：
+  - 在任务详情页呈现待裁决问题、描述、选项、推荐标识、需求版本升级提示、影响说明、关联证据与截止时间；支持“确认提交裁决”和“提交裁决并安全恢复”，禁用重复点击并展示裁决历史。
+  - 任务取消需经显式二次确认面板并支持可选原因输入；如实区分 `cancelled`（已确认退出）、`cancelling`（等待退出确认）与 `needs_inspection`（未确认退出阻断），绝不伪造已取消。
+  - 安全恢复面板展示恢复结论、阻断原因、待执行节点、未封存尝试、证据异常数与工作区租约状态；页面刷新与只读查看绝不自动触发恢复，需由用户显式点击“安全恢复执行”。
+  - 桌面（1440×980）与窄屏（390px）均采用防横向溢出响应式布局。
+
+## HTTP 控制接口
+
+所有接口均要求有效 HttpOnly 会话 Cookie；写接口要求同源 `Origin` / Fetch Metadata 与 `application/json` 请求体，并拒绝未知字段和任意查询参数；错误 HTTP 方法统一返回 `405 method_not_allowed`。
+
+| 方法 | 路径 | 请求体白名单 | 用途 |
+| --- | --- | --- | --- |
+| GET | `/api/tasks/:taskId/recovery` | 无（只读） | 读取任务恢复检查结论、阻断项、租约状态与控制可用性 |
+| POST | `/api/tasks/:taskId/decisions/:decisionId` | `option`、`expectedStateVersion`、`expectedRequirementVersion`、`autoResume` | 提交本地人工裁决；支持同选项幂等重放、异选项冲突拒绝（409）、跨任务拒绝（403）与过期拒绝（409） |
+| POST | `/api/tasks/:taskId/cancel` | `reason`、`expectedStateVersion`、`waitForExitMs` | 取消符合条件的 `queued` / `running` / `waiting_decision` / `cancelling` 任务，中止在途执行并如实返回退出确认状态 |
+| POST | `/api/tasks/:taskId/resume` | `expectedStateVersion` | 经安全恢复检查后按原冻结配置、剩余预算与已验证证据手动恢复执行；运行中重复触发幂等返回 `alreadyRunning: true` |
+
+## 关键安全与一致性约束
+
+1. **需求升级与旧结论作废**：当人工裁决选择了包含 `requirementChange` 的选项时，编排器自动创建新需求版本（如 R1 → R2），将旧需求版本、旧节点与旧候选标记为 `superseded`，作废旧验证/审阅/授权证据；恢复执行后必须在新需求版本下重新完成设计、测试方案、开发、程序验证与独立审阅。
+2. **不得绕过任何质量或交付门禁**：人工裁决不能跳过硬性检查（`hard_checks`）、独立 Reviewer 审阅、角色启动/返工预算上限或最终交付授权校验；`realDeliveryAuthorized` 始终为 `false`。
+3. **诚实取消与防复活**：
+   - 取消 `waiting_decision` 任务会同时取消未决裁决并释放等待租约。
+   - 取消 `running` 任务会向编排器写入 `cancelling` 并触发 `AbortController`，在限定等待窗口内确认进程退出并释放租约后才返回 `cancelled`；若进程仍未退出则返回 `cancelling`；若租约处于 `blocked_unconfirmed_exit` 或持有进程已失联，则转入 `needs_inspection` 且保留阻断租约，绝不伪造成功。
+   - 已取消任务拒绝后续裁决与恢复，迟到事件不得将其复活。
+4. **安全恢复与重启幂等**：
+   - 仅读任务列表、详情或刷新页面不会触发任何节点调度。
+   - 恢复执行严格复核绑定完整性、冻结配置快照、证据目录边界、运行路径与登记仓库隔离及 `inspectRecovery()`；禁止在恢复时篡改需求、场景、故障配置、隔离策略或预算。
+   - 重复点击恢复不会重复启动节点或重复扣减角色启动额度。
+
+## 离线验证用例（测试文件）
+
+- `test/workbenchControlsService.test.ts`：覆盖 `human_ambiguity_review` → 人工裁决升级 R2 → 作废 R1 → 手动安全恢复重测重审至 `ready_for_delivery`、重复/冲突/跨任务/无效选项/过期/版本冲突裁决、硬性检查不可绕过、运行中与等待裁决取消、失联进程租约转入 `needs_inspection`、重启后只读与安全恢复、证据篡改与活跃写锁阻断。
+- `test/workbenchControlsApi.test.ts`：覆盖 401/403/405/400 安全拦截、端到端 HTTP 裁决与恢复、幂等重放、跨任务隔离、取消防复活及重启服务实例后的 HTTP 恢复流程。
+- `test/workbenchControlsBrowser.test.ts`：覆盖真实 Chrome 桌面（1440×980）与窄屏（390px）下的待裁决展示与提交、R2 恢复至离线可交付、二次确认取消、失联租约阻断提示与重启后刷新不自动续跑验证。

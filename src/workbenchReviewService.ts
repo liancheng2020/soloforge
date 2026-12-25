@@ -1590,11 +1590,21 @@ export class WorkbenchReviewService {
       activeBlockers.push(`设计报告校验异常：${redactText(designReportError)}`);
     }
     const pendingDecisions = decisions.filter((d) => d.status === "pending");
+    const nowMs = Date.now();
     for (const pending of pendingDecisions) {
-      activeBlockers.push(`等待本地人工裁决（只读查看，V03-B2 不提供裁决操作）：${redactText(pending.question)}`);
+      const expired = Date.parse(pending.expiresAt) <= nowMs;
+      activeBlockers.push(
+        expired
+          ? `人工裁决已过期（不会自动批准）：${redactText(pending.question)}`
+          : `等待本地人工裁决：${redactText(pending.question)}`,
+      );
     }
     if (taskView.recovery.viewOnlyAfterRestart) {
-      activeBlockers.push("服务重启后仅支持只读查看持久化状态，不自动续跑。");
+      activeBlockers.push(
+        taskView.controls.canResume
+          ? "服务重启后不会自动续跑；已通过只读恢复检查，可由用户手动确认安全恢复。"
+          : "服务重启后不会自动续跑；当前存在未解决的恢复阻断，仅支持只读查看。",
+      );
     }
     if (task.status !== "ready_for_delivery" && pendingDecisions.length === 0) {
       activeBlockers.push(`当前任务状态为 ${task.status}${task.failureCode !== null ? `（${task.failureCode}）` : ""}：${redactText(task.statusReason ?? "尚未达到本地可交付状态。")}`);
