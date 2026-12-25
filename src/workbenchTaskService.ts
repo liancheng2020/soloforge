@@ -6,7 +6,7 @@ import path from "node:path";
 import { buildV02CConfigSnapshot, runV02CFourRoleTask } from "./v02cRunner.js";
 import { V02COrchestrator } from "./v02cOrchestrator.js";
 import { resolveV02CLimits } from "./v02cPolicies.js";
-import { V02C_LIMIT_DEFAULTS, type V02CLimits, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
+import { V02C_LIMIT_DEFAULTS, V02C_SCENARIOS, type V02CLimits, type V02CScenario, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
 import {
   computeDeliveryRecordsBaselineRef,
   V02B_FROZEN_ACCEPTANCE_CRITERIA,
@@ -784,7 +784,8 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
     persistedLimits === null || !sameLimits(persistedLimits, limits)
   ) return null;
   const rawV02c = task.configSnapshot["v02c"];
-  if (!isRecord(rawV02c) || rawV02c["scenario"] !== "normal") return null;
+  const rawScenario = isRecord(rawV02c) ? rawV02c["scenario"] : null;
+  if (!isRecord(rawV02c) || typeof rawScenario !== "string" || !(V02C_SCENARIOS as readonly string[]).includes(rawScenario as V02CScenario)) return null;
   if (rawV02c["roleMaxLaunches"] !== undefined) {
     const rawV02cRoleLimits = rawV02c["roleMaxLaunches"];
     if (!isRecord(rawV02cRoleLimits)) return null;
@@ -1280,6 +1281,10 @@ export class WorkbenchTaskService {
       throw new WorkbenchTaskError(404, "task_not_found", "任务不存在。");
     }
     return task;
+  }
+
+  getTaskRecord(taskId: string): TaskRecord {
+    return this.loadTask(taskId);
   }
 
   get(taskId: string): WorkbenchTaskView {

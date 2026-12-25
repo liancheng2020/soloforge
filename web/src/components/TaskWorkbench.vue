@@ -23,6 +23,8 @@ const error = ref<string | null>(null);
 const notice = ref<string | null>(null);
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 let listSequence = 0;
+let selectSequence = 0;
+let selectAbort: AbortController | null = null;
 let pollInFlight = false;
 let pollFailures = 0;
 let disposed = false;
@@ -38,8 +40,18 @@ function upsertTask(task: TaskView): void {
 }
 function replaceUrlTask(taskId: string | null): void {
   const url = new URL(window.location.href);
-  if (taskId === null) url.searchParams.delete("task");
-  else url.searchParams.set("task", taskId);
+  const previous = url.searchParams.get("task");
+  if (taskId === null) {
+    url.searchParams.delete("task");
+    url.searchParams.delete("candidate");
+    url.searchParams.delete("file");
+  } else {
+    url.searchParams.set("task", taskId);
+    if (previous !== null && previous !== taskId) {
+      url.searchParams.delete("candidate");
+      url.searchParams.delete("file");
+    }
+  }
   window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }
 function fail(e: unknown, fallback: string): void {
@@ -84,16 +96,24 @@ async function loadConfiguration(): Promise<void> {
 async function selectTask(taskId: string, updateUrl = true): Promise<boolean> {
   const normalized = taskId.trim();
   if (normalized.length === 0) return false;
+  const seq = ++selectSequence;
+  if (selectAbort !== null) selectAbort.abort();
+  const controller = new AbortController();
+  selectAbort = controller;
   error.value = null;
   try {
-    const data = await apiRequest<{ task: TaskView }>(`/api/tasks/${encodeURIComponent(normalized)}`);
-    if (disposed) return false;
+    const data = await apiRequest<{ task: TaskView }>(
+      `/api/tasks/${encodeURIComponent(normalized)}`,
+      { signal: controller.signal },
+    );
+    if (disposed || seq !== selectSequence) return false;
     upsertTask(data.task);
     selectedTaskId.value = data.task.taskId;
     lookupInput.value = data.task.taskId;
     if (updateUrl) replaceUrlTask(data.task.taskId);
     return true;
   } catch (e) {
+    if (disposed || seq !== selectSequence || (e instanceof DOMException && e.name === "AbortError")) return false;
     fail(e, "无法读取该任务。");
     return false;
   }
@@ -185,6 +205,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   disposed = true;
+  if (selectAbort !== null) selectAbort.abort();
   if (pollTimer !== undefined) clearTimeout(pollTimer);
   pollTimer = undefined;
 });

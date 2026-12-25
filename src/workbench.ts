@@ -10,6 +10,7 @@ import { RoleConfigService } from "./roleConfigService.js";
 import { RoleConfigStore } from "./roleConfigStore.js";
 import { RoleConfigError } from "./roleConfigTypes.js";
 import { SqliteStateStore } from "./stateStore.js";
+import { WorkbenchReviewService } from "./workbenchReviewService.js";
 import { WorkbenchTaskError, WorkbenchTaskService } from "./workbenchTaskService.js";
 
 export interface GitChangedEntry {
@@ -1065,6 +1066,23 @@ function parseVersionQuery(url: URL): number | undefined {
   return parseExpectedConfigVersion(Number(value));
 }
 
+function parseOptionalPositiveIntQuery(url: URL, name: string): number | null {
+  const value = url.searchParams.get(name);
+  if (value === null || value.length === 0) return null;
+  if (!/^[1-9][0-9]*$/.test(value)) throw new WorkbenchTaskError(400, "validation_error", `${name} 必须是正整数。`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) throw new WorkbenchTaskError(400, "validation_error", `${name} 必须是正整数。`);
+  return parsed;
+}
+
+function rejectDisallowedQueryParams(url: URL, allowed: ReadonlySet<string>): void {
+  for (const key of url.searchParams.keys()) {
+    if (!allowed.has(key)) {
+      throw new WorkbenchTaskError(400, "validation_error", `不支持的查询参数：${key}；不能传入任意本地文件路径。`);
+    }
+  }
+}
+
 export async function startWorkbenchServer(options: ServerOptions = {}): Promise<WorkbenchServerHandle> {
   const host = options.host ?? "127.0.0.1";
   if (!["127.0.0.1", "::1", "localhost"].includes(host)) {
@@ -1091,6 +1109,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
     inspectProject: (projectPath) => service.inspect(projectPath),
   });
+  const reviewService = new WorkbenchReviewService({ stateStore, taskService });
   const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
   const sessionToken = randomBytes(32).toString("base64url");
   const cookieName = "soloforge_session";
@@ -1233,6 +1252,40 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
             const body = await readJsonBody(req);
             const result = await taskService.create(body, header);
             sendJson(res, result.created ? 201 : 200, result);
+            return;
+          }
+          const taskReviewMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/review$/.exec(url.pathname);
+          if (taskReviewMatch !== null) {
+            if (method !== "GET") throw new WorkbenchError(405, "method_not_allowed", "任务审阅接口只支持只读 GET。");
+            rejectDisallowedQueryParams(url, new Set());
+            sendJson(res, 200, { review: reviewService.getReview(taskReviewMatch[1]!) });
+            return;
+          }
+          const taskCandidateDiffMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/candidates\/([A-Za-z0-9._-]+)\/diff$/.exec(url.pathname);
+          if (taskCandidateDiffMatch !== null) {
+            if (method !== "GET") throw new WorkbenchError(405, "method_not_allowed", "候选代码差异接口只支持只读 GET。");
+            rejectDisallowedQueryParams(url, new Set(["file", "requirementVersion"]));
+            const file = url.searchParams.get("file");
+            const requirementVersion = parseOptionalPositiveIntQuery(url, "requirementVersion");
+            sendJson(res, 200, {
+              diff: reviewService.getCandidateDiff(taskCandidateDiffMatch[1]!, taskCandidateDiffMatch[2]!, { file, requirementVersion }),
+            });
+            return;
+          }
+          const taskEvidenceMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/evidences\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
+          if (taskEvidenceMatch !== null) {
+            if (method !== "GET") throw new WorkbenchError(405, "method_not_allowed", "任务证据接口只支持只读 GET。");
+            rejectDisallowedQueryParams(url, new Set(["candidateId", "requirementVersion", "verificationPlanVersion"]));
+            const candidateId = url.searchParams.get("candidateId");
+            const requirementVersion = parseOptionalPositiveIntQuery(url, "requirementVersion");
+            const verificationPlanVersion = url.searchParams.get("verificationPlanVersion");
+            sendJson(res, 200, {
+              evidence: reviewService.getEvidence(taskEvidenceMatch[1]!, taskEvidenceMatch[2]!, {
+                candidateId,
+                requirementVersion,
+                verificationPlanVersion,
+              }),
+            });
             return;
           }
           const taskMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
