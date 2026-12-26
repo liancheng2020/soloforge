@@ -23,6 +23,7 @@ import type {
 import {
   computeFileSha256Sync,
   DEFAULT_WORKSPACE_KEY,
+  matchesWorkbenchExecutionProfile,
 } from "./taskOrchestrator.js";
 import {
   CANDIDATE_A_BUGGY_AC3_DELIVERY_FILTER_MJS,
@@ -556,7 +557,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   let effectiveFaults: V02CFaults = options.faults ?? {};
   if (options.external) effectiveIndependencePolicy = options.independencePolicy ?? "strict_cross_model";
   let runtime: Awaited<ReturnType<typeof prepareRoles>> | undefined;
-  let workspaceLeaseToken: string | null = null;
+  let workspaceLeaseToken: string | null = options.preAcquiredWorkspaceLeaseToken ?? null;
   let taskPersisted = false;
   let resumed = false;
   let unconfirmedExitOccurred = false;
@@ -921,6 +922,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           writeReport: true,
           preserveTaskReportPointer: true,
         });
+      if (existing.configSnapshot["v03b1"] !== undefined && !matchesWorkbenchExecutionProfile(store, existing)) {
+        return await resumeConfigConflict("Workbench execution profile no longer matches the frozen task creation record.");
+      }
       const shouldCheckEvidenceDir =
         options.evidenceBaseDirExplicit === true ||
         (options.evidenceBaseDirExplicit === undefined && options.evidenceBaseDir !== undefined);
@@ -1016,6 +1020,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       const persistedFaults = parsePersistedV02CFaults(rawV02c["faults"] ?? {});
       if (persistedFaults === null) {
         return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "config_snapshot_mismatch", stopReason: "Persisted V02-C fault profile is malformed.", orchestratorDecision: "Resume rejected before dispatch.", writeReport: false });
+      }
+      if (options.faults !== undefined && !isDeepStrictEqual(options.faults, persistedFaults)) {
+        return await resumeConfigConflict("Resume faults conflict with the frozen task profile.");
       }
       effectiveFaults = persistedFaults;
       await mkdir(reportEvidenceBaseDir, { recursive: true });
@@ -1175,7 +1182,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             const finalTrace = existingReport.candidates.find(
               (item) => item.candidateId === existingReport.finalCandidateId,
             );
-            const inspection = orchestrator.inspectRecovery(activeTaskId);
+            const inspectOpts = workspaceLeaseToken !== null ? { allowedLeaseToken: workspaceLeaseToken } : undefined;
+            const inspection = orchestrator.inspectRecovery(activeTaskId, inspectOpts);
             const recomputed = finalTrace !== undefined
               ? orchestrator.verifyCandidateAuthorization(activeTaskId, finalTrace.candidateId)
               : null;
@@ -1205,7 +1213,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               inspection.blockers.length === 0 &&
               inspection.evidenceFailures.length === 0;
           } else if (reportBindingValid && !reportClaimsSuccess) {
-            const inspection = orchestrator.inspectRecovery(activeTaskId);
+            const inspectOpts = workspaceLeaseToken !== null ? { allowedLeaseToken: workspaceLeaseToken } : undefined;
+            const inspection = orchestrator.inspectRecovery(activeTaskId, inspectOpts);
             const noCandidateClaimsAuthorization = existingReport.candidates.every(
               (item) => item.authorization.authorized === false,
             );
@@ -1231,7 +1240,16 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           // Invalid terminal report is never replaced here; recovery below will emit a preserved diagnostic.
         }
       }
-      const recovery = orchestrator.inspectRecovery(activeTaskId);
+      const recovery = orchestrator.inspectRecovery(
+        activeTaskId,
+        workspaceLeaseToken !== null ? { allowedLeaseToken: workspaceLeaseToken } : undefined,
+      );
+      // A peer can cancel between lease reservation and the first abort poll.
+      // The owner must confirm idle/exit while it still holds the lease.
+      if (recovery.taskStatus === "cancelling" && workspaceLeaseToken !== null &&
+          recovery.workspaceLease?.leaseToken === workspaceLeaseToken && recovery.workspaceLease.status === "active") {
+        return await finalizeCancellation("Cancellation requested before resumed dispatch.");
+      }
       if (recovery.verdict === "waiting_decision") {
         const activePending = store
           .listV02CDecisions(activeTaskId)
@@ -1285,22 +1303,48 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       }
     }
 
-    const leaseRes = orchestrator.acquireWorkspaceLease({
-      workspaceKey: effectiveWorkspaceKey,
-      taskId: activeTaskId,
-      reason: `Task ${activeTaskId} holds single-writer V02-C orchestration lease.`,
-    });
-    if (!leaseRes.acquired) {
-      return await finalizeReport({
-        status: "blocked",
-        deliveryEligible: false,
-        failureCode: leaseRes.failureCode,
-        stopReason: leaseRes.reason,
-        orchestratorDecision: "Blocked by workspace single-writer lease before any role dispatch.",
-        writeReport: true,
+    if (workspaceLeaseToken !== null) {
+      const existingLease = store.getWorkspaceLease(effectiveWorkspaceKey);
+      const validPreAcquired =
+        existingLease !== null &&
+        existingLease.leaseToken === workspaceLeaseToken &&
+        existingLease.taskId === activeTaskId &&
+        existingLease.status === "active";
+      if (!validPreAcquired) {
+        workspaceLeaseToken = null;
+        return await finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode:
+            existingLease?.status === "blocked_unconfirmed_exit"
+              ? "writer_lease_blocked"
+              : "writer_lease_busy",
+          stopReason:
+            existingLease !== null
+              ? `Pre-acquired workspace lease for "${effectiveWorkspaceKey}" is no longer active for task ${activeTaskId} (status=${existingLease.status}, owner=${existingLease.taskId}).`
+              : `Pre-acquired workspace lease for "${effectiveWorkspaceKey}" was released or missing before dispatch.`,
+          orchestratorDecision: "Blocked because pre-acquired workspace single-writer lease was no longer valid before dispatch.",
+          writeReport: true,
+        });
+      }
+    } else {
+      const leaseRes = orchestrator.acquireWorkspaceLease({
+        workspaceKey: effectiveWorkspaceKey,
+        taskId: activeTaskId,
+        reason: `Task ${activeTaskId} holds single-writer V02-C orchestration lease.`,
       });
+      if (!leaseRes.acquired) {
+        return await finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode: leaseRes.failureCode,
+          stopReason: leaseRes.reason,
+          orchestratorDecision: "Blocked by workspace single-writer lease before any role dispatch.",
+          writeReport: true,
+        });
+      }
+      workspaceLeaseToken = leaseRes.lease.leaseToken;
     }
-    workspaceLeaseToken = leaseRes.lease.leaseToken;
 
     const consumeOrTimeout = async (params: {
       readonly node: ExecutionNodeRecord;
@@ -1596,9 +1640,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       const taskBefore = store.getTask(activeTaskId);
       if (taskBefore === null) throw new Error(`Persisted task disappeared: ${activeTaskId}`);
       if (taskBefore.status === "cancelling" || taskBefore.status === "cancelled") {
-        const cancelled = orchestrator.cancelTask(activeTaskId, taskBefore.statusReason ?? "Cancelled.", workspaceLeaseToken);
-        if (cancelled.cancelled) workspaceLeaseToken = null;
-        return await finalizeReport({ status: "cancelled", deliveryEligible: false, failureCode: "cancelled", stopReason: cancelled.reason, orchestratorDecision: "Task cancelled; evidence preserved and authorization revoked.", writeReport: true });
+        return await finalizeCancellation(taskBefore.statusReason ?? "Cancelled.");
       }
       if (taskBefore.status === "waiting_decision") {
         return await finalizeReport({ status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "waiting_for_local_human_decision", orchestratorDecision: "No model or programmatic role is running while waiting for a local human decision.", writeReport: true });
@@ -2208,12 +2250,19 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   } finally {
     clearInterval(cancelPollTimer);
     if (options.signal !== undefined) options.signal.removeEventListener("abort", onCallerAbort);
-    if (workspaceLeaseToken !== null && !unconfirmedExitOccurred && taskPersisted) {
-      const lease = store.getWorkspaceLease(effectiveWorkspaceKey);
-      const cur = store.getTask(activeTaskId);
-      if (lease !== null && lease.leaseToken === workspaceLeaseToken && lease.status === "active" && cur?.status !== "waiting_decision") {
+    if (workspaceLeaseToken !== null && !unconfirmedExitOccurred) {
+      const cur = taskPersisted ? store.getTask(activeTaskId) : null;
+      const releaseWorkspaceKey = cur?.workspaceKey ?? effectiveWorkspaceKey;
+      const lease = store.getWorkspaceLease(releaseWorkspaceKey);
+      if (
+        lease !== null &&
+        lease.leaseToken === workspaceLeaseToken &&
+        lease.taskId === activeTaskId &&
+        lease.status === "active" &&
+        cur?.status !== "waiting_decision"
+      ) {
         try {
-          orchestrator.releaseWorkspaceLease(effectiveWorkspaceKey, workspaceLeaseToken, activeTaskId);
+          orchestrator.releaseWorkspaceLease(releaseWorkspaceKey, workspaceLeaseToken, activeTaskId);
         } catch {
           // Cleanup release failure is surfaced by the next recovery audit as a stale lease.
         }

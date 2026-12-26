@@ -81,6 +81,26 @@ export function computeBufferSha256(content: Buffer | string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
+export function hasUnconfirmedExit(attempt: ExecutionAttemptRecord): boolean {
+  // Earlier requirement upgrades revoked running attempts without confirming process exit.
+  return attempt.status === "unconfirmed_exit" || attempt.status === "unknown_outcome" ||
+    attempt.exitConfirmed === false || (attempt.status === "superseded" && attempt.exitConfirmed !== true);
+}
+
+// Bind the exact persisted (already redacted) snapshot independently of the mutable task row.
+export function matchesWorkbenchExecutionProfile(store: SqliteStateStore, task: TaskRecord): boolean {
+  const creation = store.getTaskCreationEvent(task.taskId);
+  if (creation === null) return false;
+  const expected = creation.payload["executionProfileDigest"];
+  if (expected !== undefined) {
+    return expected === computeBufferSha256(JSON.stringify(task.configSnapshot));
+  }
+  // Legacy Web creation only supported the normal fixture with no injected faults.
+  const profile = task.configSnapshot["v02c"];
+  return isRecord(profile) && profile["scenario"] === "normal" &&
+    isRecord(profile["faults"]) && Object.keys(profile["faults"]).length === 0;
+}
+
 export function computeFileSha256Sync(absPath: string): string | null {
   try {
     const data = readFileSync(absPath);
@@ -2022,6 +2042,9 @@ export class TaskOrchestrator {
           workflowMode,
           workspaceKey,
           baselineRef,
+          ...(task.configSnapshot["v03b1"] !== undefined
+            ? { executionProfileDigest: computeBufferSha256(JSON.stringify(task.configSnapshot)) }
+            : {}),
           collabId: input.collabId ?? null,
         },
         createdAt: now,
@@ -2190,6 +2213,11 @@ export class TaskOrchestrator {
       }
       if (task.status === "cancelled" || task.status === "completed") {
         throw new Error(`Cannot create new requirement version for terminal task ${task.taskId} (${task.status}).`);
+      }
+      if (task.workflowMode === "four_role_v02c" && this.store.listAttempts(task.taskId).some(
+        (attempt) => attempt.status === "running" || hasUnconfirmedExit(attempt),
+      )) {
+        throw new Error("Cannot supersede a requirement while execution or process exit remains unresolved.");
       }
       const prevVersion = task.currentRequirementVersion;
       const nextVersion = prevVersion + 1;
@@ -4769,12 +4797,9 @@ export class TaskOrchestrator {
         wsLease.holderPid === process.pid &&
         wsLease.leaseToken === workspaceLeaseToken &&
         (wsLease.childPid === null || !isPidAlive(wsLease.childPid)) &&
-        !attempts.some((att) =>
-          att.status === "running" || att.status === "unknown_outcome" ||
-          att.status === "unconfirmed_exit" || att.exitConfirmed === false,
-        );
+        !attempts.some((att) => att.status === "running" || hasUnconfirmedExit(att));
 
-      if (wsLease !== null && wsLease.taskId === taskId && !confirmedIdleOwner) {
+      if (wsLease !== null && wsLease.taskId === taskId && wsLease.status !== "waiting_decision" && !confirmedIdleOwner) {
         if (wsLease.status === "blocked_unconfirmed_exit") {
           let updatedTask = task;
           if (canTransitionTask(task.status, "needs_inspection")) {
@@ -4877,6 +4902,63 @@ export class TaskOrchestrator {
         }
       }
 
+      const unconfirmedAttempts = attempts.filter(hasUnconfirmedExit);
+      const noActiveTaskLease =
+        wsLease === null || wsLease.taskId !== taskId || wsLease.status !== "active";
+      const v02cUnleasedRunningAttempts =
+        task.workflowMode === "four_role_v02c" && noActiveTaskLease ? runningAttempts : [];
+      if (unconfirmedAttempts.length > 0 || v02cUnleasedRunningAttempts.length > 0) {
+        const offending = unconfirmedAttempts[0] ?? v02cUnleasedRunningAttempts[0]!;
+        const failureCode = unconfirmedAttempts.length > 0 ? "exit_unconfirmed" : "unknown_process_state";
+        const unconfirmedIds = unconfirmedAttempts.map((att) => att.attemptId);
+        const orphanRunningIds = v02cUnleasedRunningAttempts.map((att) => att.attemptId);
+        const blockReason =
+          unconfirmedIds.length > 0 && orphanRunningIds.length > 0
+            ? `Cannot fabricate cancelled status: ${String(unconfirmedIds.length)} attempt(s) have unconfirmed/unknown exit (${unconfirmedIds.join(", ")}) and ${String(orphanRunningIds.length)} attempt(s) remain running without a live workspace lease (${orphanRunningIds.join(", ")}); moved to needs_inspection.`
+            : unconfirmedIds.length > 0
+              ? `Cannot fabricate cancelled status: ${String(unconfirmedIds.length)} attempt(s) have unconfirmed or unknown process exit (${unconfirmedIds.join(", ")}); moved to needs_inspection.`
+              : `Cannot fabricate cancelled status: ${String(orphanRunningIds.length)} attempt(s) remain running without a live workspace lease (${orphanRunningIds.join(", ")}); process exit cannot be confirmed, moved to needs_inspection.`;
+        let updatedTask = task;
+        if (task.status !== "needs_inspection" && canTransitionTask(task.status, "needs_inspection")) {
+          updatedTask = this.store.updateTask({
+            taskId,
+            expectedStateVersion: task.stateVersion,
+            status: "needs_inspection",
+            statusReason: blockReason,
+            failureCode,
+            updatedAt: now,
+          });
+        }
+        this.store.appendEvent({
+          taskId,
+          requirementVersion: task.currentRequirementVersion,
+          nodeId: offending.nodeId,
+          attemptId: offending.attemptId,
+          attemptNo: offending.attemptNo,
+          leaseToken: offending.leaseToken,
+          eventType: "recovery_blocked",
+          processingResult: "applied",
+          rejectionReason: blockReason,
+          payload: {
+            action: "cancelTask",
+            failureCode,
+            unconfirmedAttemptIds: unconfirmedIds,
+            orphanRunningAttemptIds: orphanRunningIds,
+          },
+          createdAt: now,
+        });
+        return {
+          cancelled: false,
+          alreadyCancelled: false,
+          cancellationRequested: true,
+          cancellationState: "needs_inspection",
+          activeHolderPid: offending.holderPid,
+          task: updatedTask,
+          preservedEvidenceCount,
+          reason: blockReason,
+        };
+      }
+
       // Also check if a remote process has a running attempt even without a workspace lease
       const remoteRunning = runningAttempts.find(
         (att) =>
@@ -4924,6 +5006,56 @@ export class TaskOrchestrator {
         };
       }
 
+      const orphanRunningAttempts = runningAttempts.filter(
+        (att) =>
+          att.holderPid === null ||
+          att.holderPid !== process.pid ||
+          att.childPid !== null,
+      );
+      if (orphanRunningAttempts.length > 0) {
+        const offending = orphanRunningAttempts[0]!;
+        const orphanRunningIds = orphanRunningAttempts.map((att) => att.attemptId);
+        const blockReason = `Cannot fabricate cancelled status: ${String(orphanRunningIds.length)} attempt(s) remain running without a live workspace lease (${orphanRunningIds.join(", ")}); process exit cannot be confirmed, moved to needs_inspection.`;
+        let updatedTask = task;
+        if (task.status !== "needs_inspection" && canTransitionTask(task.status, "needs_inspection")) {
+          updatedTask = this.store.updateTask({
+            taskId,
+            expectedStateVersion: task.stateVersion,
+            status: "needs_inspection",
+            statusReason: blockReason,
+            failureCode: "unknown_process_state",
+            updatedAt: now,
+          });
+        }
+        this.store.appendEvent({
+          taskId,
+          requirementVersion: task.currentRequirementVersion,
+          nodeId: offending.nodeId,
+          attemptId: offending.attemptId,
+          attemptNo: offending.attemptNo,
+          leaseToken: offending.leaseToken,
+          eventType: "recovery_blocked",
+          processingResult: "applied",
+          rejectionReason: blockReason,
+          payload: {
+            action: "cancelTask",
+            failureCode: "unknown_process_state",
+            orphanRunningAttemptIds: orphanRunningIds,
+          },
+          createdAt: now,
+        });
+        return {
+          cancelled: false,
+          alreadyCancelled: false,
+          cancellationRequested: true,
+          cancellationState: "needs_inspection",
+          activeHolderPid: offending.holderPid,
+          task: updatedTask,
+          preservedEvidenceCount,
+          reason: blockReason,
+        };
+      }
+
       // Either the current owner is between stages, or no workspace lease is held for this task.
       for (const attempt of runningAttempts) {
         this.store.updateAttempt({
@@ -4956,7 +5088,10 @@ export class TaskOrchestrator {
         now,
       );
 
-      if (confirmedIdleOwner) {
+      if (
+        wsLease !== null &&
+        (confirmedIdleOwner || (wsLease.taskId === taskId && wsLease.status === "waiting_decision"))
+      ) {
         this.store.releaseWorkspaceLease(task.workspaceKey, wsLease.leaseToken);
       }
 

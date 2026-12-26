@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildV02CConfigSnapshot, resumeV02CFourRoleTask, runV02CFourRoleTask } from "./v02cRunner.js";
 import { V02COrchestrator } from "./v02cOrchestrator.js";
+import { matchesWorkbenchExecutionProfile } from "./taskOrchestrator.js";
 import { resolveV02CLimits } from "./v02cPolicies.js";
 import { V02C_LIMIT_DEFAULTS, V02C_SCENARIOS, type V02CDecisionRecord, type V02CLimits, type V02CScenario, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
 import {
@@ -1234,6 +1235,7 @@ export class WorkbenchTaskService {
   private bindingFromTask(task: TaskRecord): { readonly state: "valid" | "missing" | "invalid"; readonly binding: StoredTaskBinding | null } {
     const raw = task.configSnapshot["v03b1"];
     if (raw === undefined) return { state: "missing", binding: null };
+    if (!matchesWorkbenchExecutionProfile(this.stateStore, task)) return { state: "invalid", binding: null };
     const binding = parseStoredBinding(raw, task, this.stateStore.getV02CTaskPolicy(task.taskId));
     return binding === null ? { state: "invalid", binding: null } : { state: "valid", binding };
   }
@@ -1396,6 +1398,7 @@ export class WorkbenchTaskService {
       configuration.valid &&
       !inFlight &&
       task.status === "waiting_decision" &&
+      recoveryInspection?.verdict === "waiting_decision" &&
       activePendingDecisions.length > 0;
     let canCancel = false;
     let cancelDisabledReason: string | null = null;
@@ -1753,6 +1756,24 @@ export class WorkbenchTaskService {
     };
   }
 
+  private releasePreAcquiredLeaseIfActive(workspaceKey: string, leaseToken: string, taskId: string): void {
+    try {
+      const lease = this.stateStore.getWorkspaceLease(workspaceKey);
+      const task = this.stateStore.getTask(taskId);
+      if (
+        lease !== null &&
+        lease.leaseToken === leaseToken &&
+        lease.taskId === taskId &&
+        lease.status === "active" &&
+        task?.status !== "waiting_decision"
+      ) {
+        this.stateStore.releaseWorkspaceLease(workspaceKey, leaseToken);
+      }
+    } catch {
+      // Best-effort cleanup; any leftover lease is surfaced by recovery audit.
+    }
+  }
+
   private scheduleExecution(params: {
     readonly mode: "initial" | "resume";
     readonly taskId: string;
@@ -1761,8 +1782,18 @@ export class WorkbenchTaskService {
     readonly workspaceKey: string;
     readonly limits?: V02CLimits;
     readonly maxStagesToExecute?: number;
+    readonly preAcquiredWorkspaceLeaseToken?: string;
   }): void {
-    if (this.inFlight.has(params.taskId)) return;
+    if (this.inFlight.has(params.taskId)) {
+      if (params.preAcquiredWorkspaceLeaseToken !== undefined) {
+        this.releasePreAcquiredLeaseIfActive(
+          params.workspaceKey,
+          params.preAcquiredWorkspaceLeaseToken,
+          params.taskId,
+        );
+      }
+      return;
+    }
     const abortController = new AbortController();
     const startedAt = new Date().toISOString();
     const execution = Promise.resolve()
@@ -1782,6 +1813,9 @@ export class WorkbenchTaskService {
             faults: {},
             signal: abortController.signal,
             maxStagesToExecute: params.maxStagesToExecute ?? 30,
+            ...(params.preAcquiredWorkspaceLeaseToken !== undefined
+              ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
+              : {}),
           });
         } else {
           await resumeV02CFourRoleTask({
@@ -1791,6 +1825,9 @@ export class WorkbenchTaskService {
             workspaceKey: params.workspaceKey,
             signal: abortController.signal,
             maxStagesToExecute: params.maxStagesToExecute ?? 30,
+            ...(params.preAcquiredWorkspaceLeaseToken !== undefined
+              ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
+              : {}),
           });
         }
       })
@@ -1812,6 +1849,13 @@ export class WorkbenchTaskService {
         }
       })
       .finally(async () => {
+        if (params.preAcquiredWorkspaceLeaseToken !== undefined) {
+          this.releasePreAcquiredLeaseIfActive(
+            params.workspaceKey,
+            params.preAcquiredWorkspaceLeaseToken,
+            params.taskId,
+          );
+        }
         const managedWorkspaceRoot = path.join(os.tmpdir(), "soloforge-v03b1-workspaces");
         if (
           params.workspaceParent !== null &&
@@ -1954,66 +1998,107 @@ export class WorkbenchTaskService {
     if (!beforeView.configuration.valid) {
       throw new WorkbenchTaskError(409, "configuration_snapshot_invalid", "冻结配置快照缺失或完整性校验失败，禁止提交人工裁决。");
     }
-    if (this.inFlight.has(taskId)) {
-      throw new WorkbenchTaskError(409, "task_in_flight", "任务正在当前服务中执行，当前不能提交人工裁决。");
-    }
-    const existingDecision = this.stateStore.getV02CDecision(normalizedDecisionId);
-    const isIdempotentSameOption =
-      existingDecision !== null &&
-      existingDecision.taskId === taskId &&
-      existingDecision.status === "resolved" &&
-      existingDecision.chosenOption === input.option &&
-      (input.expectedRequirementVersion === undefined ||
-        input.expectedRequirementVersion === existingDecision.requirementVersion);
-    if (!isIdempotentSameOption && existingDecision !== null && existingDecision.taskId === taskId) {
-      if (input.expectedStateVersion !== undefined && task.stateVersion !== input.expectedStateVersion) {
-        throw new WorkbenchTaskError(
-          409,
-          "state_version_conflict",
-          "任务状态已变化，请刷新确认最新裁决项后再提交。",
-          { currentStateVersion: task.stateVersion },
-        );
-      }
-      if (
-        input.expectedRequirementVersion !== undefined &&
-        task.currentRequirementVersion !== input.expectedRequirementVersion
-      ) {
-        throw new WorkbenchTaskError(
-          409,
-          "requirement_version_conflict",
-          "任务需求版本已变化，请刷新后再提交裁决。",
-          { currentRequirementVersion: task.currentRequirementVersion },
-        );
-      }
-    }
     const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
-    const outcome = orchestrator.decide({
-      taskId,
-      decisionId: normalizedDecisionId,
-      option: input.option,
-    });
-    if (!outcome.accepted) {
-      const code = outcome.failureCode ?? "decision_rejected";
-      const statusCode = code === "decision_cross_task"
-        ? 403
-        : code === "decision_invalid_option"
-          ? 400
-          : 409;
-      throw new WorkbenchTaskError(statusCode, code, outcome.reason, {
+    type DecideTxResult =
+      | {
+          readonly ok: true;
+          readonly outcome: ReturnType<V02COrchestrator["decide"]>;
+          readonly baseRequirementVersion: number;
+        }
+      | {
+          readonly ok: false;
+          readonly error: WorkbenchTaskError;
+        };
+    const decideTx = this.stateStore.runInTransaction<DecideTxResult>(() => {
+      const latestTask = this.stateStore.getTask(taskId);
+      if (latestTask === null) {
+        return {
+          ok: false,
+          error: new WorkbenchTaskError(404, "task_not_found", `未找到任务：${taskId}`),
+        };
+      }
+      if (!matchesWorkbenchExecutionProfile(this.stateStore, latestTask)) {
+        return { ok: false, error: new WorkbenchTaskError(409, "binding_integrity_failed", "执行配置已变化，禁止裁决。") };
+      }
+      const existingDecision = this.stateStore.getV02CDecision(normalizedDecisionId);
+      // Only a pending decision can advance state. Replays must go through
+      // the same ownership, version and outcome checks on every instance.
+      if (this.inFlight.has(taskId) && existingDecision?.taskId === taskId && existingDecision.status === "pending") {
+        return { ok: false, error: new WorkbenchTaskError(409, "task_in_flight", "任务正在当前服务中执行，当前不能提交人工裁决。") };
+      }
+      const isIdempotentSameOption =
+        existingDecision !== null &&
+        existingDecision.taskId === taskId &&
+        existingDecision.status === "resolved" &&
+        existingDecision.chosenOption === input.option &&
+        (input.expectedRequirementVersion === undefined ||
+          input.expectedRequirementVersion === existingDecision.requirementVersion);
+      if (!isIdempotentSameOption && existingDecision !== null && existingDecision.taskId === taskId) {
+        if (input.expectedStateVersion !== undefined && latestTask.stateVersion !== input.expectedStateVersion) {
+          return {
+            ok: false,
+            error: new WorkbenchTaskError(
+              409,
+              "state_version_conflict",
+              "任务状态已变化，请刷新确认最新裁决项后再提交。",
+              { currentStateVersion: latestTask.stateVersion },
+            ),
+          };
+        }
+        if (
+          input.expectedRequirementVersion !== undefined &&
+          latestTask.currentRequirementVersion !== input.expectedRequirementVersion
+        ) {
+          return {
+            ok: false,
+            error: new WorkbenchTaskError(
+              409,
+              "requirement_version_conflict",
+              "任务需求版本已变化，请刷新后再提交裁决。",
+              { currentRequirementVersion: latestTask.currentRequirementVersion },
+            ),
+          };
+        }
+      }
+      const outcome = orchestrator.decide({
+        taskId,
         decisionId: normalizedDecisionId,
-        failureCode: outcome.failureCode ?? null,
-        taskStatus: this.stateStore.getTask(taskId)?.status ?? task.status,
+        option: input.option,
       });
+      if (!outcome.accepted) {
+        const code = outcome.failureCode ?? "decision_rejected";
+        const statusCode = code === "decision_cross_task"
+          ? 403
+          : code === "decision_invalid_option"
+            ? 400
+            : 409;
+        return {
+          ok: false,
+          error: new WorkbenchTaskError(statusCode, code, outcome.reason, {
+            decisionId: normalizedDecisionId,
+            failureCode: outcome.failureCode ?? null,
+            taskStatus: this.stateStore.getTask(taskId)?.status ?? latestTask.status,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        outcome,
+        baseRequirementVersion: existingDecision?.requirementVersion ?? latestTask.currentRequirementVersion,
+      };
+    });
+    if (!decideTx.ok) {
+      throw decideTx.error;
     }
-    const baseRequirementVersion = existingDecision?.requirementVersion ?? task.currentRequirementVersion;
+    const { outcome, baseRequirementVersion } = decideTx;
     const requirementUpgraded =
       outcome.resultingRequirementVersion !== null &&
       outcome.resultingRequirementVersion > baseRequirementVersion;
     let autoResumed = false;
     let resumeError: { readonly code: string; readonly message: string } | null = null;
-    if (input.autoResume) {
+    if (input.autoResume && !outcome.idempotent && outcome.task !== null) {
       try {
-        const resumed = await this.resume(taskId, {});
+        const resumed = await this.resume(taskId, { expectedStateVersion: outcome.task.stateVersion });
         autoResumed = resumed.started || resumed.alreadyRunning;
       } catch (error: unknown) {
         if (error instanceof WorkbenchTaskError) {
@@ -2040,42 +2125,75 @@ export class WorkbenchTaskService {
 
   async cancel(taskId: string, raw: unknown): Promise<TaskCancelActionResult> {
     const input = cleanCancelActionInput(raw);
-    const task = this.loadTask(taskId);
-    if (task.status === "cancelled") {
+    const initialTask = this.loadTask(taskId);
+    const orchestrator = new V02COrchestrator(this.stateStore, initialTask.evidenceDir);
+    type CancelTxResult =
+      | { readonly kind: "already_cancelled"; readonly task: TaskRecord; readonly preservedEvidenceCount: number }
+      | { readonly kind: "error"; readonly error: WorkbenchTaskError }
+      | { readonly kind: "outcome"; readonly outcome: ReturnType<V02COrchestrator["cancelTask"]> };
+    const cancelTx = this.stateStore.runInTransaction<CancelTxResult>(() => {
+      const task = this.stateStore.getTask(taskId);
+      if (task === null) {
+        return {
+          kind: "error",
+          error: new WorkbenchTaskError(404, "task_not_found", `未找到任务：${taskId}`),
+        };
+      }
+      if (task.status === "cancelled") {
+        return {
+          kind: "already_cancelled",
+          task,
+          preservedEvidenceCount: this.stateStore.listEvidences(taskId).length,
+        };
+      }
+      if (
+        task.status !== "queued" &&
+        task.status !== "running" &&
+        task.status !== "waiting_decision" &&
+        task.status !== "cancelling"
+      ) {
+        return {
+          kind: "error",
+          error: new WorkbenchTaskError(
+            409,
+            "cancel_not_allowed",
+            `当前任务状态为 ${task.status}，不允许执行取消操作。`,
+            { taskStatus: task.status },
+          ),
+        };
+      }
+      if (input.expectedStateVersion !== undefined && task.stateVersion !== input.expectedStateVersion) {
+        return {
+          kind: "error",
+          error: new WorkbenchTaskError(
+            409,
+            "state_version_conflict",
+            "任务状态已变化，请刷新后再确认取消操作。",
+            { currentStateVersion: task.stateVersion },
+          ),
+        };
+      }
+      return {
+        kind: "outcome",
+        outcome: orchestrator.cancelTask(taskId, input.reason),
+      };
+    });
+    if (cancelTx.kind === "error") {
+      throw cancelTx.error;
+    }
+    if (cancelTx.kind === "already_cancelled") {
       return {
         cancelled: true,
         alreadyCancelled: true,
         cancellationRequested: false,
         cancellationState: "cancelled",
         activeHolderPid: null,
-        preservedEvidenceCount: this.stateStore.listEvidences(taskId).length,
+        preservedEvidenceCount: cancelTx.preservedEvidenceCount,
         reason: "任务此前已取消，历史证据已保留。",
-        task: this.viewTask(task),
+        task: this.viewTask(cancelTx.task),
       };
     }
-    if (
-      task.status !== "queued" &&
-      task.status !== "running" &&
-      task.status !== "waiting_decision" &&
-      task.status !== "cancelling"
-    ) {
-      throw new WorkbenchTaskError(
-        409,
-        "cancel_not_allowed",
-        `当前任务状态为 ${task.status}，不允许执行取消操作。`,
-        { taskStatus: task.status },
-      );
-    }
-    if (input.expectedStateVersion !== undefined && task.stateVersion !== input.expectedStateVersion) {
-      throw new WorkbenchTaskError(
-        409,
-        "state_version_conflict",
-        "任务状态已变化，请刷新后再确认取消操作。",
-        { currentStateVersion: task.stateVersion },
-      );
-    }
-    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
-    const outcome = orchestrator.cancelTask(taskId, input.reason);
+    const outcome = cancelTx.outcome;
     const entry = this.inFlight.get(taskId);
     if (entry !== undefined) {
       if (!entry.abortController.signal.aborted) {
@@ -2163,14 +2281,6 @@ export class WorkbenchTaskService {
         { taskStatus: task.status },
       );
     }
-    if (input.expectedStateVersion !== undefined && task.stateVersion !== input.expectedStateVersion) {
-      throw new WorkbenchTaskError(
-        409,
-        "state_version_conflict",
-        "任务状态已变化，请刷新后再确认是否需要恢复执行。",
-        { currentStateVersion: task.stateVersion },
-      );
-    }
     if (beforeView.bindingIntegrity !== "valid" || beforeView.binding === null) {
       throw new WorkbenchTaskError(409, "binding_integrity_failed", "任务冻结绑定缺失或完整性校验失败，禁止恢复执行。");
     }
@@ -2191,40 +2301,116 @@ export class WorkbenchTaskService {
       throw this.runtimePathOverlapError(pathIssues);
     }
     const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
-    const inspection = orchestrator.inspectRecovery(taskId);
-    if (!inspection.canResume) {
-      const code =
-        inspection.verdict === "waiting_decision"
-          ? "recovery_waiting_decision"
-          : inspection.verdict === "cancelled"
-            ? "recovery_cancelled"
-            : inspection.verdict === "already_terminal"
-              ? "recovery_already_terminal"
-              : inspection.verdict === "blocked_active_writer"
-                ? "recovery_active_writer"
-                : "recovery_needs_inspection";
-      throw new WorkbenchTaskError(409, code, inspection.summary, {
-        verdict: inspection.verdict,
-        taskStatus: inspection.taskStatus,
-        blockers: inspection.blockers,
-        failureCodes: inspection.failureCodes,
-        unsealedAttemptIds: inspection.unsealedAttemptIds,
-        evidenceFailureCount: inspection.evidenceFailures.length,
+    type ResumeTxResult =
+      | {
+          readonly ok: true;
+          readonly inspection: RecoveryInspectionResult;
+          readonly leaseToken: string;
+        }
+      | {
+          readonly ok: false;
+          readonly error: WorkbenchTaskError;
+        };
+    const resumeTx = this.stateStore.runInTransaction<ResumeTxResult>(() => {
+      const latestTask = this.stateStore.getTask(taskId);
+      if (latestTask === null) {
+        return {
+          ok: false,
+          error: new WorkbenchTaskError(404, "task_not_found", `未找到任务：${taskId}`),
+        };
+      }
+      if (input.expectedStateVersion !== undefined && latestTask.stateVersion !== input.expectedStateVersion) {
+        return {
+          ok: false,
+          error: new WorkbenchTaskError(
+            409,
+            "state_version_conflict",
+            "任务状态已变化，请刷新后再确认是否需要恢复执行。",
+            { currentStateVersion: latestTask.stateVersion },
+          ),
+        };
+      }
+      if (!matchesWorkbenchExecutionProfile(this.stateStore, latestTask)) {
+        return { ok: false, error: new WorkbenchTaskError(409, "binding_integrity_failed", "执行配置已变化，禁止恢复执行。") };
+      }
+      const inspection = orchestrator.inspectRecovery(taskId);
+      if (!inspection.canResume) {
+        const code =
+          inspection.verdict === "waiting_decision"
+            ? "recovery_waiting_decision"
+            : inspection.verdict === "cancelled"
+              ? "recovery_cancelled"
+              : inspection.verdict === "already_terminal"
+                ? "recovery_already_terminal"
+                : inspection.verdict === "blocked_active_writer"
+                  ? "recovery_active_writer"
+                  : "recovery_needs_inspection";
+        return {
+          ok: false,
+          error: new WorkbenchTaskError(409, code, inspection.summary, {
+            verdict: inspection.verdict,
+            taskStatus: inspection.taskStatus,
+            blockers: inspection.blockers,
+            failureCodes: inspection.failureCodes,
+            unsealedAttemptIds: inspection.unsealedAttemptIds,
+            evidenceFailureCount: inspection.evidenceFailures.length,
+          }),
+        };
+      }
+      const leaseRes = orchestrator.acquireWorkspaceLease({
+        workspaceKey: latestTask.workspaceKey,
+        taskId,
+        reason: `WorkbenchTaskService pre-acquired single-writer lease for resume of ${taskId}.`,
       });
-    }
-    this.scheduleExecution({
-      mode: "resume",
-      taskId,
-      taskEvidenceDir: task.evidenceDir,
-      workspaceParent,
-      workspaceKey: task.workspaceKey,
+      if (!leaseRes.acquired) {
+        const code =
+          leaseRes.failureCode === "writer_lease_busy"
+            ? "recovery_active_writer"
+            : "recovery_needs_inspection";
+        if (leaseRes.failureCode !== "writer_lease_busy") {
+          orchestrator.markNeedsInspection(taskId, leaseRes.reason, leaseRes.failureCode);
+        }
+        return {
+          ok: false,
+          error: new WorkbenchTaskError(409, code, leaseRes.reason, {
+            verdict:
+              leaseRes.failureCode === "writer_lease_busy"
+                ? "blocked_active_writer"
+                : "needs_inspection",
+            taskStatus: this.stateStore.getTask(taskId)?.status ?? latestTask.status,
+            blockers: [leaseRes.reason],
+            failureCodes: [leaseRes.failureCode],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        inspection,
+        leaseToken: leaseRes.lease.leaseToken,
+      };
     });
+    if (!resumeTx.ok) {
+      throw resumeTx.error;
+    }
+    try {
+      this.scheduleExecution({
+        mode: "resume",
+        taskId,
+        taskEvidenceDir: task.evidenceDir,
+        workspaceParent,
+        workspaceKey: task.workspaceKey,
+        preAcquiredWorkspaceLeaseToken: resumeTx.leaseToken,
+      });
+    } catch (error: unknown) {
+      this.releasePreAcquiredLeaseIfActive(task.workspaceKey, resumeTx.leaseToken, taskId);
+      throw error;
+    }
     return {
       started: true,
       alreadyRunning: false,
       idempotent: false,
-      verdict: inspection.verdict,
-      nextReadyNodeIds: inspection.nextReadyNodeIds,
+      verdict: resumeTx.inspection.verdict,
+      nextReadyNodeIds: resumeTx.inspection.nextReadyNodeIds,
       reason: "已按原冻结配置、剩余预算与已验证证据安全恢复执行。",
       task: this.viewTask(this.loadTask(taskId)),
     };

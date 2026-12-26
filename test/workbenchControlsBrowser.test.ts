@@ -385,7 +385,11 @@ describe("V03-B3 Workbench Controls Browser E2E", () => {
 
       // Simulate stale dead active lease on blockedLeaseTaskId
       const leaseStore = new SqliteStateStore({ dbPath: db });
+      let decisionDeadline: number;
       try {
+        const pending = leaseStore.listV02CDecisions(cancelTaskId).find((item) => item.status === "pending");
+        assert.ok(pending);
+        decisionDeadline = Date.parse(pending.expiresAt);
         const acquired = leaseStore.acquireWorkspaceLease({
           workspaceKey: `v03b1-offline-${blockedLeaseTaskId}`,
           taskId: blockedLeaseTaskId,
@@ -424,6 +428,22 @@ describe("V03-B3 Workbench Controls Browser E2E", () => {
         assert.equal(await page.locator('[data-testid="resume-task-btn"]').isDisabled(), true);
         await takeScreenshot(page, tmp, "desktop-pending-decision.png");
 
+        const choices = page.getByRole("radio");
+        await choices.first().focus();
+        await page.keyboard.press("ArrowDown");
+        assert.equal(await choices.nth(1).isChecked(), true);
+        await page.keyboard.press("ArrowUp");
+        assert.equal(await choices.first().isChecked(), true);
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: width === 390 ? 844 : 980 });
+          const overflow = await page.locator(".pending-decision .option-card").evaluateAll((cards) =>
+            cards.map((card) => card.scrollWidth - card.clientWidth),
+          );
+          assert.ok(overflow.length >= 2 && overflow.every((px) => px <= 1), `裁决选项溢出 (${width}px): ${overflow}`);
+        }
+        await takeScreenshot(page, tmp, "mobile-390-pending-decision.png");
+        await page.setViewportSize({ width: 1440, height: 980 });
+
         await page.locator('[data-testid="submit-decision-btn"]').click();
         await page.locator('[data-testid="control-action-feedback"]').waitFor({ timeout: 15_000 });
         await page.waitForFunction(() => {
@@ -442,18 +462,23 @@ describe("V03-B3 Workbench Controls Browser E2E", () => {
         assert.match(detailAfterResume, /真实交付: false/);
         assert.match(await page.locator('[data-testid="decision-history-list"]').innerText(), /已裁决/);
 
-        // 2. Cancel waiting_decision task via double confirmation
+        // 2. Let the decision expire in the open tab, then cancel via double confirmation.
+        await page.clock.install({ time: decisionDeadline - 60_000 });
+        await page.clock.pauseAt(decisionDeadline - 1_000);
         await page.goto(`${server.url}/?task=${encodeURIComponent(cancelTaskId)}`, { waitUntil: "domcontentloaded", timeout: 15_000 });
         await page.locator('[data-testid="pending-decision-card"]').waitFor({ timeout: 15_000 });
+        await page.clock.runFor(1_000);
+        await page.locator('[data-testid="expired-decision-alert"]').waitFor({ timeout: 3_000 });
+        assert.equal(await page.locator('[data-testid="submit-decision-btn"]').count(), 0);
+        await page.clock.resume();
+        await takeScreenshot(page, tmp, "desktop-expired-decision.png");
         await page.locator('[data-testid="open-cancel-confirm-btn"]').click();
         await page.locator('[data-testid="cancel-confirm-panel"]').waitFor({ timeout: 10_000 });
         await page.locator('[data-testid="cancel-reason-input"]').fill("浏览器双确认取消演练");
         await page.locator('[data-testid="confirm-cancel-btn"]').click();
-        await page.waitForFunction(
-          () => document.querySelector(".task-detail")?.textContent?.includes("已取消") ?? false,
-          undefined,
-          { timeout: 15_000 },
-        );
+        // The help text also contains “已取消” before the request completes.
+        await page.getByTestId("control-action-feedback").filter({ hasText: "任务取消已确认" }).waitFor({ timeout: 15_000 });
+        await page.getByTestId("cancel-control-section").getByText("已取消", { exact: true }).waitFor({ timeout: 15_000 });
         assert.equal(await page.locator('[data-testid="resume-task-btn"]').isDisabled(), true);
         assert.equal(await page.locator('[data-testid="open-cancel-confirm-btn"]').isDisabled(), true);
 

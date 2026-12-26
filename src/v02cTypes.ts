@@ -302,6 +302,7 @@ export interface V02CRunOptions {
   readonly faults?: V02CFaults;
   readonly clock?: V02CClock;
   readonly signal?: AbortSignal;
+  readonly preAcquiredWorkspaceLeaseToken?: string;
 }
 
 export interface V02CHardCheckResult {

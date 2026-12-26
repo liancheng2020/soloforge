@@ -2239,6 +2239,14 @@ export class SqliteStateStore {
     return row !== undefined ? parseEventRow(row) : null;
   }
 
+  getTaskCreationEvent(taskId: string): OrchestrationEventRecord | null {
+    this.ensureOpen();
+    const row = this.db
+      .prepare("SELECT * FROM events WHERE task_id = ? AND event_type = 'task_created' ORDER BY seq LIMIT 1")
+      .get(taskId) as SqlRow | undefined;
+    return row === undefined ? null : parseEventRow(row);
+  }
+
   listEvents(
     taskId: string,
     options?: { readonly afterSeq?: number },
@@ -2719,15 +2727,15 @@ export class SqliteStateStore {
     return updated;
   }
 
-  expirePendingV02CDecisions(nowIso: string, reason: string): readonly V02CDecisionRecord[] {
+  expirePendingV02CDecisions(taskId: string, nowIso: string, reason: string): readonly V02CDecisionRecord[] {
     this.ensureOpen();
     return this.runInTransaction(() => {
       const rows = this.db
         .prepare(
           `SELECT decision_id FROM v02c_decisions
-           WHERE status = 'pending' AND expires_at <= ?`,
+           WHERE task_id = ? AND status = 'pending' AND expires_at <= ?`,
         )
-        .all(nowIso) as SqlRow[];
+        .all(taskId, nowIso) as SqlRow[];
       return rows.map((row) =>
         this.updateV02CDecision({
           decisionId: asString(row, "decision_id"),

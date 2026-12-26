@@ -29,8 +29,25 @@ const cancelReason = ref("");
 
 const actionFeedback = ref<{ kind: "ok" | "warn" | "error"; title: string; message: string } | null>(null);
 
-const nowMs = computed(() => Date.now());
+const nowMs = ref(Date.now());
 const pendingDecisions = computed(() => props.decisions.filter((item) => item.status === "pending"));
+watch(
+  () => pendingDecisions.value.map((item) => Date.parse(item.expiresAt)),
+  (deadlines, _, onCleanup) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    function scheduleExpiry(): void {
+      const now = Date.now();
+      nowMs.value = now;
+      const next = Math.min(...deadlines.filter((deadline) => deadline > now));
+      if (Number.isFinite(next)) {
+        timer = setTimeout(scheduleExpiry, next - now);
+      }
+    }
+    scheduleExpiry();
+    onCleanup(() => clearTimeout(timer));
+  },
+  { immediate: true },
+);
 const activePendingDecision = computed<ReviewDecisionRecord | null>(
   () => pendingDecisions.value.find((item) => Date.parse(item.expiresAt) > nowMs.value) ?? null,
 );
@@ -119,6 +136,8 @@ watch(
 async function submitDecision(autoResume: boolean): Promise<void> {
   const decision = activePendingDecision.value;
   if (decision === null || !props.task.controls.canDecide || anyBusy.value) return;
+  nowMs.value = Date.now();
+  if (Date.parse(decision.expiresAt) <= nowMs.value) return;
   const option = selectedOption.value.trim();
   if (option.length === 0) {
     actionFeedback.value = { kind: "error", title: "请先选择裁决选项", message: "必须从有效候选选项中选择一项后再提交。" };
@@ -729,8 +748,8 @@ async function confirmCancel(): Promise<void> {
   border-color: #1d4ed8;
   background: #eff6ff;
 }
-.option-card input { margin-top: 3px; flex-shrink: 0; }
-.option-body { display: grid; gap: 4px; min-width: 0; }
+.option-card input[type="radio"] { width: auto; margin: 3px 0 0; flex-shrink: 0; }
+.option-body { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .option-title {
   display: flex;
   flex-wrap: wrap;

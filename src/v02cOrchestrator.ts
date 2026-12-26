@@ -25,7 +25,9 @@ import {
   computeFileSha256Sync,
   computeRequirementDigest,
   DEFAULT_WORKSPACE_KEY,
+  hasUnconfirmedExit,
   TaskOrchestrator,
+  type CancelTaskResult,
 } from "./taskOrchestrator.js";
 import {
   deriveV02BIndependenceOutcome,
@@ -573,9 +575,10 @@ export class V02COrchestrator {
         throw new Error(`Task not found: ${taskId}`);
       }
       const expired = this.store.expirePendingV02CDecisions(
+        taskId,
         this.nowIso(),
         "Decision validity deadline passed; no automatic approval was granted.",
-      ).filter((item) => item.taskId === taskId);
+      );
       for (const decision of expired) {
         this.appendDecisionEvent(task, "decision_expired", decision);
       }
@@ -627,6 +630,12 @@ export class V02COrchestrator {
       };
       if (decision.status === "resolved") {
         if (decision.chosenOption === input.option) {
+          if (task.status !== "running" || task.currentRequirementVersion !== decision.resultingRequirementVersion) {
+            return reject(
+              "decision_stale",
+              `Decision ${decision.decisionId} cannot be replayed for task ${task.taskId} in ${task.status} at v${task.currentRequirementVersion}.`,
+            );
+          }
           return {
             accepted: true,
             idempotent: true,
@@ -668,8 +677,7 @@ export class V02COrchestrator {
       }
       if (
         task.currentRequirementVersion !== decision.requirementVersion ||
-        task.status === "cancelled" ||
-        task.status === "completed"
+        task.status !== "waiting_decision"
       ) {
         return reject(
           "decision_stale",
@@ -681,6 +689,18 @@ export class V02COrchestrator {
         return reject(
           "decision_invalid_option",
           `Option ${input.option} is not valid for decision ${decision.decisionId}.`,
+        );
+      }
+      // Inspect before invalidating R1 evidence or superseding any attempts. A
+      // decision is not proof that the former execution has exited.
+      const recovery = this.inspectRecovery(task.taskId, { readOnly: true });
+      if (recovery.verdict !== "waiting_decision") {
+        if (recovery.verdict === "needs_inspection") {
+          this.markNeedsInspection(task.taskId, recovery.summary, recovery.failureCodes[0] ?? "unknown_process_state");
+        }
+        return reject(
+          recovery.verdict === "blocked_active_writer" ? "recovery_active_writer" : "recovery_needs_inspection",
+          recovery.summary,
         );
       }
       const nowIso = new Date(nowMs).toISOString();
@@ -726,31 +746,28 @@ export class V02COrchestrator {
           createdAt: nowIso,
         });
       } else {
-        const statusBefore = task.status;
-        if (task.status !== "running") {
-          if (!canTransitionTask(task.status, "running")) {
-            return reject(
-              "invalid_state_transition",
-              `Task ${task.taskId} cannot move from ${task.status} to running after decision.`,
-            );
-          }
-          updatedTask = this.store.updateTask({
-            taskId: task.taskId,
-            expectedStateVersion: task.stateVersion,
-            status: "running",
-            statusReason: `Human decision ${decision.decisionId} accepted; ready for resume.`,
-            failureCode: null,
-            updatedAt: nowIso,
-          });
-          this.store.appendEvent({
-            taskId: task.taskId,
-            requirementVersion: task.currentRequirementVersion,
-            eventType: "task_status_changed",
-            processingResult: "applied",
-            payload: { from: statusBefore, to: "running", decisionId: decision.decisionId },
-            createdAt: nowIso,
-          });
+        if (!canTransitionTask(task.status, "running")) {
+          return reject(
+            "invalid_state_transition",
+            `Task ${task.taskId} cannot move from ${task.status} to running after decision.`,
+          );
         }
+        updatedTask = this.store.updateTask({
+          taskId: task.taskId,
+          expectedStateVersion: task.stateVersion,
+          status: "running",
+          statusReason: `Human decision ${decision.decisionId} accepted; ready for resume.`,
+          failureCode: null,
+          updatedAt: nowIso,
+        });
+        this.store.appendEvent({
+          taskId: task.taskId,
+          requirementVersion: task.currentRequirementVersion,
+          eventType: "task_status_changed",
+          processingResult: "applied",
+          payload: { from: task.status, to: "running", decisionId: decision.decisionId },
+          createdAt: nowIso,
+        });
       }
       const resolved = this.store.updateV02CDecision({
         decisionId: decision.decisionId,
@@ -779,56 +796,61 @@ export class V02COrchestrator {
     });
   }
 
-  cancelTask(taskId: string, reason: string, workspaceLeaseToken?: string | null): {
-    readonly cancelled: boolean;
-    readonly cancellationState: "cancelled" | "cancelling" | "needs_inspection";
-    readonly activeHolderPid: number | null;
-    readonly task: TaskRecord | null;
-    readonly reason: string;
-    readonly preservedEvidenceCount: number;
-  } {
-    return this.store.runInTransaction(() => {
+  cancelTask(taskId: string, reason: string, workspaceLeaseToken?: string | null): CancelTaskResult {
+    return this.store.runInTransaction<CancelTaskResult>(() => {
       const now = this.nowIso();
       const taskBefore = this.store.getTask(taskId);
-      const pending = this.store
-        .listV02CDecisions(taskId)
-        .filter((item) => item.status === "pending");
-      for (const decision of pending) {
-        this.store.updateV02CDecision({
-          decisionId: decision.decisionId,
-          status: "cancelled",
-          resolvedAt: now,
-          statusReason: reason,
-        });
+      if (taskBefore === null || taskBefore.status === "cancelled") {
+        return this.base.cancelTask(taskId, reason, workspaceLeaseToken);
       }
-      if (taskBefore !== null && taskBefore.status === "waiting_decision") {
-        const cancelledTask = this.setTaskStatus(taskId, "cancelled", reason, "cancelled");
-        const lease = this.store.getWorkspaceLease(taskBefore.workspaceKey);
-        if (lease !== null && lease.taskId === taskId && lease.status === "waiting_decision") {
-          this.store.releaseWorkspaceLease(taskBefore.workspaceKey, lease.leaseToken);
+      const cancelPendingDecisions = (): void => {
+        const pending = this.store
+          .listV02CDecisions(taskId)
+          .filter((item) => item.status === "pending");
+        for (const decision of pending) {
+          this.store.updateV02CDecision({
+            decisionId: decision.decisionId,
+            status: "cancelled",
+            resolvedAt: now,
+            statusReason: reason,
+          });
         }
-        return {
-          cancelled: true,
-          cancellationState: "cancelled",
-          activeHolderPid: null,
-          task: cancelledTask,
-          reason,
-          preservedEvidenceCount: this.store.listEvidences(taskId).length,
-        };
+      };
+      if (taskBefore.status === "waiting_decision") {
+        const attempts = this.store.listAttempts(taskId);
+        const hasUnconfirmedOrRunningAttempt = attempts.some(
+          (att) => att.status === "running" || hasUnconfirmedExit(att),
+        );
+        const lease = this.store.getWorkspaceLease(taskBefore.workspaceKey);
+        const hasActiveOrBlockedLease =
+          lease !== null && lease.taskId === taskId && lease.status !== "waiting_decision";
+        if (!hasUnconfirmedOrRunningAttempt && !hasActiveOrBlockedLease) {
+          cancelPendingDecisions();
+          const cancelledTask = this.setTaskStatus(taskId, "cancelled", reason, "cancelled");
+          if (lease !== null && lease.taskId === taskId && lease.status === "waiting_decision") {
+            this.store.releaseWorkspaceLease(taskBefore.workspaceKey, lease.leaseToken);
+          }
+          return {
+            cancelled: true,
+            alreadyCancelled: false,
+            cancellationRequested: true,
+            cancellationState: "cancelled",
+            activeHolderPid: null,
+            task: cancelledTask,
+            reason,
+            preservedEvidenceCount: this.store.listEvidences(taskId).length,
+          };
+        }
       }
       const result = this.base.cancelTask(taskId, reason, workspaceLeaseToken);
+      if (result.cancellationRequested) {
+        cancelPendingDecisions();
+      }
       const lease = this.store.getWorkspaceLease(this.store.getTask(taskId)?.workspaceKey ?? DEFAULT_WORKSPACE_KEY);
-      if (lease !== null && lease.taskId === taskId && lease.status === "waiting_decision") {
+      if (lease !== null && lease.taskId === taskId && lease.status === "waiting_decision" && result.cancelled) {
         this.store.releaseWorkspaceLease(lease.workspaceKey, lease.leaseToken);
       }
-      return {
-        cancelled: result.cancelled,
-        cancellationState: result.cancellationState,
-        activeHolderPid: result.activeHolderPid,
-        task: result.task,
-        reason: result.reason,
-        preservedEvidenceCount: result.preservedEvidenceCount,
-      };
+      return result;
     });
   }
 
@@ -3025,6 +3047,9 @@ export class V02COrchestrator {
     if (task.status !== "ready_for_delivery") {
       return deny("task_cancelled", `Task is ${task.status}; only locally ready_for_delivery tasks can authorize a candidate.`);
     }
+    if (this.store.listAttempts(taskId).some((attempt) => attempt.status === "running" || hasUnconfirmedExit(attempt))) {
+      return deny("exit_unconfirmed", "Cannot authorize a candidate while an execution outcome is unresolved.");
+    }
     if (candidate === null || candidate.taskId !== taskId || candidate.requirementVersion !== task.currentRequirementVersion) {
       return deny("candidate_not_authorized", "Candidate is missing or belongs to an old requirement version.");
     }
@@ -3375,9 +3400,18 @@ export class V02COrchestrator {
     return inspectV02CHardChecks({ candidate, diffText, verifierReport: checked.report });
   }
 
+  markNeedsInspection(taskId: string, reason: string, failureCode: string): TaskRecord {
+    const task = this.store.getTask(taskId);
+    if (task === null) throw new Error(`Task not found: ${taskId}`);
+    if (task.status === "needs_inspection" || !canTransitionTask(task.status, "needs_inspection")) {
+      return task;
+    }
+    return this.setTaskStatus(taskId, "needs_inspection", reason, failureCode);
+  }
+
   inspectRecovery(
     taskId: string,
-    options?: { readonly readOnly?: boolean },
+    options?: { readonly readOnly?: boolean; readonly allowedLeaseToken?: string },
   ): RecoveryInspectionResult {
     const readOnly = options?.readOnly === true;
     const task = this.store.getTask(taskId);
@@ -3403,17 +3437,25 @@ export class V02COrchestrator {
     const blockers: string[] = [];
     const failureCodes: string[] = [];
     const unsealed = attempts
-      .filter((att) => att.status === "unconfirmed_exit" || att.status === "unknown_outcome" || att.exitConfirmed === false)
+      .filter(hasUnconfirmedExit)
       .map((att) => att.attemptId);
     const runningAttempts = attempts
       .filter((att) => att.status === "running")
       .map((att) => att.attemptId);
+    const allowedLeaseOwnedByCaller =
+      lease !== null &&
+      options?.allowedLeaseToken !== undefined &&
+      lease.leaseToken === options.allowedLeaseToken &&
+      lease.taskId === taskId &&
+      lease.status === "active";
     const leaseActiveAlive =
       lease !== null &&
+      !allowedLeaseOwnedByCaller &&
       lease.status === "active" &&
       (isPidAlive(lease.holderPid) || (lease.childPid !== null && isPidAlive(lease.childPid)));
     const leaseActiveDead =
       lease !== null &&
+      !allowedLeaseOwnedByCaller &&
       lease.status === "active" &&
       !leaseActiveAlive;
     const leaseHeldByOtherWaiting =
@@ -3421,7 +3463,9 @@ export class V02COrchestrator {
       lease.status === "waiting_decision" &&
       lease.taskId !== taskId;
 
-    if (task.status === "waiting_decision") {
+    if (task.status === "waiting_decision" &&
+        (lease === null || (lease.taskId === taskId && lease.status === "waiting_decision")) &&
+        runningAttempts.length === 0 && unsealed.length === 0 && evidenceFailures.length === 0) {
       const nowMs = this.nowMs();
       const decisions = readOnly
         ? this.store.listV02CDecisions(taskId)

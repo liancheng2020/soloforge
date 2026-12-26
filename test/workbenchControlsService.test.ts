@@ -18,7 +18,7 @@ import {
   V02B_FROZEN_ACCEPTANCE_CRITERIA,
 } from "../src/v02bFixture.js";
 import { V02COrchestrator } from "../src/v02cOrchestrator.js";
-import { buildV02CConfigSnapshot, runV02CFourRoleTask } from "../src/v02cRunner.js";
+import { buildV02CConfigSnapshot, resumeV02CFourRoleTask, runV02CFourRoleTask } from "../src/v02cRunner.js";
 import { V02C_LIMIT_DEFAULTS, type V02CFaults, type V02CLimits, type V02CScenario } from "../src/v02cTypes.js";
 import { ProjectService, WorkbenchStore } from "../src/workbench.js";
 import { WorkbenchReviewService } from "../src/workbenchReviewService.js";
@@ -156,6 +156,7 @@ async function createFixture(): Promise<ControlsFixture> {
   });
 
   const openai: ConnectionView = roleConfigService.createConnection(connectionPayload("OpenAI Control", "openai"));
+  const tester = roleConfigService.createConnection(connectionPayload("OpenAI Control Tester", "openai"));
   const gateway: ConnectionView = roleConfigService.createConnection(connectionPayload("Gemini Control", "gateway"));
   const deepseek: ConnectionView = roleConfigService.createConnection(connectionPayload("DeepSeek Control", "deepseek"));
   const role = (
@@ -181,7 +182,7 @@ async function createFixture(): Promise<ControlsFixture> {
   const roles: Record<AgentRole, RoleConfig> = {
     designer: role("codex_cli", openai, "gpt-5.4", "openai", "plan", ["Read"], 3),
     developer: role("claude_code_cli", gateway, "gemini-2.5-pro", "gemini", "acceptEdits", ["Read", "Edit"], 4),
-    tester: role("codex_cli", openai, "gpt-5.4", "openai", "plan", ["Read"], 3),
+    tester: role("codex_cli", tester, "gpt-5.4", "openai", "plan", ["Read"], 3),
     reviewer: role("codex_cli", deepseek, "deepseek-reasoner", "deepseek", "plan", ["Read"], 3),
   };
   const tpl = roleConfigService.createTemplate({
@@ -396,6 +397,241 @@ async function createFixture(): Promise<ControlsFixture> {
 }
 
 describe("V03-B3 WorkbenchTaskService controls (decide, cancel, safe resume)", () => {
+  for (const autoResume of [false, true]) {
+    it(`blocks orphan attempts before decision upgrade (autoResume=${autoResume})`, async () => {
+      const fx = await createFixture();
+      const { stateStore: store, taskService: service } = fx;
+      try {
+        const id = await fx.seedScenarioTask({
+          key: `ctrl-orphan-decision-${autoResume}`, title: "未退出的尝试禁止升级", scenario: "human_ambiguity",
+        });
+        const node = store.listNodes(id)[0];
+        const decision = store.listV02CDecisions(id)[0];
+        const task = store.getTask(id);
+        assert.ok(task && node && decision);
+        const orphan = store.insertAttempt({
+          attemptId: `orphan-${id}`, taskId: id, nodeId: node.nodeId, attemptNo: node.latestAttemptNo + 1,
+          requirementVersion: 1, round: node.round, role: node.role, executorKind: "mock_fixture",
+          executionMode: "mock", leaseToken: `lease-${id}`, holderPid: process.pid, childPid: null,
+          leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(), leaseStatus: "active",
+          inputVersion: node.inputVersion, status: "running", startedAt: new Date().toISOString(),
+        });
+        const lease = store.getWorkspaceLease(task.workspaceKey);
+        const usage = store.listV02CUsage(id);
+        const attempts = store.listAttempts(id);
+        const before = service.get(id);
+        assert.equal(before.controls.canDecide, false);
+        assert.equal(before.recovery.verdict, "needs_inspection");
+        assert.ok(before.recovery.unsealedAttemptIds.includes(orphan.attemptId));
+        assert.deepEqual(store.getTask(id), task);
+        await assert.rejects(
+          service.decide(id, decision.decisionId, { option: "url_only", autoResume }),
+          (e: unknown) => e instanceof WorkbenchTaskError && e.statusCode === 409 && e.code === "recovery_needs_inspection",
+        );
+        const peer = fx.reopenServices();
+        try {
+          assert.equal(peer.taskService.get(id).status, "needs_inspection");
+          await assert.rejects(peer.taskService.resume(id, {}), { code: "recovery_needs_inspection" });
+          await assert.rejects(peer.taskService.cancel(id, {}), { code: "cancel_not_allowed" });
+        } finally {
+          await peer.close();
+        }
+        assert.equal(store.getTask(id)?.currentRequirementVersion, 1);
+        assert.equal(store.getRequirementVersion(id, 2), null);
+        assert.deepEqual(store.getV02CDecision(decision.decisionId), decision);
+        assert.deepEqual(store.listAttempts(id), attempts);
+        assert.deepEqual(store.listV02CUsage(id), usage);
+        assert.deepEqual(store.getWorkspaceLease(task.workspaceKey), lease);
+        assert.equal(service.get(id).result.realDeliveryAuthorized, false);
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  }
+
+  it("keeps previously superseded attempts with unknown exit blocked after restart", async () => {
+    const fx = await createFixture();
+    try {
+      const id = await fx.seedScenarioTask({
+        key: "ctrl-legacy-orphan", title: "旧版本未确认退出", scenario: "human_ambiguity",
+      });
+      const decision = fx.stateStore.listV02CDecisions(id)[0];
+      const oldAttempt = fx.stateStore.listAttempts(id)[0];
+      assert.ok(decision && oldAttempt);
+      await fx.taskService.decide(id, decision.decisionId, { option: "url_only" });
+      // Reproduce a row persisted by the old requirement-upgrade path.
+      fx.stateStore.runInTransactionWithConnection((db) => {
+        db.prepare("UPDATE execution_attempts SET status='superseded', lease_status='revoked', exit_confirmed=NULL WHERE attempt_id=?")
+          .run(oldAttempt.attemptId);
+      });
+      const peer = fx.reopenServices();
+      try {
+        const before = peer.taskService.get(id);
+        assert.equal(before.controls.canResume, false);
+        assert.ok(before.recovery.unsealedAttemptIds.includes(oldAttempt.attemptId));
+        const cancellation = await peer.taskService.cancel(id, {});
+        assert.equal(cancellation.cancellationState, "needs_inspection");
+        await assert.rejects(peer.taskService.resume(id, {}), { code: "recovery_needs_inspection" });
+        assert.equal(fx.stateStore.listAttempts(id).length, 1);
+      } finally {
+        await peer.close();
+      }
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  for (const field of ["scenario", "faults"] as const) {
+    it(`rejects frozen ${field} drift before acquiring a lease or spending quota`, async () => {
+      const fx = await createFixture();
+      try {
+        const id = await fx.seedScenarioTask({
+          key: `ctrl-drift-${field}`, title: "冻结配置漂移", scenario: "normal", maxStagesToExecute: 1,
+        });
+        const store = fx.stateStore;
+        const task = store.getTask(id);
+        assert.ok(task);
+        const attempts = store.listAttempts(id);
+        const usage = store.listV02CUsage(id);
+        const config = structuredClone(task.configSnapshot);
+        const profile = config["v02c"];
+        assert.ok(isRecord(profile));
+        profile[field] = field === "scenario" ? "human_ambiguity_review" : { ambiguityAt: "review" };
+        store.runInTransactionWithConnection((db) => {
+          db.prepare("UPDATE tasks SET config_snapshot_json=? WHERE task_id=?").run(JSON.stringify(config), id);
+        });
+        const peer = fx.reopenServices();
+        try {
+          const view = peer.taskService.get(id);
+          assert.equal(view.controls.canResume, false);
+          await assert.rejects(peer.taskService.resume(id, {}), { code: "binding_integrity_failed" });
+          assert.equal(store.getWorkspaceLease(task.workspaceKey), null);
+          const direct = await resumeV02CFourRoleTask({ taskId: id, stateDbPath: fx.db, evidenceBaseDir: task.evidenceDir });
+          assert.equal(direct.report?.failureCode, "config_snapshot_mismatch");
+          assert.deepEqual(store.listAttempts(id), attempts);
+          assert.deepEqual(store.listV02CUsage(id), usage);
+          assert.equal(store.getTask(id)?.stateVersion, task.stateVersion);
+          assert.equal(store.getWorkspaceLease(task.workspaceKey), null);
+        } finally {
+          await peer.close();
+        }
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  }
+
+  it("keeps legacy default tasks resumable but rejects unproven non-default profiles", async () => {
+    const fx = await createFixture();
+    try {
+      for (const scenario of ["normal", "human_ambiguity_review"] as const) {
+        const id = await fx.seedScenarioTask({
+          key: `ctrl-legacy-${scenario}`, title: "旧版快照", scenario, maxStagesToExecute: 1,
+        });
+        fx.stateStore.runInTransactionWithConnection((db) => {
+          db.prepare("UPDATE events SET payload_json=json_remove(payload_json,'$.executionProfileDigest') WHERE task_id=? AND event_type='task_created'").run(id);
+        });
+        if (scenario === "normal") {
+          assert.equal((await fx.taskService.resume(id, {})).started, true);
+          await fx.taskService.waitForTask(id);
+          assert.equal(fx.taskService.get(id).status, "ready_for_delivery");
+        } else {
+          assert.equal(fx.taskService.get(id).controls.canResume, false);
+          await assert.rejects(fx.taskService.resume(id, {}), { code: "binding_integrity_failed" });
+        }
+      }
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("finalizes cancellation requested by another service immediately after resume", async () => {
+    const fx = await createFixture();
+    try {
+      const id = await fx.seedScenarioTask({
+        key: "ctrl-peer-early-cancel", title: "跨实例立即取消", scenario: "normal",
+        maxStagesToExecute: 1, faults: { roleDelaysMs: { test_plan: 500 } },
+      });
+      const attempts = fx.stateStore.listAttempts(id);
+      const peer = fx.reopenServices();
+      try {
+        assert.equal((await fx.taskService.resume(id, {})).started, true);
+        await peer.taskService.cancel(id, { waitForExitMs: 3000 });
+        await fx.taskService.waitForTask(id);
+      } finally {
+        await peer.close();
+      }
+      const reopened = fx.reopenServices();
+      try {
+        assert.equal(reopened.taskService.get(id).status, "cancelled");
+        assert.equal(reopened.stateStore.getWorkspaceLease(`v03b1-offline-${id}`), null);
+        assert.equal((await reopened.taskService.cancel(id, {})).alreadyCancelled, true);
+        assert.deepEqual(reopened.stateStore.listAttempts(id), attempts);
+      } finally {
+        await reopened.close();
+      }
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("returns the same idempotent decision locally and remotely during auto-resume", async () => {
+    const fx = await createFixture();
+    const peer = fx.reopenServices();
+    try {
+      const id = await fx.seedScenarioTask({
+        key: "ctrl-peer-replay", title: "自动恢复时的重复请求", scenario: "human_ambiguity",
+        faults: { roleDelaysMs: { test_plan: 500 } },
+      });
+      const decision = fx.stateStore.listV02CDecisions(id)[0];
+      assert.ok(decision);
+      const input = {
+        option: "url_only", autoResume: true, expectedRequirementVersion: 1,
+        expectedStateVersion: fx.taskService.get(id).stateVersion,
+      };
+      assert.equal((await fx.taskService.decide(id, decision.decisionId, input)).autoResumed, true);
+      const usage = fx.stateStore.listV02CUsage(id);
+      const attempts = fx.stateStore.listAttempts(id);
+      for (const service of [fx.taskService, peer.taskService]) {
+        const result = await service.decide(id, decision.decisionId, input);
+        assert.equal(result.idempotent, true);
+        assert.equal(result.autoResumed, false);
+        assert.equal(result.resultingRequirementVersion, 2);
+        assert.deepEqual(fx.stateStore.listV02CUsage(id), usage);
+        assert.deepEqual(fx.stateStore.listAttempts(id), attempts);
+      }
+      await fx.taskService.waitForTask(id);
+      await assert.rejects(fx.taskService.decide(id, decision.decisionId, input), { code: "decision_stale" });
+    } finally {
+      await peer.close();
+      await fx.cleanup();
+    }
+  });
+
+  it("expires only the requested task's decisions and audits each transition once", async () => {
+    const fx = await createFixture();
+    try {
+      const a = await fx.seedScenarioTask({ key: "ctrl-scope-a", title: "任务 A", scenario: "human_ambiguity" });
+      const b = await fx.seedScenarioTask({ key: "ctrl-scope-b", title: "任务 B", scenario: "human_ambiguity" });
+      fx.stateStore.runInTransactionWithConnection((db) => {
+        db.prepare("UPDATE v02c_decisions SET expires_at=? WHERE task_id=?").run("2020-01-01T00:00:00.000Z", b);
+      });
+      const pending = fx.stateStore.listV02CDecisions(b);
+      const events = fx.stateStore.listEvents(b);
+      fx.taskService.inspectRecovery(b);
+      await assert.rejects(fx.taskService.resume(a, {}), { code: "recovery_waiting_decision" });
+      assert.deepEqual(fx.stateStore.listV02CDecisions(b), pending);
+      assert.deepEqual(fx.stateStore.listEvents(b), events);
+      for (let i = 0; i < 2; i++) {
+        await assert.rejects(fx.taskService.resume(b, {}), { code: "recovery_waiting_decision" });
+        assert.equal(fx.stateStore.listV02CDecisions(b)[0]?.status, "expired");
+        assert.equal(fx.stateStore.listEvents(b).filter((e) => e.eventType === "decision_expired").length, 1);
+      }
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
   it("runs ambiguity -> waiting_decision -> human choice -> R2 invalidation -> safe resume -> re-verify & re-review", async () => {
     const fx = await createFixture();
     try {
@@ -458,6 +694,17 @@ describe("V03-B3 WorkbenchTaskService controls (decide, cancel, safe resume)", (
       assert.equal(replayed.resultingRequirementVersion, 2);
       assert.equal(replayed.task.currentRequirementVersion, 2);
 
+      const replayWithResume = await fx.taskService.decide(taskId, pending.decisionId, {
+        option: "url_only",
+        expectedStateVersion: waitingView.stateVersion,
+        expectedRequirementVersion: 1,
+        autoResume: true,
+      });
+      assert.equal(replayWithResume.idempotent, true);
+      assert.equal(replayWithResume.autoResumed, false);
+      assert.equal(replayWithResume.resumeError, null);
+      assert.equal(replayWithResume.task.recovery.inFlight, false);
+
       // Conflicting option on resolved decision is rejected with 409
       await assert.rejects(
         () => fx.taskService.decide(taskId, pending.decisionId, { option: "preserve_legacy_cache" }),
@@ -489,12 +736,111 @@ describe("V03-B3 WorkbenchTaskService controls (decide, cancel, safe resume)", (
       assert.equal(finalReview.requirementVersions.length, 2);
       assert.equal(finalReview.deliverySummary.fixtureDeliveryEligible, true);
       assert.equal(finalReview.deliverySummary.realDeliveryAuthorized, false);
-      assert.ok(finalReview.candidates.some((c) => c.requirementVersion === 1 && c.lifecycleRole === "superseded"));
+      const previousCandidates = finalReview.candidates.filter((candidate) => candidate.requirementVersion === 1);
+      assert.ok(previousCandidates.length > 0);
+      for (const candidate of previousCandidates) {
+        assert.equal(candidate.status, "superseded");
+        assert.equal(candidate.lifecycleRole, "invalidated");
+        assert.equal(candidate.isCurrentFinal, false);
+      }
       assert.ok(finalReview.candidates.some((c) => c.requirementVersion === 2 && c.isCurrentFinal));
 
       // Registered repo was never modified
       assert.equal(git(fx.repoDir, "rev-parse", "HEAD"), repoHeadBefore);
       assert.equal(git(fx.repoDir, "status", "--short"), repoStatusBefore);
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  for (const status of ["cancelled", "needs_inspection", "completed", "failed", "blocked", "cancelling", "ready_for_delivery"] as const) {
+    it(`rejects resolved decision replay after restart when the task is ${status}`, async () => {
+      const fx = await createFixture();
+      try {
+        const taskId = await fx.seedScenarioTask({
+          key: `ctrl-replay-${status}`,
+          title: "旧裁决重放不得恢复任务",
+          scenario: "human_ambiguity",
+        });
+        const pending = fx.stateStore.listV02CDecisions(taskId).find((item) => item.status === "pending");
+        assert.ok(pending);
+        const input = {
+          option: "url_only",
+          expectedStateVersion: fx.taskService.get(taskId).stateVersion,
+          expectedRequirementVersion: 1,
+        };
+        const autoResume = status === "ready_for_delivery" || status === "completed";
+        const first = await fx.taskService.decide(taskId, pending.decisionId, { ...input, autoResume });
+        assert.equal(first.resultingRequirementVersion, 2);
+        assert.equal(first.autoResumed, autoResume);
+        if (autoResume) {
+          await fx.taskService.waitForTask(taskId);
+          assert.equal(fx.taskService.get(taskId).status, "ready_for_delivery");
+        }
+        if (status === "cancelled") {
+          await fx.taskService.cancel(taskId, {});
+        } else if (status !== "ready_for_delivery") {
+          const current = fx.stateStore.getTask(taskId);
+          assert.ok(current);
+          const orchestrator = new V02COrchestrator(fx.stateStore, current.evidenceDir);
+          const transition = orchestrator.getBaseOrchestrator().transitionTaskStatus({
+            taskId, targetStatus: status, reason: "Simulate state change before replay",
+          });
+          assert.equal(transition.transitioned, true);
+        }
+        const peer = fx.reopenServices();
+        try {
+          const { stateStore, taskService } = peer;
+          const task = stateStore.getTask(taskId);
+          assert.ok(task && task.status === status);
+          const decision = stateStore.getV02CDecision(pending.decisionId);
+          const lease = stateStore.getWorkspaceLease(task.workspaceKey);
+          const usage = stateStore.listV02CUsage(taskId);
+          const events = stateStore.listEvents(taskId);
+          await assert.rejects(
+            () => taskService.decide(taskId, pending.decisionId, { ...input, autoResume: true }),
+            (err: unknown) => err instanceof WorkbenchTaskError && err.statusCode === 409 && err.code === "decision_stale",
+          );
+          assert.deepEqual(stateStore.getTask(taskId), task);
+          assert.deepEqual(stateStore.getV02CDecision(pending.decisionId), decision);
+          assert.deepEqual(stateStore.getWorkspaceLease(task.workspaceKey), lease);
+          assert.deepEqual(stateStore.listV02CUsage(taskId), usage);
+          assert.deepEqual(stateStore.listEvents(taskId).slice(events.length).map((event) => event.eventType), ["decision_rejected"]);
+          assert.equal(taskService.get(taskId).recovery.inFlight, false);
+        } finally {
+          await peer.close();
+        }
+      } finally {
+        await fx.cleanup();
+      }
+    });
+  }
+
+  it("rejects replay of an older resolution even when the new requirement is running", async () => {
+    const fx = await createFixture();
+    try {
+      const taskId = await fx.seedScenarioTask({
+        key: "ctrl-replay-old-requirement",
+        title: "新需求禁止重放旧裁决",
+        scenario: "human_ambiguity",
+      });
+      const pending = fx.stateStore.listV02CDecisions(taskId).find((item) => item.status === "pending");
+      assert.ok(pending);
+      const input = { option: "url_only", expectedRequirementVersion: 1 };
+      await fx.taskService.decide(taskId, pending.decisionId, input);
+      const current = fx.stateStore.getTask(taskId);
+      assert.ok(current);
+      const orchestrator = new V02COrchestrator(fx.stateStore, current.evidenceDir);
+      const upgraded = orchestrator.getBaseOrchestrator().createNewRequirementVersion({
+        taskId, rawRequirement: "第三版需求", reason: "Change requirement after resolution",
+      });
+      assert.equal(upgraded.task.status, "running");
+      assert.equal(upgraded.task.currentRequirementVersion, 3);
+      await assert.rejects(
+        () => fx.taskService.decide(taskId, pending.decisionId, { ...input, autoResume: true }),
+        (err: unknown) => err instanceof WorkbenchTaskError && err.statusCode === 409 && err.code === "decision_stale",
+      );
+      assert.deepEqual(fx.stateStore.getTask(taskId), upgraded.task);
     } finally {
       await fx.cleanup();
     }
@@ -697,8 +1043,13 @@ describe("V03-B3 WorkbenchTaskService controls (decide, cancel, safe resume)", (
         assert.equal(completed.result.fixtureDeliveryEligible, true);
         assert.equal(completed.result.realDeliveryAuthorized, false);
         assert.equal(completed.configuration.snapshotId, beforeRestart.configuration.snapshotId);
-        // Total role starts must equal 4 (2 before restart + 2 after: developer + reviewer; verifier is not a role start)
-        assert.equal(completed.usage?.roleStarts, 4);
+        // The normal fixture rejects A and verifies the developer's second candidate B.
+        assert.equal(completed.usage?.roleStarts, 5);
+        assert.deepEqual(completed.usage?.roleStartsByRole, {
+          designer: 1, tester: 1, developer: 2, reviewer: 1, verifier: 0,
+        });
+        assert.equal(completed.usage.developerReworkRounds, 1);
+        assert.equal(completed.usage.programmaticVerifications, 2);
       } finally {
         await restarted.close();
       }
@@ -744,6 +1095,164 @@ describe("V03-B3 WorkbenchTaskService controls (decide, cancel, safe resume)", (
         () => fx.taskService.resume(busyTask, {}),
         (err: unknown) => err instanceof WorkbenchTaskError && err.statusCode === 409 && err.code === "recovery_active_writer",
       );
+    } finally {
+      await fx.cleanup();
+    }
+  });
+
+  it("refuses to fabricate cancelled for orphan/unconfirmed attempts, rejects non-waiting decisions, and pre-acquires resume lease atomically", async () => {
+    const fx = await createFixture();
+    try {
+      // 1. Orphan running attempt without a live workspace lease must move to needs_inspection on cancel
+      const orphanTask = await fx.seedScenarioTask({
+        key: "ctrl-cancel-orphan-attempt",
+        title: "孤儿运行尝试不可伪造已取消",
+        scenario: "normal",
+        maxStagesToExecute: 1,
+      });
+      const orphanNode = fx.stateStore.listNodes(orphanTask)[0];
+      assert.ok(orphanNode !== undefined);
+      const orphanAttemptId = `att-orphan-${orphanTask}`;
+      fx.stateStore.insertAttempt({
+        attemptId: orphanAttemptId,
+        taskId: orphanTask,
+        nodeId: orphanNode.nodeId,
+        attemptNo: orphanNode.latestAttemptNo + 1,
+        requirementVersion: orphanNode.requirementVersion,
+        round: orphanNode.round,
+        role: orphanNode.role,
+        executorKind: "mock_fixture",
+        executionMode: "mock",
+        leaseToken: `lease-orphan-${orphanTask}`,
+        holderPid: process.pid,
+        childPid: null,
+        leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+        leaseStatus: "active",
+        inputVersion: orphanNode.inputVersion,
+        status: "running",
+        startedAt: new Date().toISOString(),
+      });
+      const orphanCancel = await fx.taskService.cancel(orphanTask, { reason: "尝试取消含孤儿尝试的任务" });
+      assert.equal(orphanCancel.cancelled, false);
+      assert.equal(orphanCancel.cancellationState, "needs_inspection");
+      assert.equal(orphanCancel.task.status, "needs_inspection");
+      assert.equal(fx.stateStore.getAttempt(orphanAttemptId)?.status, "running");
+      assert.ok(
+        fx.stateStore
+          .listEvents(orphanTask)
+          .some((ev) => ev.eventType === "recovery_blocked" && ev.payload["action"] === "cancelTask"),
+      );
+
+      // 2. waiting_decision task with unconfirmed_exit attempt must NOT take fast-path cancelled
+      const waitingAnomalyTask = await fx.seedScenarioTask({
+        key: "ctrl-cancel-waiting-unconfirmed",
+        title: "待裁决且存在未确认退出不可伪造已取消",
+        scenario: "human_ambiguity",
+      });
+      const anomalyNode = fx.stateStore.listNodes(waitingAnomalyTask)[0];
+      assert.ok(anomalyNode !== undefined);
+      const unconfirmedAttemptId = `att-unconfirmed-${waitingAnomalyTask}`;
+      fx.stateStore.insertAttempt({
+        attemptId: unconfirmedAttemptId,
+        taskId: waitingAnomalyTask,
+        nodeId: anomalyNode.nodeId,
+        attemptNo: anomalyNode.latestAttemptNo + 1,
+        requirementVersion: anomalyNode.requirementVersion,
+        round: anomalyNode.round,
+        role: anomalyNode.role,
+        executorKind: "mock_fixture",
+        executionMode: "mock",
+        leaseToken: `lease-unconfirmed-${waitingAnomalyTask}`,
+        holderPid: process.pid,
+        childPid: null,
+        leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+        leaseStatus: "unconfirmed_exit",
+        inputVersion: anomalyNode.inputVersion,
+        status: "unconfirmed_exit",
+        startedAt: new Date().toISOString(),
+      });
+      fx.stateStore.updateAttempt({
+        attemptId: unconfirmedAttemptId,
+        exitConfirmed: false,
+        failureCode: "exit_unconfirmed",
+        errorSummary: "Simulated unconfirmed exit",
+      });
+      const waitingAnomalyCancel = await fx.taskService.cancel(waitingAnomalyTask, { reason: "尝试取消异常待裁决任务" });
+      assert.equal(waitingAnomalyCancel.cancelled, false);
+      assert.equal(waitingAnomalyCancel.cancellationState, "needs_inspection");
+      assert.equal(waitingAnomalyCancel.task.status, "needs_inspection");
+
+      // 3. Cancelling after decide() (status=running while waiting_decision lease is reserved) releases lease cleanly
+      const cancelAfterDecideTask = await fx.seedScenarioTask({
+        key: "ctrl-cancel-after-decide",
+        title: "裁决后未恢复直接取消应释放占位租约",
+        scenario: "human_ambiguity",
+      });
+      const pendingAfterDecide = fx.stateStore.listV02CDecisions(cancelAfterDecideTask).find((d) => d.status === "pending");
+      assert.ok(pendingAfterDecide !== undefined);
+      const decidedOnly = await fx.taskService.decide(cancelAfterDecideTask, pendingAfterDecide.decisionId, {
+        option: "url_only",
+        autoResume: false,
+      });
+      assert.equal(decidedOnly.accepted, true);
+      assert.equal(decidedOnly.task.status, "running");
+      assert.equal(fx.stateStore.getWorkspaceLease(`v03b1-offline-${cancelAfterDecideTask}`)?.status, "waiting_decision");
+      const cancelledAfterDecide = await fx.taskService.cancel(cancelAfterDecideTask, { reason: "裁决后取消" });
+      assert.equal(cancelledAfterDecide.cancelled, true);
+      assert.equal(cancelledAfterDecide.cancellationState, "cancelled");
+      assert.equal(cancelledAfterDecide.task.status, "cancelled");
+      assert.equal(fx.stateStore.getWorkspaceLease(`v03b1-offline-${cancelAfterDecideTask}`), null);
+
+      // 4. decide() must reject when task is no longer in waiting_decision (e.g. needs_inspection)
+      const nonWaitingTask = await fx.seedScenarioTask({
+        key: "ctrl-decide-non-waiting",
+        title: "非等待裁决状态拒绝提交裁决",
+        scenario: "human_ambiguity",
+      });
+      const nonWaitingDec = fx.stateStore.listV02CDecisions(nonWaitingTask).find((d) => d.status === "pending");
+      assert.ok(nonWaitingDec !== undefined);
+      const nonWaitingRecord = fx.stateStore.getTask(nonWaitingTask)!;
+      new V02COrchestrator(fx.stateStore, nonWaitingRecord.evidenceDir).markNeedsInspection(
+        nonWaitingTask,
+        "Simulated inspection hold",
+        "unknown_process_state",
+      );
+      await assert.rejects(
+        () => fx.taskService.decide(nonWaitingTask, nonWaitingDec.decisionId, { option: "url_only" }),
+        (err: unknown) => err instanceof WorkbenchTaskError && err.statusCode === 409 && err.code === "decision_stale",
+      );
+
+      // 5. resume() pre-acquires workspace lease atomically before async execution and cleanly cancels on immediate cancel
+      const atomicResumeTask = await fx.seedScenarioTask({
+        key: "ctrl-atomic-resume-lease",
+        title: "恢复前原子预占写锁且可立即安全取消",
+        scenario: "normal",
+        faults: { roleDelaysMs: { test_plan: 500, develop: 500 } },
+        maxStagesToExecute: 1,
+      });
+      const resumed = await fx.taskService.resume(atomicResumeTask, {});
+      assert.equal(resumed.started, true);
+      const preLease = fx.stateStore.getWorkspaceLease(`v03b1-offline-${atomicResumeTask}`);
+      assert.equal(preLease?.status, "active");
+      assert.equal(preLease?.taskId, atomicResumeTask);
+      const peer = fx.reopenServices();
+      try {
+        await assert.rejects(
+          () => peer.taskService.resume(atomicResumeTask, {}),
+          (err: unknown) => err instanceof WorkbenchTaskError && err.statusCode === 409 && err.code === "recovery_active_writer",
+        );
+      } finally {
+        await peer.close();
+      }
+      const immediateCancel = await fx.taskService.cancel(atomicResumeTask, {
+        reason: "恢复启动后立即取消",
+        waitForExitMs: 3000,
+      });
+      await fx.taskService.waitForTask(atomicResumeTask);
+      assert.equal(immediateCancel.cancelled, true);
+      assert.equal(immediateCancel.cancellationState, "cancelled");
+      assert.equal(fx.taskService.get(atomicResumeTask).status, "cancelled");
+      assert.equal(fx.stateStore.getWorkspaceLease(`v03b1-offline-${atomicResumeTask}`), null);
     } finally {
       await fx.cleanup();
     }
