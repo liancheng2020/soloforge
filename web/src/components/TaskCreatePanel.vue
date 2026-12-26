@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import { V02C_LIMIT_DEFAULTS as limits } from "../../../shared/contracts/budget";
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
-import { ApiRequestError, apiRequest } from "../workbenchApi";
+import { ApiRequestError, apiRequest, confirmedTask } from "../workbenchApi";
 import {
   ROLE_LABELS,
   ROLE_ORDER,
@@ -44,7 +45,14 @@ const form = reactive({
   constraints: "",
   executionMode: "offline_mock_fixture" as TaskExecutionMode,
 });
-const budgetForm = reactive({ stageSeconds: 900, taskSeconds: 2700, reworkRounds: 2, roleStarts: 12, safeRetries: 2 });
+const budgetMax = {
+  stageSeconds: limits.maxStageMs / 1000,
+  taskSeconds: limits.maxTaskMs / 1000,
+  reworkRounds: limits.maxReworkRounds,
+  roleStarts: limits.maxRoleStarts,
+  safeRetries: limits.maxSafeRetries,
+};
+const budgetForm = reactive<Record<keyof typeof budgetMax, number>>({ ...budgetMax });
 const singleOverrides = reactive<TaskOverrideDraft>({});
 const selectedOverrideRole = ref<AgentRole | "">("");
 const preview = ref<TaskPreview | null>(null);
@@ -156,9 +164,9 @@ const formIssue = computed<string | null>(() => {
   if (form.requirement.trim().length === 0) return "请填写自然语言需求。";
   const values = [budgetForm.stageSeconds, budgetForm.taskSeconds, budgetForm.reworkRounds, budgetForm.roleStarts, budgetForm.safeRetries];
   if (!values.every((value) => Number.isInteger(value) && value > 0)) return "预算必须是正整数。";
-  if (budgetForm.stageSeconds > 900 || budgetForm.taskSeconds > 2700) return "阶段上限不能超过 15 分钟，任务累计不能超过 45 分钟。";
+  if (budgetForm.stageSeconds > budgetMax.stageSeconds || budgetForm.taskSeconds > budgetMax.taskSeconds) return `阶段上限不能超过 ${minutes(limits.maxStageMs)}，任务累计不能超过 ${minutes(limits.maxTaskMs)}。`;
   if (budgetForm.stageSeconds > budgetForm.taskSeconds) return "单阶段上限不能超过任务累计上限。";
-  if (budgetForm.reworkRounds > 2 || budgetForm.roleStarts > 12 || budgetForm.safeRetries > 2) return "返工最多 2 轮、角色启动最多 12 次、安全重试最多 2 次。";
+  if (budgetForm.reworkRounds > budgetMax.reworkRounds || budgetForm.roleStarts > budgetMax.roleStarts || budgetForm.safeRetries > budgetMax.safeRetries) return `返工最多 ${budgetMax.reworkRounds} 轮、角色启动最多 ${budgetMax.roleStarts} 次、安全重试最多 ${budgetMax.safeRetries} 次。`;
   return null;
 });
 
@@ -192,16 +200,27 @@ function buildRequest(): Record<string, unknown> {
   return { ...buildIntent() };
 }
 
+// Another tab may recover and remove the shared draft while this form is
+// still waiting for a response. Keep the original key until we confirm it here.
+const pinned = new Map<string, PendingTaskSubmission>();
+function forgetPending(fingerprint: string, key: string): void {
+  if (pinned.get(fingerprint)?.key === key) pinned.delete(fingerprint);
+  removePendingSubmission(key);
+}
 function matchingPending(intent: PendingTaskIntent): PendingTaskSubmission | null {
   const fingerprint = taskIntentFingerprint(intent);
-  return loadPendingSubmissions().find((item) => item.fingerprint === fingerprint) ?? null;
+  const pending = pinned.get(fingerprint) ?? loadPendingSubmissions().find((item) => item.fingerprint === fingerprint);
+  if (pending) pinned.set(fingerprint, pending);
+  return pending ?? null;
 }
 function savePending(entry: PendingTaskSubmission): void {
+  pinned.set(entry.fingerprint, entry);
   savePendingSubmission(entry);
 }
 async function restorePendingDraft(): Promise<void> {
   const latest = loadPendingSubmissions()[0];
   if (latest === undefined || !props.projects.some((project) => project.id === latest.intent.projectId)) return;
+  pinned.set(latest.fingerprint, latest);
   selectedProjectId.value = latest.intent.projectId;
   form.title = latest.intent.title;
   form.requirement = latest.intent.requirement;
@@ -239,7 +258,7 @@ async function checkPreview(): Promise<void> {
       const recovery = await recoverByKey(pending.key);
       if (sequence !== requestSequence) return;
       if (recovery.kind === "found") {
-        removePendingSubmission(pending.key);
+        forgetPending(pending.fingerprint, pending.key);
         recoveredNotice.value = `重新检查前已通过持久化幂等键找回原任务 ${recovery.task.taskId}。`;
         emit("created", recovery.task);
         return;
@@ -272,7 +291,7 @@ type RecoveryResult =
 async function recoverByKey(key: string): Promise<RecoveryResult> {
   try {
     const found = await apiRequest<{ task: TaskView }>(`/api/tasks?idempotencyKey=${encodeURIComponent(key)}`);
-    return { kind: "found", task: found.task };
+    return { kind: "found", task: confirmedTask(found) };
   } catch (e) {
     if (e instanceof ApiRequestError && e.status === 404 && e.code === "task_not_found") return { kind: "absent" };
     return { kind: "unavailable", message: e instanceof Error ? e.message : "幂等查询失败。" };
@@ -298,7 +317,7 @@ async function startTask(): Promise<void> {
     if (pending !== null) {
       const recovery = await recoverByKey(key);
       if (recovery.kind === "found") {
-        removePendingSubmission(key);
+        forgetPending(fingerprint, key);
         recoveredNotice.value = `响应虽未确认，已通过同一幂等键找回原任务 ${recovery.task.taskId}。`;
         emit("created", recovery.task);
         return;
@@ -327,8 +346,9 @@ async function startTask(): Promise<void> {
         expectedPreviewDigest: currentPreview.previewDigest,
       }),
     });
-    removePendingSubmission(key);
-    emit("created", result.task);
+    const task = confirmedTask(result);
+    forgetPending(fingerprint, key);
+    emit("created", task);
   } catch (e) {
     if (e instanceof ApiRequestError) {
       if (e.status < 500) {
@@ -354,7 +374,7 @@ async function startTask(): Promise<void> {
       }
       const recovered = await recoverByKey(key);
       if (recovered.kind === "found") {
-        removePendingSubmission(key);
+        forgetPending(fingerprint, key);
         recoveredNotice.value = `响应虽出现异常，已通过同一幂等键找回原任务 ${recovered.task.taskId}。`;
         emit("created", recovered.task);
         return;
@@ -364,7 +384,7 @@ async function startTask(): Promise<void> {
     }
     const recovered = await recoverByKey(key);
     if (recovered.kind === "found") {
-      removePendingSubmission(key);
+      forgetPending(fingerprint, key);
       recoveredNotice.value = `响应虽未确认，已通过同一幂等键找回原任务 ${recovered.task.taskId}。`;
       emit("created", recovered.task);
       return;
@@ -446,11 +466,11 @@ const selectedProjectName = computed(() => props.projects.find((item) => item.id
               </div>
             </div>
             <div class="budget-grid">
-              <div class="form-row"><label for="budget-stage">单阶段上限（秒）</label><input id="budget-stage" v-model.number="budgetForm.stageSeconds" type="number" min="1" max="900" step="1" /><small>默认 900 秒（15 分钟）</small></div>
-              <div class="form-row"><label for="budget-task">任务累计上限（秒）</label><input id="budget-task" v-model.number="budgetForm.taskSeconds" type="number" min="1" max="2700" step="1" /><small>默认 2700 秒（45 分钟）</small></div>
-              <div class="form-row"><label for="budget-rework">开发返工上限（轮）</label><input id="budget-rework" v-model.number="budgetForm.reworkRounds" type="number" min="1" max="2" step="1" /><small>不含首次开发，默认 2 轮</small></div>
-              <div class="form-row"><label for="budget-roles">角色启动总上限</label><input id="budget-roles" v-model.number="budgetForm.roleStarts" type="number" min="1" max="12" step="1" /><small>四角色逻辑派发共用；离线 Mock 不启动真实 CLI，真实 CLI 模式一次派发对应一次逻辑 CLI 启动</small></div>
-              <div class="form-row"><label for="budget-retries">只读安全重试上限</label><input id="budget-retries" v-model.number="budgetForm.safeRetries" type="number" min="1" max="2" step="1" /><small>仅只读瞬时故障，默认 2 次</small></div>
+              <div class="form-row"><label for="budget-stage">单阶段上限（秒）</label><input id="budget-stage" v-model.number="budgetForm.stageSeconds" type="number" min="1" :max="budgetMax.stageSeconds" step="1" /><small>默认 {{ budgetMax.stageSeconds }} 秒（{{ minutes(limits.maxStageMs) }}）</small></div>
+              <div class="form-row"><label for="budget-task">任务累计上限（秒）</label><input id="budget-task" v-model.number="budgetForm.taskSeconds" type="number" min="1" :max="budgetMax.taskSeconds" step="1" /><small>默认 {{ budgetMax.taskSeconds }} 秒（{{ minutes(limits.maxTaskMs) }}）</small></div>
+              <div class="form-row"><label for="budget-rework">开发返工上限（轮）</label><input id="budget-rework" v-model.number="budgetForm.reworkRounds" type="number" min="1" :max="budgetMax.reworkRounds" step="1" /><small>不含首次开发，默认 {{ budgetMax.reworkRounds }} 轮</small></div>
+              <div class="form-row"><label for="budget-roles">角色启动总上限</label><input id="budget-roles" v-model.number="budgetForm.roleStarts" type="number" min="1" :max="budgetMax.roleStarts" step="1" /><small>四角色逻辑派发共用；离线 Mock 不启动真实 CLI，真实 CLI 模式一次派发对应一次逻辑 CLI 启动</small></div>
+              <div class="form-row"><label for="budget-retries">只读安全重试上限</label><input id="budget-retries" v-model.number="budgetForm.safeRetries" type="number" min="1" :max="budgetMax.safeRetries" step="1" /><small>仅只读瞬时故障，默认 {{ budgetMax.safeRetries }} 次</small></div>
             </div>
           </details>
           <div v-if="formIssue" class="inline-banner warn">{{ formIssue }}</div>

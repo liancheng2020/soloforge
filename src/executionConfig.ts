@@ -1,3 +1,5 @@
+import { CONNECTION_AUTH_TYPES, type ConnectionAuthType } from "../shared/contracts/configuration.js";
+export { CONNECTION_AUTH_TYPES, type ConnectionAuthType } from "../shared/contracts/configuration.js";
 import { readFile, realpath, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,14 +32,6 @@ export const CONNECTION_PROTOCOLS = [
   "openai_responses_compatible",
 ] as const;
 export type ConnectionProtocol = (typeof CONNECTION_PROTOCOLS)[number];
-
-export const CONNECTION_AUTH_TYPES = [
-  "none",
-  "api_key_env",
-  "auth_token_env",
-  "account_session_home_env",
-] as const;
-export type ConnectionAuthType = (typeof CONNECTION_AUTH_TYPES)[number];
 
 export const SAFE_PERMISSION_MODES = ["acceptEdits", "dontAsk", "plan"] as const;
 export type SafePermissionMode = (typeof SAFE_PERMISSION_MODES)[number];

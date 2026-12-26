@@ -1,3 +1,4 @@
+import { canonicalJson } from "../shared/canonicalJson.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   CONNECTION_AUTH_TYPES,
@@ -130,14 +131,6 @@ const RESOLUTION_TOP_LEVEL_FIELDS = new Set([
   "independence", "testerIndependence", "hardLimits", "checks",
 ]);
 type SnapshotPayloadRow = { readonly id: string; readonly createdAt: string; readonly snapshotHash: string; readonly payloadJson: string };
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  if (!isRecord(value)) return "null";
-  const entries = Object.entries(value).filter(([, item]) => item !== undefined).sort(([left], [right]) => left.localeCompare(right));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-}
 
 function computePreviewDigest(resolution: unknown): string {
   const semantic: Record<string, unknown> = {};

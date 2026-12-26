@@ -418,6 +418,10 @@ V03-B3 在既有“任务”页的任务详情视图中补全本地人工裁决�
 - **安全恢复**：`GET /api/tasks/:taskId/recovery` 仅只读展示恢复结论、阻断项、未封存尝试、证据异常与租约状态；刷新页面绝不自动续跑。`POST /api/tasks/:taskId/resume` 经绑定、快照、路径隔离与 `inspectRecovery()` 核查后，严格复用原冻结配置、剩余预算与已验证证据继续执行，运行中重复触发幂等保护。
 - **新增测试**：`test/workbenchControlsService.test.ts`、`test/workbenchControlsApi.test.ts` 与 `test/workbenchControlsBrowser.test.ts` 覆盖服务层、HTTP API、重启恢复、租约异常与桌面/390px 浏览器场景；保持 `realDeliveryAuthorized=false`，不包含 v0.4 后台守护、飞书通知或远端推送。
 
+## v0.3.1 工程治理
+
+[治理范围与复验步骤](docs/v031-governance.md)涵盖需求识别、跨标签提交恢复、预算结算以及编排、场景和工作台契约的拆分。发布版本和权限保持不变。
+
 ## V03-C 隔离项目演练
 
 工作台默认使用内置固定样例。新建任务时可选择[隔离项目演练](docs/v03c-isolated-practice.md)，从登记仓库的冻结基线创建无远端副本。离线角色替身生成补丁，SoloForge 用本地工具链实测候选页面。任务详情可查看逐项证据、拟建分支与建议提交信息。演练不运行目标仓库脚本、不调用真实模型，也不授权提交或推送。
@@ -483,7 +487,11 @@ node dist/src/cli.js task run --workflow-mode four_role_v02c "${roles[@]}" "${li
 - `src/cli.ts`：CLI 入口（`demo` / `preflight` / `design` / `run` / `review` / `collab` / `task` / `report` / `list`）
 - `src/stateTypes.ts`：V02-A 任务/需求版本/节点/依赖/尝试/候选/证据/事件/租约严格类型与四层合法状态转移表
 - `src/stateStore.ts`：基于 `node:sqlite` 的本地持久化存储、Schema 版本与迁移管理、V02-C 增量表与独立 `addon_migrations` 审计、WAL + 并发忙重试、`BEGIN IMMEDIATE` 事务及数据库级单写入者工作区租约（含 `waiting_decision` 仓库保留态）
-- `src/taskOrchestrator.ts`：V02-A 状态机与依赖调度编排器（事务化事件交接、事件 ID 与业务指纹双重幂等、版本/轮次/租约/磁盘证据哈希核验、多依赖汇合、候选授权边界、取消保留证据与重启恢复核查）
+- `src/taskOrchestrator.ts` 保留公共入口，管理任务、需求版本、租约、尝试和状态迁移。
+- `src/orchestration/` 负责完成事件事务、证据核验、后继派发、取消、授权、恢复和阶段预算，详见[模块边界](docs/v031-governance.md#模块边界)。
+- `src/isolatedWorkspace.ts` 负责隔离工作区，`src/scenarios/feedrelay/` 实现特定演练。
+- `shared/contracts/` 定义工作台公开契约，`src/workbenchContracts.ts` 随类型检查验证后端返回值。
+- `test/helpers/` 复用 CLI、浏览器、HTTP、任务和连接测试准备。
 - `src/taskCli.ts`：V02-A / V02-B / V02-C `task` 子命令实现（`demo`/`demo-v02b`/`demo-v02c`/`create`/`run`/`list`/`show`/`events`/`inspect`/`resume`/`cancel`/`decisions`/`decide`）与离线演示路径
 - `src/v02cTypes.ts`：V02-C 策略、额度、裁决、分歧、补测修订、失败观察与汇总报告类型
 - `src/v02cPolicies.ts`：限额上下界、用量汇总、派发前额度校验、客观失败签名/无进展判定、硬检查静态扫描与歧义选项

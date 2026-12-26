@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { ApiRequestError, apiRequest } from "../workbenchApi";
+import { ApiRequestError, apiRequest, confirmedTask } from "../workbenchApi";
 import type { ConfigurationBundle } from "../configurationTypes";
 import type { TaskView } from "../taskTypes";
 import { loadPendingSubmissions, removePendingSubmission } from "../taskSubmissions";
@@ -214,13 +214,14 @@ async function recoverPendingSubmissions(): Promise<TaskView | null> {
     try {
       const data = await apiRequest<{ task: TaskView }>(`/api/tasks?idempotencyKey=${encodeURIComponent(pending.key)}`);
       if (disposed) return null;
-      upsertTask(data.task);
-      selectedTaskId.value = data.task.taskId;
-      lookupInput.value = data.task.taskId;
-      replaceUrlTask(data.task.taskId);
+      const task = confirmedTask(data);
+      upsertTask(task);
+      selectedTaskId.value = task.taskId;
+      lookupInput.value = task.taskId;
+      replaceUrlTask(task.taskId);
       removePendingSubmission(pending.key);
-      recovered ??= data.task;
-      notice.value = `已从持久化幂等键恢复未确认的原任务 ${data.task.taskId}；未创建第二个任务。`;
+      recovered ??= task;
+      notice.value = `已从持久化幂等键恢复未确认的原任务 ${task.taskId}；未创建第二个任务。`;
     } catch (e) {
       if (e instanceof ApiRequestError && e.status === 404 && e.code === "task_not_found") continue;
       error.value = `存在未确认的任务提交 ${pending.key.slice(0, 18)}…，当前无法查询执行结果；已保留幂等键供稍后恢复。`;

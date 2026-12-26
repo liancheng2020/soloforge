@@ -1,3 +1,5 @@
+import type { TaskView } from "./taskTypes";
+
 export class ApiRequestError extends Error {
   constructor(message: string, readonly status: number, readonly code: string | null) {
     super(message);
@@ -29,4 +31,15 @@ export async function apiRequest<T>(url: string, init?: RequestInit): Promise<T>
     throw new ApiRequestError(message, response.status, code);
   }
   return payload as T;
+}
+
+// A successful HTTP status alone must never retire a pending idempotency key.
+export function confirmedTask(response: { task: TaskView }): TaskView {
+  const task = response?.task;
+  if (typeof task?.taskId !== "string" || !task.taskId.trim() ||
+      typeof task.status !== "string" || !Number.isSafeInteger(task.stateVersion) ||
+      task.result?.realDeliveryAuthorized !== false || !task.progress || !task.controls || !task.recovery) {
+    throw new Error("任务响应不完整，无法确认提交结果。");
+  }
+  return task;
 }

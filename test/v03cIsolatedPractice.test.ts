@@ -30,6 +30,7 @@ import {
   safeWriteIsolatedFile,
   type V03CIsolatedProjectConfig,
 } from "../src/v03cIsolatedPractice.js";
+import { parseOriginal } from "../src/scenarios/feedrelay/intent.js";
 import { captureWorkspaceSnapshot, computeWorkspaceDiff, computeWorkspaceSnapshotDigest } from "../src/workspaceDiff.js";
 import { ProjectService, WorkbenchStore, startWorkbenchServer } from "../src/workbench.js";
 import { WorkbenchReviewService } from "../src/workbenchReviewService.js";
@@ -470,6 +471,71 @@ function replayPatchOnFreshClone(sourceRepoDir: string, baselineHead: string, pa
 }
 
 describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
+  it("V031 parses complete positive targets and rejects conflicting goals and simulated decisions", () => {
+    assert.equal(parseOriginal(FEEDRELAY_REQUIREMENT).kind, "ambiguous");
+    assert.equal(parseOriginal("Filter delivery records to show only unknown results.").kind, "ambiguous");
+    for (const [clause, mode] of [
+      ["刷新后仅保留在 URL", "url_only"],
+      ["仅保留在浏览器本地存储", "local_storage"],
+    ]) {
+      assert.deepEqual(parseOriginal("在投递记录中只筛选结果不确定的记录，" + clause), { kind: "resolved", mode });
+    }
+    assert.equal(parseOriginal(FEEDRELAY_REQUIREMENT + "仅保留在 URL。仅保留在浏览器本地存储。").kind, "unsupported");
+    assert.equal(parseOriginal("Filter delivery records to exclude unknown results.").kind, "unsupported");
+    assert.equal(parseOriginal(FEEDRELAY_REQUIREMENT + "\n\n[人工裁决] 选项 url_only").kind, "unsupported");
+  });
+
+  it("V031 rejects reversed or conflicting filter goals before opening decisions or dispatching development", async () => {
+    const fx = await createFixture();
+    try {
+      for (const [i, requirement] of [
+        "在投递记录里只筛选发送成功的记录，排除结果不确定和失败的记录。刷新后仅保留在 URL。",
+        "不要增加只看结果不确定的投递筛选。",
+        "投递记录只看结果不确定，也要显示发送成功的记录，增加筛选。",
+        "投递记录筛选只看结果不确定，刷新后不要仅保留在 URL。",
+        FEEDRELAY_REQUIREMENT + " 同时仅保留在 URL 和仅保留在浏览器本地存储。",
+      ].entries()) {
+        const req = { projectId: fx.projectId, title: "需求反例", requirement, executionMode: V03C_EXECUTION_MODE };
+        const preview = await fx.taskService.preview(req);
+        const { task } = await fx.taskService.create(makeCreatePayload(preview, req), `v031-unsupported-${i}`);
+        await fx.taskService.waitForTask(task.taskId);
+        const view = fx.taskService.get(task.taskId);
+        assert.equal(view.failureCode, "design_not_ready", requirement);
+        assert.equal(view.result.fixtureDeliveryEligible, false);
+        assert.equal(fx.stateStore.listCandidates(task.taskId).length, 0);
+        assert.equal(fx.stateStore.listV02CDecisions(task.taskId).length, 0);
+        assert.equal(fx.stateStore.listAttempts(task.taskId).length, 1);
+      }
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("V031 settles actual design time before waiting, rejecting or accepting an isolated requirement", async () => {
+    const fx = await createFixture();
+    try {
+      for (const [i, requirement] of [
+        FEEDRELAY_REQUIREMENT, "重构数据库", FEEDRELAY_REQUIREMENT + " 仅保留在 URL。",
+      ].entries()) {
+        const req = { projectId: fx.projectId, title: "阶段限额", requirement,
+          executionMode: V03C_EXECUTION_MODE, budgets: { ...V02C_LIMIT_DEFAULTS, maxStageMs: 1 } };
+        const preview = await fx.taskService.preview(req);
+        const { task } = await fx.taskService.create(makeCreatePayload(preview, req), `v031-stage-budget-${i}`);
+        await fx.taskService.waitForTask(task.taskId);
+        const view = fx.taskService.get(task.taskId);
+        assert.equal(view.failureCode, "stage_timeout", requirement);
+        assert.equal(view.controls.canDecide, false);
+        assert.equal(view.result.fixtureDeliveryEligible, false);
+        assert.equal(fx.stateStore.listV02CDecisions(task.taskId).length, 0);
+        const attempts = fx.stateStore.listAttempts(task.taskId);
+        assert.deepEqual(attempts.map((a) => a.status), ["timed_out"]);
+        assert.ok(view.usage && view.usage.elapsedExecutionMs > 1);
+      }
+    } finally {
+      await fx.close();
+    }
+  });
+
   it("intersects independent restrictions and rejects ambiguous or empty scopes before creation", async () => {
     const base = { allowedPaths: ["web/**", "test/**"], forbiddenPaths: ["server/**"], protectedPaths: [".env*"] };
     for (const restriction of [

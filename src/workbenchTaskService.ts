@@ -1,3 +1,9 @@
+import type * as Task from "../shared/contracts/task.js";
+import type { TaskView } from "../shared/contracts/task.js";
+import type { ReadonlyDto } from "../shared/contracts/readonly.js";
+import { canonicalJson } from "../shared/canonicalJson.js";
+import { V03B1_EXECUTION_MODE } from "../shared/contracts/task.js";
+export { V03B1_EXECUTION_MODE };
 import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
@@ -21,10 +27,8 @@ import type {
   EvidenceRecord,
   ExecutionNodeRecord,
   RecoveryInspectionResult,
-  RecoveryVerdict,
   TaskDetailSnapshot,
   TaskRecord,
-  WorkspaceLeaseRecord,
 } from "./stateTypes.js";
 import type { AgentRole } from "./types.js";
 import { isRecord, type NumberedAcceptanceCriterion } from "./types.js";
@@ -50,12 +54,11 @@ import {
   verifyIsolatedProjectLiveSync,
   verifyRegisteredProjectMatch,
   type V03CIsolatedProjectConfig,
-} from "./v03cIsolatedPractice.js";
+} from "./isolatedWorkspace.js";
 import { normalizeTaskOptionalText, normalizeTaskRequiredText } from "../shared/taskIntent.js";
 
 export const V03B1_TASK_SCHEMA = "v03b1.offline-task-binding.1" as const;
 export const V03B1_PREVIEW_SCHEMA = "v03b1.task-preview.1" as const;
-export const V03B1_EXECUTION_MODE = "offline_mock_fixture" as const;
 export const V03C_EXECUTION_MODE = V03C_ISOLATED_PROJECT_MODE;
 export type WorkbenchTaskExecutionMode = typeof V03B1_EXECUTION_MODE | typeof V03C_EXECUTION_MODE;
 const V03B1_BINDING_DIGEST_SCHEMA = "v03b1.task-binding-digest.1" as const;
@@ -159,11 +162,7 @@ interface Evaluation {
   readonly pathIsolationIssues: readonly RuntimePathIsolationIssue[];
 }
 
-export interface TaskResultDiagnostic {
-  readonly code: string;
-  readonly message: string;
-  readonly failureCode?: string;
-}
+export type TaskResultDiagnostic = NonNullable<WorkbenchTaskView["result"]["diagnostic"]>;
 
 export interface StoredTaskBinding {
   readonly schemaVersion: typeof V03B1_TASK_SCHEMA;
@@ -224,118 +223,18 @@ export interface WorkbenchTaskView {
     readonly resolution: RoleConfigurationResolution | null;
     readonly diagnostic: Readonly<Record<string, unknown>> | null;
   };
-  readonly progress: {
-    readonly totalNodes: number;
-    readonly completedNodes: number;
-    readonly currentNode: {
-      readonly nodeId: string;
-      readonly nodeKey: string;
-      readonly nodeType: string;
-      readonly role: string;
-      readonly round: number;
-      readonly status: string;
-    } | null;
-    readonly nodes: readonly {
-      readonly nodeId: string;
-      readonly nodeKey: string;
-      readonly nodeType: string;
-      readonly role: string;
-      readonly round: number;
-      readonly status: string;
-      readonly resultSummary: string | null;
-      readonly failureCode: string | null;
-    }[];
-  };
+  readonly progress: ReadonlyDto<TaskView["progress"]>;
   readonly usage: V02CUsageSummary | null;
-  readonly result: {
-    readonly available: boolean;
-    readonly integrityValid: boolean;
-    readonly simulated: true;
-    readonly fixtureStatus: string | null;
-    readonly fixtureDeliveryEligible: boolean;
-    readonly realDeliveryAuthorized: false;
-    readonly reportEvidenceId: string | null;
-    readonly reportPath: string | null;
-    readonly diagnostic: TaskResultDiagnostic | null;
-  };
-  readonly evidence: {
-    readonly total: number;
-    readonly valid: number;
-    readonly invalid: number;
-    readonly diagnostics: readonly {
-      readonly evidenceId: string;
-      readonly evidenceType: string;
-      readonly filePath: string;
-      readonly reason: string;
-    }[];
-  };
+  readonly result: ReadonlyDto<TaskView["result"]>;
+  readonly evidence: ReadonlyDto<TaskView["evidence"]>;
   readonly pendingDecisionCount: number;
-  readonly controls: {
-    readonly canDecide: boolean;
-    readonly canCancel: boolean;
-    readonly cancelDisabledReason: string | null;
-    readonly canResume: boolean;
-    readonly resumeDisabledReason: string | null;
-  };
-  readonly recovery: {
-    readonly inFlight: boolean;
-    readonly viewOnlyAfterRestart: boolean;
-    readonly notice: string | null;
-    readonly verdict: RecoveryVerdict | null;
-    readonly canResume: boolean;
-    readonly blockers: readonly string[];
-    readonly failureCodes: readonly string[];
-    readonly nextReadyNodeIds: readonly string[];
-    readonly unsealedAttemptIds: readonly string[];
-    readonly evidenceFailureCount: number;
-    readonly workspaceLease: {
-      readonly status: WorkspaceLeaseRecord["status"];
-      readonly taskId: string;
-      readonly holderPid: number;
-      readonly childPid: number | null;
-      readonly reason: string;
-      readonly expiresAt: string;
-    } | null;
-    readonly summary: string | null;
-  };
+  readonly controls: ReadonlyDto<TaskView["controls"]>;
+  readonly recovery: ReadonlyDto<TaskView["recovery"]>;
 }
 
-export interface TaskDecisionActionResult {
-  readonly accepted: boolean;
-  readonly idempotent: boolean;
-  readonly decisionId: string;
-  readonly selectedOption: string;
-  readonly resultingRequirementVersion: number | null;
-  readonly requirementUpgraded: boolean;
-  readonly reason: string;
-  readonly autoResumed: boolean;
-  readonly resumeError: {
-    readonly code: string;
-    readonly message: string;
-  } | null;
-  readonly task: WorkbenchTaskView;
-}
-
-export interface TaskCancelActionResult {
-  readonly cancelled: boolean;
-  readonly alreadyCancelled: boolean;
-  readonly cancellationRequested: boolean;
-  readonly cancellationState: "cancelled" | "cancelling" | "needs_inspection";
-  readonly activeHolderPid: number | null;
-  readonly preservedEvidenceCount: number;
-  readonly reason: string;
-  readonly task: WorkbenchTaskView;
-}
-
-export interface TaskResumeActionResult {
-  readonly started: boolean;
-  readonly alreadyRunning: boolean;
-  readonly idempotent: boolean;
-  readonly verdict: RecoveryVerdict;
-  readonly nextReadyNodeIds: readonly string[];
-  readonly reason: string;
-  readonly task: WorkbenchTaskView;
-}
+export type TaskDecisionActionResult = ReadonlyDto<Task.TaskDecisionActionResult<WorkbenchTaskView>>;
+export type TaskCancelActionResult = ReadonlyDto<Task.TaskCancelActionResult<WorkbenchTaskView>>;
+export type TaskResumeActionResult = ReadonlyDto<Task.TaskResumeActionResult<WorkbenchTaskView>>;
 
 interface InFlightTaskEntry {
   readonly promise: Promise<void>;
@@ -466,16 +365,6 @@ function cleanResumeActionInput(raw: unknown): CleanResumeActionInput {
 
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  if (!isRecord(value)) return "null";
-  const entries = Object.entries(value)
-    .filter(([, item]) => item !== undefined)
-    .sort(([left], [right]) => left.localeCompare(right));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
 }
 
 function computeStoredBindingDigest(value: unknown): string {

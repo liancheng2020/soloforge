@@ -1,3 +1,5 @@
+import { AGENT_ROLES, type AgentRole, BILLING_MODES, type BillingMode, INDEPENDENCE_POLICIES, type IndependencePolicy } from "../shared/contracts/configuration.js";
+export { AGENT_ROLES, type AgentRole, BILLING_MODES, type BillingMode, INDEPENDENCE_POLICIES, type IndependencePolicy } from "../shared/contracts/configuration.js";
 import path from "node:path";
 
 export const RUN_SOURCES = ["mock", "claude_code_cli", "codex_cli"] as const;
@@ -7,9 +9,6 @@ export const EXECUTION_MODES = ["mock", "fake_cli", "real_cli", "legacy_unverifi
 export type ExecutionMode = (typeof EXECUTION_MODES)[number];
 
 export type AdapterName = RunSource;
-
-export const AGENT_ROLES = ["developer", "designer", "tester", "reviewer"] as const;
-export type AgentRole = (typeof AGENT_ROLES)[number];
 
 export const ASSERTION_PHASES = ["baseline", "candidate", "clean_replay"] as const;
 export type AssertionPhase = (typeof ASSERTION_PHASES)[number];
@@ -107,15 +106,6 @@ export const COST_BASES = [
   "legacy_unverified",
 ] as const;
 export type CostBasis = (typeof COST_BASES)[number];
-
-export const BILLING_MODES = [
-  "subscription_quota",
-  "api_pay_as_you_go",
-  "gateway_billed",
-  "not_applicable",
-  "unknown",
-] as const;
-export type BillingMode = (typeof BILLING_MODES)[number];
 
 export const ISOLATION_EFFECTIVE_MODES = ["strict_isolated", "supervised_degraded"] as const;
 export type IsolationEffectiveMode = (typeof ISOLATION_EFFECTIVE_MODES)[number];
@@ -1748,9 +1738,6 @@ export type ReviewSeverity = (typeof REVIEW_SEVERITIES)[number];
 
 export const REVIEW_VERDICTS = ["approve", "request_changes", "blocked"] as const;
 export type ReviewVerdict = (typeof REVIEW_VERDICTS)[number];
-
-export const INDEPENDENCE_POLICIES = ["strict_cross_model", "independent_session"] as const;
-export type IndependencePolicy = (typeof INDEPENDENCE_POLICIES)[number];
 
 export const INDEPENDENCE_EFFECTIVE_LEVELS = [
   "strict_cross_model_verified",

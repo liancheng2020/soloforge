@@ -1,13 +1,13 @@
+import { launchBrowser } from "./helpers/browser.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { type BrowserContext, type Page } from "playwright";
 import { RoleConfigService, type ProjectConfigurationContext } from "../src/roleConfigService.js";
 import { RoleConfigStore } from "../src/roleConfigStore.js";
 import type { ConnectionView, RoleConfig } from "../src/roleConfigTypes.js";
@@ -18,21 +18,6 @@ const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
 const SHOTS = path.join(REPO_ROOT, "docs", "screenshots", "v03b1");
 const UPDATE_SCREENSHOTS = process.env["UPDATE_SOLOFORGE_SCREENSHOTS"] === "1";
 
-function browserExecutable(): { readonly path: string | null; readonly reason: string } {
-  const configured = process.env["SOLOFORGE_BROWSER_PATH"] ?? process.env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"];
-  if (configured !== undefined) return existsSync(configured) ? { path: configured, reason: "" } : { path: null, reason: `配置的浏览器路径不存在：${configured}` };
-  const candidates = [
-    (() => { try { return chromium.executablePath(); } catch { return undefined; } })(),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
-  ].filter((item): item is string => typeof item === "string" && item.length > 0);
-  for (const candidate of candidates) if (existsSync(candidate)) return { path: candidate, reason: "" };
-  return { path: null, reason: "未找到可执行 Chrome/Chromium；请设置 SOLOFORGE_BROWSER_PATH。V03-B1 真实浏览器验证存在环境缺口。" };
-}
-async function launchBrowser(t: { skip(message: string): void }): Promise<Browser | null> {
-  const executable = browserExecutable();
-  if (executable.path === null) { t.skip(executable.reason); return null; }
-  return chromium.launch({ executablePath: executable.path, headless: true, args: ["--no-sandbox"] });
-}
 async function takeScreenshot(page: Page, tempDir: string, name: string): Promise<void> {
   const directory = UPDATE_SCREENSHOTS ? SHOTS : path.join(tempDir, "task-screenshots");
   await mkdir(directory, { recursive: true });
@@ -323,6 +308,59 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       if (context !== undefined) await context.close().catch(() => {});
       await browser.close().catch(() => {});
       if (server !== undefined) await server.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("V031 retains the original key when another tab recovers a lost create response", async (t) => {
+    const browser = await launchBrowser(t);
+    if (!browser) return;
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-tabs-"));
+    let server: WorkbenchServerHandle | undefined;
+    try {
+      const setup = await createSingleProjectBrowserSetup(tmp, "tabs");
+      server = await startWorkbenchServer({
+        port: 0, dbPath: setup.db, evidenceBaseDir: setup.evidenceDir,
+        webDistDir: path.join(REPO_ROOT, "web", "dist"), quiet: true,
+      });
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      await page.goto(server.url);
+      await page.getByRole("button", { name: "＋ 新建离线任务" }).click();
+      await page.locator("#task-title").fill("多标签恢复");
+      await page.locator("#task-requirement").fill("第一次提交丢失响应");
+      await page.getByRole("button", { name: "检查项目、配置与预算" }).click();
+      await page.locator(".confirm-check input").check();
+      let posts = 0;
+      await page.route("**/api/tasks", async (route) => {
+        if (route.request().method() !== "POST" || ++posts > 1) return route.continue();
+        const response = await route.fetch();
+        assert.equal(response.status(), 201);
+        await route.abort("failed");
+      });
+      const lookup = "**/api/tasks?idempotencyKey=*";
+      await page.route(lookup, (route) => route.abort("failed"));
+      const start = page.getByRole("button", { name: "确认并启动离线 Mock 演练" });
+      await start.click();
+      await page.getByRole("alert").filter({ hasText: /结果未知/ }).waitFor();
+      const other = await context.newPage();
+      await other.goto(server.url);
+      const original = await other.locator(".task-detail .task-id").innerText();
+      await other.waitForFunction(() => localStorage.getItem("soloforge:v03b1:pending-submissions:v1") === "[]");
+      await page.unroute(lookup);
+      await page.route(lookup, (route) => route.fulfill({ status: 200, json: { task: {} } }));
+      await start.click();
+      await page.getByRole("alert").filter({ hasText: /任务响应不完整/ }).waitFor();
+      assert.equal(posts, 1);
+      await page.unroute(lookup);
+      await start.click();
+      const restored = await page.locator(".task-detail .task-id").innerText();
+      assert.equal(posts, 1);
+      assert.equal(restored, original);
+      assert.deepEqual(readDatabaseTaskCounts(setup.db), { tasks: 1, orchestrations: 1, attemptedTasks: 1 });
+    } finally {
+      await browser.close();
+      await server?.close();
       await rm(tmp, { recursive: true, force: true });
     }
   });

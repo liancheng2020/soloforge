@@ -1,3 +1,4 @@
+import { canonicalJson } from "../../shared/canonicalJson.js";
 import type { TaskExecutionMode, TaskOverrideDraft } from "./taskTypes";
 import { normalizeTaskOptionalText, normalizeTaskRequiredText } from "../../shared/taskIntent";
 
@@ -28,14 +29,6 @@ export interface PendingTaskSubmission {
   createdAt: string;
   updatedAt: string;
   lastError: string | null;
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  const entries = Object.entries(value).filter(([, item]) => item !== undefined)
-    .sort(([left], [right]) => left.localeCompare(right));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
 }
 
 export function taskIntentFingerprint(intent: PendingTaskIntent): string {
@@ -102,4 +95,3 @@ export function removePendingSubmission(key: string, storage: Storage | undefine
   if (storage === undefined) return;
   writeAll(storage, loadPendingSubmissions(storage).filter((item) => item.key !== key));
 }
-

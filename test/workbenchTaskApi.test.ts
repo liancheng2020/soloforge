@@ -1,3 +1,4 @@
+import { record, sessionCookie, jsonRequest } from "./helpers/http.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -9,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { RoleConfigService, type ProjectConfigurationContext } from "../src/roleConfigService.js";
 import { RoleConfigStore } from "../src/roleConfigStore.js";
 import type { ConnectionView, RoleConfig, RoleTemplateRecord } from "../src/roleConfigTypes.js";
-import { ProjectService, WorkbenchStore, startWorkbenchServer, type WorkbenchServerHandle } from "../src/workbench.js";
+import { ProjectService, WorkbenchStore, startWorkbenchServer } from "../src/workbench.js";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
@@ -27,13 +28,6 @@ async function createRepo(dir: string): Promise<string> {
   git(dir, "commit", "-m", "initial");
   return dir;
 }
-function record(value: unknown): Record<string, unknown> {
-  assert.equal(typeof value, "object");
-  assert.notEqual(value, null);
-  assert.equal(Array.isArray(value), false);
-  return value as Record<string, unknown>;
-}
-
 function connectionPayload(name: string, kind: "openai" | "gateway" | "deepseek"): Record<string, unknown> {
   if (kind === "openai") return {
     name, provider: "openai_direct", protocol: "openai_responses_compatible", authType: "account_session_home_env",
@@ -69,18 +63,6 @@ function createTemplate(service: RoleConfigService): RoleTemplateRecord {
       reviewer: role("codex_cli", reviewer, "gpt-api-reviewer", "openai", "plan", ["Read"]),
     },
   });
-}
-
-async function sessionCookie(server: WorkbenchServerHandle): Promise<string> {
-  const response = await fetch(`${server.url}/`);
-  const setCookie = response.headers.getSetCookie()[0];
-  assert.ok(setCookie !== undefined);
-  await response.text();
-  return setCookie.split(";", 1)[0] ?? "";
-}
-async function jsonRequest(url: string, init: RequestInit = {}): Promise<{ status: number; json: unknown }> {
-  const response = await fetch(url, init);
-  return { status: response.status, json: await response.json() };
 }
 
 describe("V03-B1 task HTTP API, concurrency idempotency and restart recovery", () => {

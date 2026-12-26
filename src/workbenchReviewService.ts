@@ -1,3 +1,12 @@
+import type {
+  CriterionReviewStatus,
+  CandidateLifecycleRole,
+  EvidenceImpactScope,
+  DeliveryVerificationStatus,
+  DeliveryReviewStatus,
+} from "../shared/contracts/review.js";
+import type * as Review from "../shared/contracts/review.js";
+import type { ReadonlyDto } from "../shared/contracts/readonly.js";
 import { parseUnifiedDiff, type ParsedDiffFileSummary, type ParsedUnifiedDiff } from "./diffParser.js";
 import { resolveTaskPathPolicy } from "./pathPolicy.js";
 import { redactText, redactUnknown } from "./redaction.js";
@@ -42,7 +51,6 @@ import {
   getCachedCandidateDiffValidation,
   validateCandidateDiffEvidence,
   validateRegisteredEvidence,
-  type EvidenceAuditScope,
   type EvidenceDiagnosticIssueKind,
 } from "./workbenchEvidenceValidator.js";
 import { WorkbenchTaskError, type WorkbenchTaskExecutionMode, type WorkbenchTaskService, type WorkbenchTaskView } from "./workbenchTaskService.js";
@@ -50,32 +58,13 @@ import { WorkbenchTaskError, type WorkbenchTaskExecutionMode, type WorkbenchTask
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]{1,120}$/;
 const MAX_EVIDENCE_TEXT_CHARS = 120_000;
 
-export type CriterionReviewStatus =
-  | "passed"
-  | "failed"
-  | "insufficient_evidence"
-  | "not_executed"
-  | "invalidated";
-
-export type CandidateLifecycleRole =
-  | "current_final"
-  | "historical"
-  | "superseded"
-  | "invalidated"
-  | "rejected";
-
-export type EvidenceImpactScope = EvidenceAuditScope;
-
-export type DeliveryVerificationStatus = "passed" | "failed" | "not_executed" | "stale" | "missing" | "corrupted";
-export type DeliveryReviewStatus =
-  | "approved"
-  | "request_changes"
-  | "blocked"
-  | "insufficient_evidence"
-  | "not_executed"
-  | "stale"
-  | "missing"
-  | "corrupted";
+export type {
+  CriterionReviewStatus,
+  CandidateLifecycleRole,
+  EvidenceImpactScope,
+  DeliveryVerificationStatus,
+  DeliveryReviewStatus,
+} from "../shared/contracts/review.js";
 
 export interface ReviewTimelineDependency {
   readonly dependsOnNodeId: string;
@@ -372,32 +361,11 @@ export interface ReviewEvidenceDiagnosticItem {
   readonly reason: string;
 }
 
-export interface ReviewCommitSuggestion {
-  readonly message: string;
-  readonly source: "sealed_review_report" | "deterministic_local_fallback";
-  readonly sourceLabel: string;
-  readonly note: string;
-  readonly eligibleForUse: boolean;
-}
+export type ReviewCommitSuggestion = ReadonlyDto<Review.ReviewCommitSuggestion>;
 
-export interface ReviewHistoricalVerificationFallback {
-  readonly planVersion: string | null;
-  readonly passed: boolean | null;
-  readonly totalCases: number;
-  readonly passedCases: number;
-  readonly failedCases: number;
-  readonly cleanReplayVerified: boolean | null;
-  readonly hardChecksPassed: number;
-  readonly hardChecksTotal: number;
-  readonly statusLabel: string;
-}
+export type ReviewHistoricalVerificationFallback = ReadonlyDto<Review.ReviewHistoricalVerificationFallback>;
 
-export interface ReviewHistoricalReviewFallback {
-  readonly planVersion: string | null;
-  readonly verdict: "approve" | "request_changes" | "blocked" | null;
-  readonly summary: string | null;
-  readonly statusLabel: string;
-}
+export type ReviewHistoricalReviewFallback = ReadonlyDto<Review.ReviewHistoricalReviewFallback>;
 
 export interface ReviewDeliverySummary {
   readonly currentCandidateId: string | null;

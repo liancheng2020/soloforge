@@ -1,3 +1,4 @@
+import { createStageBudget, type FinalReportInput } from "./orchestration/stageBudget.js";
 import { isDeepStrictEqual } from "node:util";
 import { parseCases, parseDesign, parseReview, participantHistory, prepareRoles, RoleFailure } from "./v02Roles.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -81,7 +82,6 @@ import type {
   V02CLimits,
   V02CRunOptions,
   V02CRunResult,
-  V02CRunStatus,
   V02CScenario,
   V02CUsageSummary,
 } from "./v02cTypes.js";
@@ -98,18 +98,8 @@ import {
   computeWorkspaceDiff,
   computeWorkspaceSnapshotDigest,
 } from "./workspaceDiff.js";
-import {
-  deriveIsolatedCommitMessage,
-  generateIsolatedPracticeTestPlan,
-  parseIsolatedProjectConfig,
-  readRegisteredProjectFromDb,
-  reviewIsolatedPracticeCandidate,
-  runIsolatedPracticeDesign,
-  runIsolatedPracticeDevelop,
-  runIsolatedPracticeVerification,
-  verifyIsolatedSourceRepository,
-  type V03CIsolatedProjectConfig,
-} from "./v03cIsolatedPractice.js";
+import { parseIsolatedProjectConfig, type V03CIsolatedProjectConfig } from "./isolatedWorkspace.js";
+import { isolatedScenario } from "./scenarios/isolated.js";
 
 class V02CRunCancelled extends Error {}
 
@@ -462,7 +452,7 @@ async function runVerificationForScenario(params: {
     return { report, reportRelPath, reportSha256: sha256(text) };
   }
   if (params.isolatedProjectConfig !== undefined && params.isolatedProjectConfig !== null && !injected) {
-    return await runIsolatedPracticeVerification({
+    return await isolatedScenario.verify({
       config: params.isolatedProjectConfig,
       verifyId,
       taskId: params.taskId,
@@ -616,16 +606,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   }, 20);
   cancelPollTimer.unref();
 
-  const finalizeReport = async (params: {
-    readonly status: V02CRunStatus;
-    readonly deliveryEligible: boolean;
-    readonly failureCode: string | null;
-    readonly stopReason: string;
-    readonly orchestratorDecision: string;
-    readonly sanitizedError?: string | null;
-    readonly writeReport: boolean;
-    readonly preserveTaskReportPointer?: boolean;
-  }): Promise<V02CRunResult> => {
+  const finalizeReport = async (params: FinalReportInput): Promise<V02CRunResult> => {
     const finishedAt = new Date(clock.now()).toISOString();
     const taskSnap = taskPersisted ? store.getTask(activeTaskId) : null;
     const evidences = taskPersisted ? store.listEvidences(activeTaskId) : [];
@@ -1342,8 +1323,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         }
       }
       if (isolatedProjectConfig !== null) {
-        const registeredProject = readRegisteredProjectFromDb(stateDbPath, isolatedProjectConfig.projectId);
-        const repoCheck = await verifyIsolatedSourceRepository(isolatedProjectConfig, executionAbort.signal, registeredProject);
+        const repoCheck = await isolatedScenario.checkProject(stateDbPath, isolatedProjectConfig, executionAbort.signal);
         if (!repoCheck.ok) {
           orchestrator.markStopped(activeTaskId, "blocked", repoCheck.reason, repoCheck.failureCode);
           return await finalizeReport({
@@ -1402,138 +1382,11 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       workspaceLeaseToken = leaseRes.lease.leaseToken;
     }
 
-    const consumeOrTimeout = async (params: {
-      readonly node: ExecutionNodeRecord;
-      readonly attempt: ExecutionAttemptRecord;
-      readonly startedClockMs: number;
-      readonly plannedMs: number | null;
-      readonly availableMs: number;
-      readonly verifyAlreadyExecuted?: boolean;
-    }): Promise<
-      | { readonly timedOut: true; readonly result: V02CRunResult }
-      | { readonly timedOut: false; readonly elapsedMs: number }
-    > => {
-      if (params.plannedMs !== null && params.plannedMs > params.availableMs) {
-        const consumed = params.availableMs;
-        if (clock.advance !== undefined) clock.advance(consumed);
-        const policy = orchestrator.getPolicy(activeTaskId);
-        const code = params.availableMs === policy.maxStageMs ? "stage_timeout" : "task_time_limit";
-        const unconfirmed = effectiveFaults.unconfirmedTimeout === true;
-        const reason = unconfirmed
-          ? `Simulated ${params.node.nodeType} timeout could not confirm child-process exit; writer lease stays blocked for inspection.`
-          : code === "stage_timeout"
-            ? `Node ${params.node.nodeKey} exceeded the single-stage execution limit of ${String(policy.maxStageMs)}ms and was terminated with confirmed exit.`
-            : `Task cumulative execution limit of ${String(policy.maxTaskMs)}ms was exhausted while executing ${params.node.nodeKey}; stage was terminated with confirmed exit.`;
-        orchestrator.abortAttempt({
-          taskId: activeTaskId,
-          nodeId: params.node.nodeId,
-          attemptId: params.attempt.attemptId,
-          leaseToken: params.attempt.leaseToken,
-          outcome: unconfirmed ? "unconfirmed_exit" : "timed_out",
-          failureCode: unconfirmed ? "exit_unconfirmed" : code,
-          errorSummary: reason,
-          resultSummary: reason,
-          exitConfirmed: !unconfirmed,
-          artifactSealed: false,
-          elapsedMs: consumed,
-        });
-        if (unconfirmed) {
-          unconfirmedExitOccurred = true;
-          const result = await finalizeReport({
-            status: "blocked",
-            deliveryEligible: false,
-            failureCode: "exit_unconfirmed",
-            stopReason: reason,
-            orchestratorDecision: "Timeout termination was not confirmed; task moved to needs_inspection and the workspace lease remains blocked.",
-            writeReport: true,
-          });
-          return { timedOut: true, result };
-        }
-        orchestrator.markStopped(activeTaskId, "failed", reason, code);
-        const result = await finalizeReport({
-          status: "timed_out",
-          deliveryEligible: false,
-          failureCode: code,
-          stopReason: code === "stage_timeout" ? "stage_execution_limit_exceeded" : "task_execution_time_exhausted",
-          orchestratorDecision: reason,
-          writeReport: true,
-        });
-        return { timedOut: true, result };
-      }
-      if (params.plannedMs !== null) {
-        if (clock.advance !== undefined) clock.advance(params.plannedMs);
-        return { timedOut: false, elapsedMs: params.plannedMs };
-      }
-      return { timedOut: false, elapsedMs: Math.max(0, clock.now() - params.startedClockMs) };
-    };
-
-    const timeoutIfPlannedExceeds = async (params: {
-      readonly node: ExecutionNodeRecord;
-      readonly attempt: ExecutionAttemptRecord;
-      readonly startedClockMs: number;
-      readonly plannedMs: number | null;
-      readonly availableMs: number;
-    }): Promise<V02CRunResult | null> => {
-      if (params.plannedMs === null || params.plannedMs <= params.availableMs) return null;
-      const timeout = await consumeOrTimeout({ ...params, plannedMs: params.plannedMs });
-      return timeout.timedOut ? timeout.result : null;
-    };
-
-    const settleStage = async (params: {
-      readonly node: ExecutionNodeRecord;
-      readonly attempt: ExecutionAttemptRecord;
-      readonly startedClockMs: number;
-      readonly plannedMs: number | null;
-      readonly availableMs: number;
-      readonly allowWallTimeout?: boolean;
-      readonly boundaryCountsAsTimeout?: boolean;
-    }): Promise<
-      | { readonly timedOut: true; readonly result: V02CRunResult }
-      | { readonly timedOut: false; readonly elapsedMs: number }
-    > => {
-      let elapsedMs: number;
-      if (params.plannedMs !== null) {
-        elapsedMs = params.plannedMs;
-        if (clock.advance !== undefined) clock.advance(params.plannedMs);
-      } else {
-        elapsedMs = Math.max(0, clock.now() - params.startedClockMs);
-      }
-      const exceeded =
-        params.allowWallTimeout === false
-          ? false
-          : params.boundaryCountsAsTimeout === true
-            ? elapsedMs >= params.availableMs
-            : elapsedMs > params.availableMs;
-      if (!exceeded) return { timedOut: false, elapsedMs };
-      const policy = orchestrator.getPolicy(activeTaskId);
-      const code = params.availableMs === policy.maxStageMs ? "stage_timeout" : "task_time_limit";
-      const reason = code === "stage_timeout"
-        ? `Node ${params.node.nodeKey} ran ${String(elapsedMs)}ms and exceeded the single-stage execution limit of ${String(policy.maxStageMs)}ms; confirmed exit and timed-out state recorded.`
-        : `Task cumulative execution limit of ${String(policy.maxTaskMs)}ms was exhausted after ${String(elapsedMs)}ms in ${params.node.nodeKey}; confirmed exit and timed-out state recorded.`;
-      orchestrator.abortAttempt({
-        taskId: activeTaskId,
-        nodeId: params.node.nodeId,
-        attemptId: params.attempt.attemptId,
-        leaseToken: params.attempt.leaseToken,
-        outcome: "timed_out",
-        failureCode: code,
-        errorSummary: reason,
-        resultSummary: reason,
-        exitConfirmed: true,
-        artifactSealed: false,
-        elapsedMs,
-      });
-      orchestrator.markStopped(activeTaskId, "failed", reason, code);
-      const result = await finalizeReport({
-        status: "timed_out",
-        deliveryEligible: false,
-        failureCode: code,
-        stopReason: code === "stage_timeout" ? "stage_execution_limit_exceeded" : "task_execution_time_exhausted",
-        orchestratorDecision: reason,
-        writeReport: true,
-      });
-      return { timedOut: true, result };
-    };
+    const { settleStage, timeoutIfPlannedExceeds } = createStageBudget({
+      orchestrator, activeTaskId, clock, finalizeReport,
+      unconfirmedTimeout: effectiveFaults.unconfirmedTimeout === true,
+      onUnconfirmedExit: () => { unconfirmedExitOccurred = true; },
+    });
 
     const assertNotCancelled = (stage: string): void => {
       const latest = store.getTask(activeTaskId);
@@ -1751,8 +1604,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         );
       }
       if (isolatedProjectConfig !== null) {
-        const liveProject = readRegisteredProjectFromDb(stateDbPath, isolatedProjectConfig.projectId);
-        const liveRepoCheck = await verifyIsolatedSourceRepository(isolatedProjectConfig, executionAbort.signal, liveProject);
+        const liveRepoCheck = await isolatedScenario.checkProject(stateDbPath, isolatedProjectConfig, executionAbort.signal);
         if (!liveRepoCheck.ok) {
           orchestrator.markStopped(activeTaskId, "blocked", liveRepoCheck.reason, liveRepoCheck.failureCode);
           return await finalizeReport({
@@ -1838,48 +1690,52 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           if (isolatedProjectConfig !== null) {
             const preTimeoutIso = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
             if (preTimeoutIso !== null) return preTimeoutIso;
-            const isoDesign = await runIsolatedPracticeDesign({
+            const isoDesign = await isolatedScenario.design({
               config: isolatedProjectConfig,
               requirement: req,
               decisions: store.listV02CDecisions(activeTaskId),
               tempWorkspaceParent: effectiveTempWorkspaceParent ?? os.tmpdir(),
               signal: executionAbort.signal,
             });
-            if (isoDesign.kind === "unsupported") {
-              assertNotCancelled("isolated design rejection");
-              const elapsed = Math.max(0, clock.now() - startedClockMs);
-              orchestrator.abortAttempt({
-                taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
-                outcome: "blocked", failureCode: "design_not_ready", errorSummary: isoDesign.reason, resultSummary: isoDesign.reason, exitConfirmed: true, artifactSealed: false, elapsedMs: elapsed,
-              });
-              orchestrator.markStopped(activeTaskId, "blocked", isoDesign.reason, "design_not_ready");
-              return await finalizeReport({
-                status: "blocked", deliveryEligible: false, failureCode: "design_not_ready", stopReason: isoDesign.reason, orchestratorDecision: isoDesign.reason, writeReport: true,
-              });
-            }
-            if (isoDesign.kind === "needs_decision") {
-              assertNotCancelled("isolated requirement ambiguity persistence");
-              orchestrator.abortAttempt({
-                taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
-                outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: isoDesign.question, resultSummary: isoDesign.description, exitConfirmed: true, artifactSealed: false, elapsedMs: Math.max(0, clock.now() - startedClockMs),
-              });
-              const decision = orchestrator.requestDecision({
-                taskId: activeTaskId,
-                issueKey: `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`,
-                nodeId: node.nodeId,
-                attemptId: attempt.attemptId,
-                requirementVersion: taskBefore.currentRequirementVersion,
-                question: isoDesign.question,
-                description: isoDesign.description,
-                options: isoDesign.options,
-                recommendedOption: isoDesign.recommendedOption,
-                evidenceRefs: [...isoDesign.evidenceRefs, node.nodeId],
-              });
-              if (!decision.ok || decision.decision === null) throw new Error(decision.reason);
-              stagesExecuted += 1;
-              return await finalizeReport({
-                status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "requirement_ambiguity_waiting_for_human", orchestratorDecision: `Local decision ${decision.decision.decisionId} persisted for ${isoDesign.entryFile}; task paused before developer dispatch with zero model polling.`, writeReport: true,
-              });
+            if (isoDesign.kind !== "ready") {
+              assertNotCancelled("isolated design settlement");
+              const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+              if (settled.timedOut) return settled.result;
+              if (isoDesign.kind === "unsupported") {
+                assertNotCancelled("isolated design rejection");
+                orchestrator.abortAttempt({
+                  taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
+                  outcome: "blocked", failureCode: "design_not_ready", errorSummary: isoDesign.reason, resultSummary: isoDesign.reason, exitConfirmed: true, artifactSealed: false, elapsedMs: settled.elapsedMs,
+                });
+                orchestrator.markStopped(activeTaskId, "blocked", isoDesign.reason, "design_not_ready");
+                return await finalizeReport({
+                  status: "blocked", deliveryEligible: false, failureCode: "design_not_ready", stopReason: isoDesign.reason, orchestratorDecision: isoDesign.reason, writeReport: true,
+                });
+              }
+              if (isoDesign.kind === "needs_decision") {
+                assertNotCancelled("isolated requirement ambiguity persistence");
+                orchestrator.abortAttempt({
+                  taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
+                  outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: isoDesign.question, resultSummary: isoDesign.description, exitConfirmed: true, artifactSealed: false, elapsedMs: settled.elapsedMs,
+                });
+                const decision = orchestrator.requestDecision({
+                  taskId: activeTaskId,
+                  issueKey: `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`,
+                  nodeId: node.nodeId,
+                  attemptId: attempt.attemptId,
+                  requirementVersion: taskBefore.currentRequirementVersion,
+                  question: isoDesign.question,
+                  description: isoDesign.description,
+                  options: isoDesign.options,
+                  recommendedOption: isoDesign.recommendedOption,
+                  evidenceRefs: [...isoDesign.evidenceRefs, node.nodeId],
+                });
+                if (!decision.ok || decision.decision === null) throw new Error(decision.reason);
+                stagesExecuted += 1;
+                return await finalizeReport({
+                  status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "requirement_ambiguity_waiting_for_human", orchestratorDecision: `Local decision ${decision.decision.decisionId} persisted for ${isoDesign.entryFile}; task paused before developer dispatch with zero model polling.`, writeReport: true,
+                });
+              }
             }
             const designId = makeId("v02c-design", clock.now());
             const dirAbs = path.join(reportEvidenceBaseDir, designId);
@@ -1909,15 +1765,20 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             node,
             attempt,
             startedClockMs,
-            plannedMs: triggerAmbiguity ? 0 : plannedMs,
+            plannedMs: triggerAmbiguity && effectiveScenario === "human_wait" ? 0 : plannedMs,
             availableMs,
           });
           if (preTimeout !== null) return preTimeout;
           if (triggerAmbiguity) {
             assertNotCancelled("requirement ambiguity persistence");
+            const budget = await settleStage({
+              node, attempt, startedClockMs, availableMs,
+              plannedMs: effectiveScenario === "human_wait" && !runtime ? 0 : plannedMs,
+            });
+            if (budget.timedOut) return budget.result;
             orchestrator.abortAttempt({
               taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
-              outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: "Designer cannot uniquely resolve clear-filter semantics for legacy cached state.", resultSummary: "Requirement ambiguity requires local human adjudication; no code was changed.", exitConfirmed: true, artifactSealed: false, elapsedMs: runtime ? Math.max(0, clock.now() - startedClockMs) : 0,
+              outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: "Designer cannot uniquely resolve clear-filter semantics for legacy cached state.", resultSummary: "Requirement ambiguity requires local human adjudication; no code was changed.", exitConfirmed: true, artifactSealed: false, elapsedMs: budget.elapsedMs,
             });
             const decision = orchestrator.requestDecision({
               taskId: activeTaskId,
@@ -1978,7 +1839,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           }) : null;
           const testerSessionId = tested?.participant.runId ?? makeId("sess-tester-v02c", clock.now());
           const sealed = isolatedProjectConfig !== null
-            ? await generateIsolatedPracticeTestPlan({
+            ? await isolatedScenario.plan({
                 config: isolatedProjectConfig,
                 taskId: activeTaskId,
                 requirement: req,
@@ -2031,7 +1892,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
                       availableMs - Math.max(0, clock.now() - startedClockMs),
                     ),
                   );
-            const isoDev = await runIsolatedPracticeDevelop({
+            const isoDev = await isolatedScenario.develop({
               config: isolatedProjectConfig,
               requirement: req,
               decisions: store.listV02CDecisions(activeTaskId),
@@ -2307,7 +2168,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             effectiveScenario === "supplement_defect" || effectiveScenario === "supplement_correct"
           );
           const isoReviewAudit = isolatedProjectConfig !== null
-            ? reviewIsolatedPracticeCandidate({
+            ? isolatedScenario.review({
                 config: isolatedProjectConfig,
                 requirement: req,
                 decisions: store.listV02CDecisions(activeTaskId),
@@ -2356,7 +2217,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const dir = path.join(reportEvidenceBaseDir, reviewId);
           await mkdir(dir, { recursive: true });
           const reviewReport: V02BReviewReport = {
-            schemaVersion: "v02b-review-report.1", ...source, role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, ...(isolatedProjectConfig !== null && disposition === "approve" && deliveryEligible ? { suggestedCommitMessage: deriveIsolatedCommitMessage(req.rawRequirement) } : {}), isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
+            schemaVersion: "v02b-review-report.1", ...source, role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, ...(isolatedProjectConfig !== null && disposition === "approve" && deliveryEligible ? { suggestedCommitMessage: isolatedScenario.suggestCommit(req.rawRequirement) } : {}), isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
           };
           const reviewJson = `${JSON.stringify(reviewReport, null, 2)}\n`;
           await writeFile(path.join(dir, "report.json"), reviewJson, "utf8");
@@ -2393,8 +2254,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               );
             }
             if (isolatedProjectConfig !== null) {
-              const liveProject = readRegisteredProjectFromDb(stateDbPath, isolatedProjectConfig.projectId);
-              const liveCheck = await verifyIsolatedSourceRepository(isolatedProjectConfig, executionAbort.signal, liveProject);
+              const liveCheck = await isolatedScenario.checkProject(stateDbPath, isolatedProjectConfig, executionAbort.signal);
               if (!liveCheck.ok) {
                 orchestrator.markStopped(activeTaskId, "blocked", liveCheck.reason, liveCheck.failureCode);
                 return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: liveCheck.failureCode, stopReason: liveCheck.reason, orchestratorDecision: `Live isolated project check failed before delivery authorization: ${liveCheck.reason}`, writeReport: true });
@@ -2468,6 +2328,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           ? "task_time_limit" : stageErr instanceof RoleFailure ? stageErr.code : "verifier_error";
         const liveAttempt = store.getAttempt(attempt.attemptId);
         if (liveAttempt?.status === "running") {
+          const budget = await settleStage({ node, attempt, startedClockMs, availableMs, plannedMs: null });
+          if (budget.timedOut) return budget.result;
           orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: timedOut ? "timed_out" : "failed", failureCode: stageCode, errorSummary: safe.message, resultSummary: safe.message, exitConfirmed: true, artifactSealed: false, elapsedMs: Math.max(0, clock.now() - startedClockMs) });
         }
         orchestrator.markStopped(activeTaskId, "failed", `Unexpected V02-C stage error: ${safe.message}`, stageCode);

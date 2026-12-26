@@ -1,12 +1,12 @@
+import { launchBrowser } from "./helpers/browser.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type Page } from "playwright";
+import { type Page } from "playwright";
 import { ProjectService, WorkbenchStore, startWorkbenchServer, type WorkbenchServerHandle } from "../src/workbench.js";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -14,22 +14,6 @@ const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
 const SHOTS = path.join(REPO_ROOT, "docs", "screenshots", "v03a2");
 const UPDATE_SCREENSHOTS = process.env["UPDATE_SOLOFORGE_SCREENSHOTS"] === "1";
 
-function browserExecutable(): { readonly path: string | null; readonly reason: string } {
-  const configured = process.env["SOLOFORGE_BROWSER_PATH"] ?? process.env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"];
-  if (configured !== undefined) return existsSync(configured) ? { path: configured, reason: "" } : { path: null, reason: `配置的浏览器路径不存在：${configured}` };
-  const candidates = [
-    (() => { try { return chromium.executablePath(); } catch { return undefined; } })(),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
-  ].filter((item): item is string => typeof item === "string" && item.length > 0);
-  for (const candidate of candidates) if (existsSync(candidate)) return { path: candidate, reason: "" };
-  return { path: null, reason: "未找到可执行的 Chromium/Chrome；请设置 SOLOFORGE_BROWSER_PATH。V03-A2 浏览器验证存在环境缺口。" };
-}
-
-async function launchBrowser(t: { skip(message: string): void }): Promise<Browser | null> {
-  const executable = browserExecutable();
-  if (executable.path === null) { t.skip(executable.reason); return null; }
-  return chromium.launch({ executablePath: executable.path, headless: true, args: ["--no-sandbox"] });
-}
 
 async function takeScreenshot(page: Page, tempDir: string, name: string): Promise<void> {
   const directory = UPDATE_SCREENSHOTS ? SHOTS : path.join(tempDir, "role-config-screenshots");

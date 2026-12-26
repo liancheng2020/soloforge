@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { apiRequest as api, ApiRequestError as ApiError } from "./workbenchApi";
 import { computed, onMounted, reactive, ref } from "vue";
 import RoleSettings from "./components/RoleSettings.vue";
 import ProjectRoleSettings from "./components/ProjectRoleSettings.vue";
@@ -27,12 +28,6 @@ interface Project {
 }
 interface Inspection { path: string; git: Project["git"]; environment: Project["environment"]; suggestedCommands: Commands; repositoryIdentity: RepositoryIdentity }
 interface ProjectTarget { id: string; configVersion: number }
-
-class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code: string | null) {
-    super(message);
-  }
-}
 
 const tab = ref<Tab>("home");
 const projects = ref<Project[]>([]);
@@ -65,25 +60,6 @@ const removingSelected = computed(() => removeTarget.value !== null && removeTar
 function beginOperation() { pendingOperations.value += 1; }
 function endOperation() { pendingOperations.value = Math.max(0, pendingOperations.value - 1); }
 
-async function api<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, { credentials: "same-origin", ...init, headers: { ...(init?.body ? { "Content-Type": "application/json" } : {}), ...(init?.headers ?? {}) } });
-  const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) {
-    let message = "请求失败";
-    let code: string | null = null;
-    if (typeof payload === "object" && payload !== null && "error" in payload) {
-      const detail = Reflect.get(payload, "error");
-      if (typeof detail === "object" && detail !== null) {
-        const rawMessage = Reflect.get(detail, "message");
-        const rawCode = Reflect.get(detail, "code");
-        if (typeof rawMessage === "string" && rawMessage.length > 0) message = rawMessage;
-        if (typeof rawCode === "string") code = rawCode;
-      }
-    }
-    throw new ApiError(message, response.status, code);
-  }
-  return payload as T;
-}
 function fail(e: unknown) { error.value = e instanceof Error ? e.message : "操作失败"; notice.value = null; }
 function clearMessages() { error.value = null; notice.value = null; }
 function clearProjectInteractions() {

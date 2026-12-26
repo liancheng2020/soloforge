@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { V02C_LIMIT_DEFAULTS as limits } from "../../../shared/contracts/budget";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { ROLE_LABELS, ROLE_ORDER, TOOL_LABELS } from "../configurationTypes";
 import { apiRequest } from "../workbenchApi";
@@ -722,12 +723,12 @@ onBeforeUnmount(() => {
       </div>
       <div>
         <span>开发返工</span>
-        <strong>{{ effectiveTask.usage?.developerReworkRounds ?? 0 }} / {{ effectiveTask.binding?.budgets.limits.maxReworkRounds ?? effectiveTask.usage?.limits.maxReworkRounds ?? 2 }} 轮</strong>
+        <strong>{{ effectiveTask.usage?.developerReworkRounds ?? 0 }} / {{ effectiveTask.binding?.budgets.limits.maxReworkRounds ?? effectiveTask.usage?.limits.maxReworkRounds ?? limits.maxReworkRounds }} 轮</strong>
         <small>不含首次开发</small>
       </div>
       <div>
         <span>模型 API / 费用</span>
-        <strong>{{ effectiveTask.usage?.modelApiRequests ?? 0 }} 次 · unknown</strong>
+        <strong>{{ effectiveTask.usage?.modelApiRequests ?? "未知" }} 次 · unknown</strong>
         <small>离线 Mock 不产生真实模型费用</small>
       </div>
     </div>
@@ -922,12 +923,12 @@ onBeforeUnmount(() => {
       <section class="detail-section">
         <h3>持久化额度账本</h3>
         <dl class="facts usage-facts">
-          <dt>编排角色启动</dt><dd>{{ effectiveTask.usage?.roleStarts ?? 0 }} / {{ effectiveTask.usage?.limits.maxRoleStarts ?? effectiveTask.binding?.budgets.limits.maxRoleStarts ?? 12 }} 次（离线 Mock 角色）</dd>
+          <dt>编排角色启动</dt><dd>{{ effectiveTask.usage?.roleStarts ?? 0 }} / {{ effectiveTask.usage?.limits.maxRoleStarts ?? effectiveTask.binding?.budgets.limits.maxRoleStarts ?? limits.maxRoleStarts }} 次（离线 Mock 角色）</dd>
           <dt>角色级启动上限</dt><dd>Designer {{ effectiveTask.usage?.roleStartsByRole.designer ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.designer ?? effectiveTask.binding?.budgets.roleMaxLaunches.designer ?? '—' }} · Tester {{ effectiveTask.usage?.roleStartsByRole.tester ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.tester ?? effectiveTask.binding?.budgets.roleMaxLaunches.tester ?? '—' }} · Developer {{ effectiveTask.usage?.roleStartsByRole.developer ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.developer ?? effectiveTask.binding?.budgets.roleMaxLaunches.developer ?? '—' }} · Reviewer {{ effectiveTask.usage?.roleStartsByRole.reviewer ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.reviewer ?? effectiveTask.binding?.budgets.roleMaxLaunches.reviewer ?? '—' }}</dd>
           <dt>程序验证次数</dt><dd>{{ effectiveTask.usage?.programmaticVerifications ?? 0 }} 次（不计入角色启动）</dd>
-          <dt>只读安全重试</dt><dd>{{ effectiveTask.usage?.safeRetryAttempts ?? 0 }} / {{ effectiveTask.usage?.limits.maxSafeRetries ?? effectiveTask.binding?.budgets.limits.maxSafeRetries ?? 2 }} 次</dd>
-          <dt>开发返工轮次</dt><dd>{{ effectiveTask.usage?.developerReworkRounds ?? 0 }} / {{ effectiveTask.usage?.limits.maxReworkRounds ?? effectiveTask.binding?.budgets.limits.maxReworkRounds ?? 2 }} 轮</dd>
-          <dt>累计执行时间</dt><dd>{{ durationText(effectiveTask.usage?.elapsedExecutionMs ?? 0) }} / {{ durationText(effectiveTask.usage?.limits.maxTaskMs ?? effectiveTask.binding?.budgets.limits.maxTaskMs ?? 2_700_000) }}；人工等待不计入</dd>
+          <dt>只读安全重试</dt><dd>{{ effectiveTask.usage?.safeRetryAttempts ?? 0 }} / {{ effectiveTask.usage?.limits.maxSafeRetries ?? effectiveTask.binding?.budgets.limits.maxSafeRetries ?? limits.maxSafeRetries }} 次</dd>
+          <dt>开发返工轮次</dt><dd>{{ effectiveTask.usage?.developerReworkRounds ?? 0 }} / {{ effectiveTask.usage?.limits.maxReworkRounds ?? effectiveTask.binding?.budgets.limits.maxReworkRounds ?? limits.maxReworkRounds }} 轮</dd>
+          <dt>累计执行时间</dt><dd>{{ durationText(effectiveTask.usage?.elapsedExecutionMs ?? 0) }} / {{ durationText(effectiveTask.usage?.limits.maxTaskMs ?? effectiveTask.binding?.budgets.limits.maxTaskMs ?? limits.maxTaskMs) }}；人工等待不计入</dd>
           <dt>真实 CLI / API</dt><dd>0 / 0（本任务为离线 Mock，未启动真实 CLI、未调用模型 API）</dd>
           <dt>Token / 费用</dt><dd>unknown / unknown（不虚构用量、不将未知费用记为零）</dd>
           <dt>额度依据</dt><dd>{{ effectiveTask.usage?.costNote ?? '任务尚未生成额度摘要。' }}</dd>

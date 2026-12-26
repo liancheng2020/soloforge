@@ -1,3 +1,4 @@
+import { runCli } from "./helpers/cli.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -8,7 +9,6 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { executeProcess } from "../src/processExecutor.js";
 import { SqliteStateStore } from "../src/stateStore.js";
 import { TaskOrchestrator } from "../src/taskOrchestrator.js";
 import { resumeV02CFourRoleTask, runV02CFourRoleTask } from "../src/v02cRunner.js";
@@ -20,7 +20,6 @@ import type { V02CFourRoleReport } from "../src/v02cTypes.js";
 
 const CURRENT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(CURRENT_DIR, "..", "..");
-const CLI_JS = path.join(REPO_ROOT, "dist", "src", "cli.js");
 
 async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "soloforge-v02c-rework-"));
@@ -29,20 +28,6 @@ async function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-}
-
-async function runCli(args: readonly string[]): Promise<{
-  readonly exitCode: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}> {
-  const result = await executeProcess({
-    executable: process.execPath,
-    args: [CLI_JS, ...args],
-    cwd: REPO_ROOT,
-    timeoutMs: 30_000,
-  });
-  return { exitCode: result.summary.exitCode, stdout: result.stdout, stderr: result.stderr };
 }
 
 function sha256(text: string): string {

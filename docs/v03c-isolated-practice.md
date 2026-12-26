@@ -13,6 +13,12 @@ V03-C 在不破坏既有 `offline_mock_fixture` 默认离线演练模式、不�
 | 程序验证方式 | Node.js 干净副本验证器 | SoloForge 受控本地 `Vite (configFile: false, envFile: false, server.fs.strict: true) + @vitejs/plugin-vue + Playwright (Chrome 沙箱开启) + loopback 模拟 API` 在干净重放副本上运行真实页面断言 |
 | 交付边界 | 本地离线交付摘要 | 本地待推送预览（拟建新分支预览、候选 A/B 补丁与中文提交建议），`realDeliveryAuthorized` 固定为 `false` |
 
+### v0.3.1 需求边界
+
+本演练只支持给投递记录增加“只看结果不确定”的筛选。离线规则按完整语句识别，不支持任意自然语言开发。可以明确指定“刷新后仅保留在 URL”或“刷新后仅保留在浏览器本地存储”。未指定方式时再请求本地裁决，恢复执行时核对冻结版本和裁决选项。
+
+“只筛选发送成功的记录，排除结果不确定和失败的记录”以及否定、冲突、未知附加目标均按 `design_not_ready` 停止，不生成候选。等待裁决、拒绝需求和设计完成均先结算执行时间，超时优先停止，人工等待本身不计入执行耗时。
+
 ## 2. 最小权限、沙箱安全与未核验项披露
 
 - **不修改原始仓库与写前安全校验（P1-1）**：所有编辑、补丁重放和浏览器验证均在受控临时目录的无远端 `git clone --no-hardlinks --no-checkout` 隔离副本中执行。写入隔离副本前统一经 `safeWriteIsolatedFile()` 逐级校验父目录与目标文件符号链接、`realpath` 边界及路径策略，拒绝越界逃逸与覆盖已有同名测试/模块文件（`wx` 原子创建）。

@@ -1,14 +1,13 @@
+import { launchBrowser } from "./helpers/browser.js";
+import { connectionFactory, git, sha256, canonicalJson } from "./helpers/workbenchFixture.js";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { type BrowserContext, type Page } from "playwright";
 import { redactUnknown } from "../src/redaction.js";
 import { RoleConfigService, type ProjectConfigurationContext } from "../src/roleConfigService.js";
 import { RoleConfigStore, insertSnapshotRecord } from "../src/roleConfigStore.js";
@@ -31,59 +30,12 @@ const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
 const SHOTS = path.join(REPO_ROOT, "docs", "screenshots", "v03b2");
 const UPDATE_SCREENSHOTS = process.env["UPDATE_SOLOFORGE_SCREENSHOTS"] === "1";
 
-function sha256(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  if (!isRecord(value)) return "null";
-  const entries = Object.entries(value)
-    .filter(([, item]) => item !== undefined)
-    .sort(([left], [right]) => left.localeCompare(right));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-}
-
-function browserExecutable(): { readonly path: string | null; readonly reason: string } {
-  const configured = process.env["SOLOFORGE_BROWSER_PATH"] ?? process.env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"];
-  if (configured !== undefined) {
-    return existsSync(configured)
-      ? { path: configured, reason: "" }
-      : { path: null, reason: `配置的浏览器路径不存在：${configured}` };
-  }
-  const candidates = [
-    (() => { try { return chromium.executablePath(); } catch { return undefined; } })(),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ].filter((item): item is string => typeof item === "string" && item.length > 0);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return { path: candidate, reason: "" };
-  }
-  return { path: null, reason: "未找到可执行 Chrome/Chromium；请设置 SOLOFORGE_BROWSER_PATH。" };
-}
-
-async function launchBrowser(t: { skip(message: string): void }): Promise<Browser | null> {
-  const executable = browserExecutable();
-  if (executable.path === null) { t.skip(executable.reason); return null; }
-  return chromium.launch({ executablePath: executable.path, headless: true, args: ["--no-sandbox"] });
-}
 
 async function takeScreenshot(page: Page, tempDir: string, name: string): Promise<void> {
   const directory = UPDATE_SCREENSHOTS ? SHOTS : path.join(tempDir, "review-screenshots");
   await mkdir(directory, { recursive: true });
   await page.evaluate(() => window.scrollTo(0, 0));
   await page.screenshot({ path: path.join(directory, name), fullPage: true });
-}
-
-function git(cwd: string, ...args: string[]): void {
-  execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-  });
 }
 
 async function createRepo(dir: string, name: string): Promise<string> {
@@ -98,45 +50,7 @@ async function createRepo(dir: string, name: string): Promise<string> {
   return dir;
 }
 
-function connectionPayload(name: string, kind: "openai" | "gateway" | "deepseek"): Record<string, unknown> {
-  if (kind === "openai") {
-    return {
-      name,
-      provider: "openai_direct",
-      protocol: "openai_responses_compatible",
-      authType: "account_session_home_env",
-      sessionHomeEnvVar: `SOLOFORGE_${name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_HOME`,
-      billingMode: "subscription_quota",
-      viaGateway: false,
-      declaredUpstream: "OpenAI (ChatGPT Subscription)",
-    };
-  }
-  if (kind === "gateway") {
-    return {
-      name,
-      provider: "gemini_via_compatible_gateway",
-      protocol: "anthropic_messages_compatible",
-      baseUrlEnvVar: "SOLOFORGE_REV_BROWSER_GEMINI_URL",
-      authType: "auth_token_env",
-      credentialEnvVar: "SOLOFORGE_REV_BROWSER_GEMINI_TOKEN",
-      billingMode: "gateway_billed",
-      viaGateway: true,
-      gatewayName: "Review Browser Gateway",
-      declaredUpstream: "gemini-api",
-    };
-  }
-  return {
-    name,
-    provider: "deepseek_official",
-    protocol: "openai_responses_compatible",
-    baseUrlEnvVar: "SOLOFORGE_REV_BROWSER_DEEPSEEK_URL",
-    authType: "api_key_env",
-    credentialEnvVar: "SOLOFORGE_REV_BROWSER_DEEPSEEK_KEY",
-    billingMode: "api_pay_as_you_go",
-    viaGateway: false,
-    declaredUpstream: "DeepSeek Official",
-  };
-}
+const connectionPayload = connectionFactory("REV_BROWSER", "Review Browser Gateway");
 
 async function setupBrowserDb(tmp: string): Promise<{
   readonly db: string;

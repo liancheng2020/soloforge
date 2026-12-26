@@ -1,6 +1,5 @@
+import { connectionFactory, git, sha256, canonicalJson } from "./helpers/workbenchFixture.js";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +11,7 @@ import { RoleConfigService, type ProjectConfigurationContext } from "../src/role
 import { RoleConfigStore, insertSnapshotRecord } from "../src/roleConfigStore.js";
 import type { ConnectionView, RoleConfig } from "../src/roleConfigTypes.js";
 import { SqliteStateStore } from "../src/stateStore.js";
-import { isRecord, type AgentRole } from "../src/types.js";
+import { type AgentRole } from "../src/types.js";
 import {
   computeDeliveryRecordsBaselineRef,
   V02B_DEFAULT_RAW_REQUIREMENT,
@@ -30,28 +29,6 @@ import {
   WorkbenchTaskService,
 } from "../src/workbenchTaskService.js";
 
-function sha256(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  if (!isRecord(value)) return "null";
-  const entries = Object.entries(value)
-    .filter(([, item]) => item !== undefined)
-    .sort(([left], [right]) => left.localeCompare(right));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(",")}}`;
-}
-
-function git(cwd: string, ...args: string[]): void {
-  execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
-  });
-}
-
 async function createGitRepo(dir: string, name: string): Promise<string> {
   await mkdir(dir, { recursive: true });
   git(dir, "init", "-b", "main");
@@ -64,45 +41,7 @@ async function createGitRepo(dir: string, name: string): Promise<string> {
   return dir;
 }
 
-function connectionPayload(name: string, kind: "openai" | "gateway" | "deepseek"): Record<string, unknown> {
-  if (kind === "openai") {
-    return {
-      name,
-      provider: "openai_direct",
-      protocol: "openai_responses_compatible",
-      authType: "account_session_home_env",
-      sessionHomeEnvVar: `SOLOFORGE_${name.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_HOME`,
-      billingMode: "subscription_quota",
-      viaGateway: false,
-      declaredUpstream: "OpenAI (ChatGPT Subscription)",
-    };
-  }
-  if (kind === "gateway") {
-    return {
-      name,
-      provider: "gemini_via_compatible_gateway",
-      protocol: "anthropic_messages_compatible",
-      baseUrlEnvVar: "SOLOFORGE_REVIEW_TEST_GEMINI_URL",
-      authType: "auth_token_env",
-      credentialEnvVar: "SOLOFORGE_REVIEW_TEST_GEMINI_TOKEN",
-      billingMode: "gateway_billed",
-      viaGateway: true,
-      gatewayName: "Review Test Gateway",
-      declaredUpstream: "gemini-api",
-    };
-  }
-  return {
-    name,
-    provider: "deepseek_official",
-    protocol: "openai_responses_compatible",
-    baseUrlEnvVar: "SOLOFORGE_REVIEW_TEST_DEEPSEEK_URL",
-    authType: "api_key_env",
-    credentialEnvVar: "SOLOFORGE_REVIEW_TEST_DEEPSEEK_KEY",
-    billingMode: "api_pay_as_you_go",
-    viaGateway: false,
-    declaredUpstream: "DeepSeek Official",
-  };
-}
+const connectionPayload = connectionFactory("REVIEW_TEST", "Review Test Gateway");
 
 interface ReviewFixture {
   readonly tmp: string;
