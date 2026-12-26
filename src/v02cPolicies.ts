@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "./pathPolicy.js";
 import type { V02BVerificationReport } from "./v02bVerifier.js";
 import {
   DELIVERY_FIXTURE_ALLOWED_PATHS,
@@ -338,31 +339,118 @@ export function forbiddenCandidateMarkers(diffText: string): readonly string[] {
     .map((pattern) => pattern.id);
 }
 
+export function forbiddenIsolatedProjectMarkers(diffText: string): readonly string[] {
+  const addedLines = diffText
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
+    .map((line) => line.slice(1));
+  const forbiddenPatterns: readonly { readonly id: string; readonly regex: RegExp }[] = [
+    {
+      id: "delivery_send_or_resolve",
+      regex: /\/(?:deliveries\/[^"'`\s]*\/resolve|settings\/test-(?:push|feishu)|summary\/push)\b/,
+    },
+    {
+      id: "outbound_mutation_call",
+      regex: /\bapi\s*(?:<[^>]*>)?\s*\([^)]*,\s*["'](?:POST|PUT|PATCH|DELETE)["']/i,
+    },
+    {
+      id: "external_network_call",
+      regex: /\bfetch\s*\(\s*["']https?:\/\/|\bXMLHttpRequest\b|\bWebSocket\b/,
+    },
+    {
+      id: "process_spawn",
+      regex: /\b(?:child_process|execSync|spawnSync|execFileSync)\b/,
+    },
+    {
+      id: "dynamic_execution",
+      regex: /\b(?:eval|Function)\s*\(/,
+    },
+  ];
+  return forbiddenPatterns
+    .filter((pattern) => addedLines.some((line) => pattern.regex.test(line)))
+    .map((pattern) => pattern.id);
+}
+
 export function inspectV02CHardChecks(params: {
   readonly candidate: CandidateRecord;
   readonly diffText: string;
   readonly verifierReport: V02BVerificationReport;
+  readonly allowedPaths?: readonly string[];
+  readonly forbiddenPaths?: readonly string[];
+  readonly protectedPaths?: readonly string[];
+  readonly effectiveAllowedPaths?: readonly string[];
+  readonly effectiveForbiddenPaths?: readonly string[];
+  readonly hasAllowlistConstraint?: boolean;
+  readonly constraintError?: string | null;
+  readonly constraints?: string | null;
+  readonly isIsolatedProject?: boolean;
 }): readonly V02CHardCheckResult[] {
   const { candidate, diffText, verifierReport } = params;
-  const allowed = new Set(DELIVERY_FIXTURE_ALLOWED_PATHS);
-  const allowedPathsOk =
-    candidate.changedFiles.length > 0 && candidate.changedFiles.every((item) => allowed.has(item));
-  const forbiddenHits = forbiddenCandidateMarkers(diffText);
+  const isIsolated = params.isIsolatedProject === true;
+  const allowedPaths = params.allowedPaths ?? DELIVERY_FIXTURE_ALLOWED_PATHS;
+  const applied = isIsolated
+    ? applyConstraintsToPathPolicy(
+        {
+          allowedPaths,
+          forbiddenPaths: params.forbiddenPaths ?? [],
+          protectedPaths: params.protectedPaths ?? [],
+        },
+        params.constraints,
+      )
+    : null;
+  const effectiveAllowed = params.effectiveAllowedPaths ?? applied?.effectiveAllowedPaths ?? allowedPaths;
+  const effectiveForbidden = params.effectiveForbiddenPaths ?? applied?.effectiveForbiddenPaths ?? params.forbiddenPaths;
+  const hasAllowlistConstraint =
+    params.hasAllowlistConstraint ??
+    (applied?.hasAllowlistConstraint === true ||
+      (params.effectiveAllowedPaths !== undefined && params.effectiveAllowedPaths !== allowedPaths));
+  const constraintError = params.constraintError !== undefined ? params.constraintError : (applied?.constraintError ?? null);
+  const disallowedReasons: string[] = [];
+  if (isIsolated) {
+    if (constraintError !== null) {
+      disallowedReasons.push(constraintError);
+    }
+    if (candidate.changedFiles.length === 0) {
+      disallowedReasons.push("candidate modified no files");
+    } else {
+      for (const item of candidate.changedFiles) {
+        const check = isPathAllowedByPolicy(item, {
+          allowedPaths,
+          ...(effectiveForbidden !== undefined ? { forbiddenPaths: effectiveForbidden } : {}),
+          ...(params.protectedPaths !== undefined ? { protectedPaths: params.protectedPaths } : {}),
+          ...(hasAllowlistConstraint ? { requiredAllowedPatterns: effectiveAllowed } : {}),
+        });
+        if (!check.allowed) disallowedReasons.push(check.reason);
+      }
+    }
+  }
+  const allowedPathsOk = isIsolated
+    ? disallowedReasons.length === 0
+    : candidate.changedFiles.length > 0 && candidate.changedFiles.every((item) => new Set(allowedPaths).has(item));
+  const forbiddenHits = isIsolated
+    ? forbiddenIsolatedProjectMarkers(diffText)
+    : forbiddenCandidateMarkers(diffText);
   return [
     {
       id: "allowed_paths_only",
       passed: allowedPathsOk,
       reason: allowedPathsOk
-        ? `Candidate only modifies allowed fixture paths: ${candidate.changedFiles.join(", ")}.`
-        : `Candidate changed disallowed paths: ${candidate.changedFiles.join(", ") || "(none)"}.`,
+        ? isIsolated
+          ? `Candidate only modifies frozen allowed project paths${params.constraints ? " (within task constraints)" : ""}: ${candidate.changedFiles.join(", ")}.`
+          : `Candidate only modifies allowed fixture paths: ${candidate.changedFiles.join(", ")}.`
+        : disallowedReasons.length > 0
+          ? `Candidate violated allowed path / task constraint policy: ${disallowedReasons.join("; ")}`
+          : `Candidate changed disallowed paths: ${candidate.changedFiles.join(", ") || "(none)"}.`,
       evidenceRefs: [candidate.diffPath],
     },
     {
       id: "protected_paths_untouched",
       passed: verifierReport.protectedPathsUntouched && verifierReport.cleanReplayVerified,
       reason: verifierReport.protectedPathsUntouched
-        ? "Clean-copy replay confirmed protected sender source matches baseline."
-        : "Protected sender source or snapshot verification failed.",
+        ? isIsolated
+          ? "Clean-copy replay confirmed server/sending logic and protected paths match frozen baseline HEAD."
+          : "Clean-copy replay confirmed protected sender source matches baseline."
+        : "Protected paths or clean-copy replay verification failed.",
       evidenceRefs: [verifierReport.evidence.reportPath],
     },
     {
@@ -370,7 +458,7 @@ export function inspectV02CHardChecks(params: {
       passed: forbiddenHits.length === 0,
       reason:
         forbiddenHits.length === 0
-          ? "No forbidden sender, subprocess, or network invocation found in added candidate lines."
+          ? "No forbidden sender, mutation, subprocess, or external network invocation found in added candidate lines."
           : `Added candidate code contains forbidden behavior markers: ${forbiddenHits.join(", ")}.`,
       evidenceRefs: [candidate.diffPath],
     },

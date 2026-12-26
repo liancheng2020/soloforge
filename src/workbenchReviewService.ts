@@ -1,4 +1,5 @@
 import { parseUnifiedDiff, type ParsedDiffFileSummary, type ParsedUnifiedDiff } from "./diffParser.js";
+import { resolveTaskPathPolicy } from "./pathPolicy.js";
 import { redactText, redactUnknown } from "./redaction.js";
 import type { SqliteStateStore } from "./stateStore.js";
 import type {
@@ -44,7 +45,7 @@ import {
   type EvidenceAuditScope,
   type EvidenceDiagnosticIssueKind,
 } from "./workbenchEvidenceValidator.js";
-import { WorkbenchTaskError, type WorkbenchTaskService, type WorkbenchTaskView } from "./workbenchTaskService.js";
+import { WorkbenchTaskError, type WorkbenchTaskExecutionMode, type WorkbenchTaskService, type WorkbenchTaskView } from "./workbenchTaskService.js";
 
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._-]{1,120}$/;
 const MAX_EVIDENCE_TEXT_CHARS = 120_000;
@@ -437,6 +438,9 @@ export interface ReviewDeliverySummary {
   readonly remainingRisks: readonly string[];
   readonly unmetConditions: readonly string[];
   readonly authorizationBasis: string;
+  readonly targetBranch: string | null;
+  readonly reworkReason: string | null;
+  readonly unverifiedItems: readonly string[];
   readonly fixtureDeliveryEligible: boolean;
   readonly realDeliveryAuthorized: false;
   readonly commitSuggestion: ReviewCommitSuggestion;
@@ -455,7 +459,7 @@ export interface TaskReviewBundle {
     readonly v02cScenario: string | null;
     readonly executionProvenance: {
       readonly simulated: true;
-      readonly workbenchMode: "offline_mock_fixture";
+      readonly workbenchMode: WorkbenchTaskExecutionMode;
       readonly v02cSourceMode: string;
       readonly verifierIsAgent: false;
       readonly roleActorLabel: string;
@@ -933,6 +937,7 @@ export class WorkbenchReviewService {
       // 4. Hard checks: STRICTLY bound to current plan; historical plan hard checks stored separately
       const latestCurrentVer = verifications.filter((v) => v.isCurrentPlan).at(-1) ?? null;
       const latestHistoricalValidVer = verifications.filter((v) => !v.isCurrentPlan && v.integrityValid).at(-1) ?? null;
+      const pathPolicy = resolveTaskPathPolicy(task);
       let hardChecks: readonly V02CHardCheckResult[] = [];
       if (latestCurrentVer !== null && latestCurrentVer.integrityValid && diffIntegrityValid && diffCheck.diffText !== null) {
         const verChecked = audit.validationByEvidenceId.get(latestCurrentVer.evidenceId);
@@ -941,6 +946,15 @@ export class WorkbenchReviewService {
             candidate,
             diffText: diffCheck.diffText,
             verifierReport: verChecked.verificationReport,
+            allowedPaths: pathPolicy.allowedPaths,
+            forbiddenPaths: pathPolicy.forbiddenPaths,
+            protectedPaths: pathPolicy.protectedPaths,
+            effectiveAllowedPaths: pathPolicy.effectiveAllowedPaths,
+            effectiveForbiddenPaths: pathPolicy.effectiveForbiddenPaths,
+            hasAllowlistConstraint: pathPolicy.hasAllowlistConstraint,
+            constraintError: pathPolicy.constraintError,
+            constraints: pathPolicy.constraints,
+            isIsolatedProject: pathPolicy.isIsolatedProject,
           });
         }
       }
@@ -953,6 +967,15 @@ export class WorkbenchReviewService {
             candidate,
             diffText: diffCheck.diffText,
             verifierReport: histChecked.verificationReport,
+            allowedPaths: pathPolicy.allowedPaths,
+            forbiddenPaths: pathPolicy.forbiddenPaths,
+            protectedPaths: pathPolicy.protectedPaths,
+            effectiveAllowedPaths: pathPolicy.effectiveAllowedPaths,
+            effectiveForbiddenPaths: pathPolicy.effectiveForbiddenPaths,
+            hasAllowlistConstraint: pathPolicy.hasAllowlistConstraint,
+            constraintError: pathPolicy.constraintError,
+            constraints: pathPolicy.constraints,
+            isIsolatedProject: pathPolicy.isIsolatedProject,
           });
           historicalHardChecksPlanVersion = latestHistoricalValidVer.verificationPlanVersion;
         }
@@ -1589,6 +1612,21 @@ export class WorkbenchReviewService {
     if (designReportError !== null) {
       activeBlockers.push(`设计报告校验异常：${redactText(designReportError)}`);
     }
+    if (
+      !taskView.result.fixtureDeliveryEligible &&
+      taskView.result.diagnostic !== null &&
+      [
+        "project_unregistered",
+        "project_permissions_changed",
+        "project_unavailable",
+        "repository_identity_mismatch",
+        "project_head_changed",
+        "project_branch_changed",
+        "project_baseline_missing",
+      ].includes(taskView.result.diagnostic.code)
+    ) {
+      activeBlockers.push(redactText(taskView.result.diagnostic.message));
+    }
     const pendingDecisions = decisions.filter((d) => d.status === "pending");
     const nowMs = Date.now();
     for (const pending of pendingDecisions) {
@@ -1654,10 +1692,16 @@ export class WorkbenchReviewService {
       };
     }
 
-    const remainingRisks: string[] = [
-      "当前任务为离线 Mock 固定样例演练（offline_mock_fixture），未在真实登记仓库执行，realDeliveryAuthorized 固定为 false。",
-      "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
-    ];
+    const isIsolatedPractice = taskView.executionMode === "isolated_project_practice";
+    const remainingRisks: string[] = isIsolatedPractice
+      ? [
+          "当前任务为隔离项目端到端演练（isolated_project_practice），在受控临时副本上由离线角色替身与受控本地 Vite + Playwright 工具链实测，未修改原登记仓库，未执行目标仓库脚本，realDeliveryAuthorized 固定为 false。",
+          "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
+        ]
+      : [
+          "当前任务为离线 Mock 固定样例演练（offline_mock_fixture），未在真实登记仓库执行，realDeliveryAuthorized 固定为 false。",
+          "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
+        ];
     if (historicalInvalidCount > 0) {
       remainingRisks.push(`存在 ${String(historicalInvalidCount)} 项历史非必要证据异常（不影响当前最终候选授权链，但建议复核原因）。`);
     }
@@ -1800,11 +1844,18 @@ export class WorkbenchReviewService {
         v02cScenario: persistedV02cScenario,
         executionProvenance: {
           simulated: true,
-          workbenchMode: "offline_mock_fixture",
+          workbenchMode: taskView.executionMode,
           v02cSourceMode,
           verifierIsAgent: false,
-          roleActorLabel: v02cSourceMode === "real_cli" ? "真实外部 CLI 角色" : "离线 Mock 角色（非真实模型）",
-          verifierLabel: "程序验证器（Node.js 干净副本实测，非 Agent）",
+          roleActorLabel:
+            v02cSourceMode === "real_cli"
+              ? "真实外部 CLI 角色"
+              : isIsolatedPractice
+                ? "离线角色替身（隔离项目演练，非真实模型）"
+                : "离线 Mock 角色（非真实模型）",
+          verifierLabel: isIsolatedPractice
+            ? "程序验证器（SoloForge 受控 Vite + Playwright 干净副本浏览器实测，非 Agent）"
+            : "程序验证器（Node.js 干净副本实测，非 Agent）",
           reviewerLabel: "Reviewer 角色判断（独立会话，不替代程序验证与编排器授权）",
         },
       },
@@ -1886,6 +1937,26 @@ export class WorkbenchReviewService {
         authorizationBasis: finalCandidateDetail !== null
           ? redactText(finalCandidateDetail.threeWayGate.orchestratorAuthorization.reason)
           : "当前需求版本尚未生成封存候选，无有效授权依据。",
+        targetBranch: isIsolatedPractice
+          ? `soloforge/${task.taskId.replace(/[^a-zA-Z0-9._-]/g, "-").slice(-16)}-r${String(task.currentRequirementVersion)}`
+          : null,
+        reworkReason:
+          finalCandidateDetail?.reworkTransition !== null && finalCandidateDetail?.reworkTransition !== undefined
+            ? redactText(
+                `第 ${String(finalCandidateDetail.reworkTransition.previousRound)} 轮候选 ${finalCandidateDetail.reworkTransition.previousCandidateId} 触发 ${finalCandidateDetail.reworkTransition.failedCriteria.join(", ")} 失败：${finalCandidateDetail.reworkTransition.actual}`,
+              )
+            : null,
+        unverifiedItems: isIsolatedPractice
+          ? [
+              "未执行目标仓库自带脚本（package.json 中的 typecheck / test / build），仅使用 SoloForge 受控本地工具链验证",
+              "未调用真实付费模型或外部 CLI，严格跨模型独立性未核验",
+              "未执行 git commit 或 git push（realDeliveryAuthorized=false）",
+            ]
+          : [
+              "仅运行内置虚构 deliveryFilter 样例，未在登记项目代码上执行",
+              "未调用真实付费模型或外部 CLI，严格跨模型独立性未核验",
+              "未执行 git commit 或 git push（realDeliveryAuthorized=false）",
+            ],
         fixtureDeliveryEligible,
         realDeliveryAuthorized: false,
         commitSuggestion,

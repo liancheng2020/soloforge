@@ -63,14 +63,14 @@ async function copyCommitMessage(): Promise<void> {
   <div class="delivery-root" data-testid="review-delivery-summary">
     <section class="eligibility-grid" aria-label="交付资格区分">
       <div class="elig-card" :class="summary.fixtureDeliveryEligible ? 'ok' : 'bad'">
-        <span>fixtureDeliveryEligible · 离线演练交付资格</span>
-        <strong>{{ summary.fixtureDeliveryEligible ? '✓ 满足（仅限离线 Mock 样例）' : '✕ 不满足' }}</strong>
+        <span>fixtureDeliveryEligible · 本地待推送预览资格</span>
+        <strong>{{ summary.fixtureDeliveryEligible ? (summary.targetBranch ? '✓ 满足（隔离项目本地待推送预览）' : '✓ 满足（仅限离线 Mock 样例）') : '✕ 不满足' }}</strong>
         <p>{{ summary.authorizationBasis }}</p>
       </div>
       <div class="elig-card locked">
         <span>realDeliveryAuthorized · 真实仓库交付授权</span>
-        <strong>⊘ false（本轮只读审阅，固定禁止真实交付）</strong>
-        <p>V03-B2 只提供只读审阅与中文提交建议复制，不执行 git add / commit / push，也不修改任何已登记真实仓库。</p>
+        <strong>⊘ false（仅到本地待推送预览，固定禁止真实推送）</strong>
+        <p>当前仅提供本地待推送预览与中文提交建议复制，不执行 git add / commit / push，也不修改任何已登记真实仓库。</p>
       </div>
     </section>
 
@@ -83,7 +83,13 @@ async function copyCommitMessage(): Promise<void> {
           <span v-else>尚未生成封存候选</span>
           <span v-if="summary.currentCandidateRound !== null">（第 {{ summary.currentCandidateRound }} 轮 · 摘要 <code>{{ shortHash(summary.currentCandidateDigest) }}</code>）</span>
         </dd>
-        <dt>冻结基线</dt><dd><code>{{ shortHash(summary.baselineRef) }}</code></dd>
+        <dt>冻结基线</dt><dd><code>{{ summary.baselineRef }}</code></dd>
+        <template v-if="summary.targetBranch">
+          <dt>拟建目标新分支</dt><dd data-testid="delivery-target-branch"><code>{{ summary.targetBranch }}</code>（仅预览，不自动创建或推送）</dd>
+        </template>
+        <template v-if="summary.reworkReason">
+          <dt>返工原因</dt><dd data-testid="delivery-rework-reason">{{ summary.reworkReason }}</dd>
+        </template>
         <dt>修改范围</dt>
         <dd>
           <span>{{ summary.changedFiles.length }} 个文件</span> ·
@@ -165,17 +171,23 @@ async function copyCommitMessage(): Promise<void> {
     <section class="two-panel">
       <div class="summary-card">
         <h4>未满足条件（{{ summary.unmetConditions.length }}）</h4>
-        <p v-if="summary.unmetConditions.length === 0" class="ok-note">✓ 当前候选已满足离线 Mock 演练的本地交付检查条件（仍不代表真实仓库交付授权）。</p>
+        <p v-if="summary.unmetConditions.length === 0" class="ok-note">✓ {{ summary.targetBranch ? '当前候选已满足隔离项目演练的本地待推送预览条件（仍不代表真实仓库交付或推送授权）。' : '当前候选已满足离线 Mock 演练的本地交付检查条件（仍不代表真实仓库交付授权）。' }}</p>
         <ul v-else class="bullet-list bad">
           <li v-for="(item, idx) in summary.unmetConditions" :key="idx">✕ {{ item }}</li>
         </ul>
       </div>
 
       <div class="summary-card">
-        <h4>剩余风险与披露（{{ summary.remainingRisks.length }}）</h4>
+        <h4>剩余风险、未核验项与披露（{{ summary.remainingRisks.length }}）</h4>
         <ul class="bullet-list warn">
           <li v-for="(risk, idx) in summary.remainingRisks" :key="idx">! {{ risk }}</li>
         </ul>
+        <template v-if="summary.unverifiedItems && summary.unverifiedItems.length > 0">
+          <h4>未核验项（{{ summary.unverifiedItems.length }}）</h4>
+          <ul class="bullet-list warn" data-testid="delivery-unverified-items">
+            <li v-for="(item, idx) in summary.unverifiedItems" :key="idx">⊘ {{ item }}</li>
+          </ul>
+        </template>
       </div>
     </section>
 

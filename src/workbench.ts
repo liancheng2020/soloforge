@@ -1372,6 +1372,15 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
           throw new WorkbenchError(404, "not_found", "API 路径不存在。");
         }
         if (method !== "GET" && method !== "HEAD") throw new WorkbenchError(405, "method_not_allowed", "静态资源只支持 GET。");
+        if (url.pathname === "/favicon.ico") {
+          res.writeHead(204, {
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+          });
+          res.end();
+          return;
+        }
         let decoded: string;
         try { decoded = url.pathname === "/" ? "" : decodeURIComponent(url.pathname.slice(1)); } catch {
           throw new WorkbenchError(400, "invalid_path", "非法静态资源路径。");

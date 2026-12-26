@@ -207,6 +207,7 @@ export interface V02BReviewReport {
   readonly criteriaResults: readonly V02BReviewCriterionResult[];
   readonly protectedPathsVerifiedUntouched: boolean;
   readonly summary: string;
+  readonly suggestedCommitMessage?: string;
   readonly isolationProof: {
     readonly freshSession: boolean;
     readonly readOnly: true;

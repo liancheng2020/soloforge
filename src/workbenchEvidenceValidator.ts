@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot } from "./adapterCommon.js";
 import { isShortModelAlias } from "./executionConfig.js";
+import { resolveTaskPathPolicy } from "./pathPolicy.js";
 import { redactText } from "./redaction.js";
 import type {
   CandidateRecord,
@@ -540,6 +541,7 @@ export function validateTesterPlanPair(
   if (parsed === null) {
     return fail("test_plan_malformed", "测试方案 JSON 格式损坏。", planDisk);
   }
+  const pathPolicy = resolveTaskPathPolicy(task);
   const checked = validateV02BSealedTestPlanContent(parsed, {
     sourceMode: task.configSnapshot["sourceMode"],
     taskId: task.taskId,
@@ -547,6 +549,8 @@ export function validateTesterPlanPair(
     requirementDigest: req?.requirementDigest ?? null,
     baselineRef: task.baselineRef,
     expectedPlanVersion: planEv.verificationPlanVersion,
+    expectedAllowedPaths: pathPolicy.allowedPaths,
+    expectedProtectedPaths: pathPolicy.protectedPaths,
     ...(req !== null && req.acceptanceCriteria.length > 0
       ? { expectedCriteriaIds: req.acceptanceCriteria.map((item) => item.id.trim()) }
       : {}),
@@ -978,6 +982,7 @@ function validateRegisteredEvidenceUncached(
       if (req === undefined || req.sourceDesignId === null) {
         return emptyFailure("design_report_requirement_missing", "缺少冻结需求记录或 sourceDesignId，无法核验设计报告。", disk, supersededByRequirementUpgrade);
       }
+      const pathPolicy = resolveTaskPathPolicy(task);
       const checked = validateV02BDesignReportContent(parsed, {
         sourceMode: task.configSnapshot["sourceMode"],
         taskId: task.taskId,
@@ -987,6 +992,8 @@ function validateRegisteredEvidenceUncached(
         requirementSummary: req.frozenRequirementSummary ?? "",
         acceptanceCriteria: req.acceptanceCriteria,
         sourceDesignId: req.sourceDesignId,
+        expectedAllowedPaths: pathPolicy.allowedPaths,
+        expectedProtectedPaths: pathPolicy.protectedPaths,
       });
       if (!checked.ok) {
         return emptyFailure(checked.failureCode, `设计报告合同校验失败：${checked.reason}`, disk, supersededByRequirementUpgrade);

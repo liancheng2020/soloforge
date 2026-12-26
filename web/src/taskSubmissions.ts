@@ -1,4 +1,4 @@
-import type { TaskOverrideDraft } from "./taskTypes";
+import type { TaskExecutionMode, TaskOverrideDraft } from "./taskTypes";
 import { normalizeTaskOptionalText, normalizeTaskRequiredText } from "../../shared/taskIntent";
 
 export const PENDING_SUBMISSION_STORAGE_KEY = "soloforge:v03b1:pending-submissions:v1";
@@ -8,7 +8,7 @@ export interface PendingTaskIntent {
   title: string;
   requirement: string;
   constraints: string | null;
-  executionMode: "offline_mock_fixture";
+  executionMode: TaskExecutionMode;
   budgets: {
     maxStageMs: number;
     maxTaskMs: number;
@@ -58,7 +58,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isIntent(value: unknown): value is PendingTaskIntent {
   if (!isRecord(value) || typeof value["projectId"] !== "string" || typeof value["title"] !== "string" ||
       typeof value["requirement"] !== "string" || (value["constraints"] !== null && typeof value["constraints"] !== "string") ||
-      value["executionMode"] !== "offline_mock_fixture" || !isRecord(value["budgets"]) || !isRecord(value["overrides"])) return false;
+      (value["executionMode"] !== "offline_mock_fixture" && value["executionMode"] !== "isolated_project_practice") || !isRecord(value["budgets"]) || !isRecord(value["overrides"])) return false;
   const budgets = value["budgets"];
   return ["maxStageMs", "maxTaskMs", "maxReworkRounds", "maxRoleStarts", "maxSafeRetries"]
     .every((key) => typeof budgets[key] === "number" && Number.isSafeInteger(budgets[key]));

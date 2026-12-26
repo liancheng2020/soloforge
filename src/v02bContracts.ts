@@ -185,6 +185,8 @@ export function validateV02BSealedTestPlanContent(
     readonly baselineRef?: string | null;
     readonly expectedPlanVersion?: string | null;
     readonly expectedCriteriaIds?: readonly string[];
+    readonly expectedAllowedPaths?: readonly string[];
+    readonly expectedProtectedPaths?: readonly string[];
   },
 ): V02BCheckResult & { readonly plan?: V02BSealedTestPlan } {
   if (parsed["schemaVersion"] !== "v02b-test-plan.1") {
@@ -217,11 +219,13 @@ export function validateV02BSealedTestPlanContent(
   ) {
     return fail("evidence_version_mismatch", "Sealed test plan verificationPlanVersion does not match the submitted plan version.");
   }
-  if (!stringArrayEqual(parsed["allowedPaths"], DELIVERY_FIXTURE_ALLOWED_PATHS)) {
-    return fail("candidate_evidence_mismatch", "Sealed test plan allowedPaths are not the fixed delivery fixture allowlist.");
+  const allowedPaths = expected.expectedAllowedPaths ?? DELIVERY_FIXTURE_ALLOWED_PATHS;
+  const protectedPaths = expected.expectedProtectedPaths ?? DELIVERY_FIXTURE_PROTECTED_PATHS;
+  if (!stringArrayEqual(parsed["allowedPaths"], allowedPaths)) {
+    return fail("candidate_evidence_mismatch", "Sealed test plan allowedPaths do not match the frozen task allowlist.");
   }
-  if (!stringArrayEqual(parsed["protectedPaths"], DELIVERY_FIXTURE_PROTECTED_PATHS)) {
-    return fail("candidate_evidence_mismatch", "Sealed test plan protectedPaths are not the fixed delivery fixture protected set.");
+  if (!stringArrayEqual(parsed["protectedPaths"], protectedPaths)) {
+    return fail("candidate_evidence_mismatch", "Sealed test plan protectedPaths do not match the frozen task protected set.");
   }
   const casesScriptPath = parsed["casesScriptPath"];
   if (
@@ -841,6 +845,8 @@ export function validateV02BDesignReportContent(
     readonly requirementSummary: string;
     readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
     readonly sourceDesignId: string;
+    readonly expectedAllowedPaths?: readonly string[];
+    readonly expectedProtectedPaths?: readonly string[];
   },
 ): V02BCheckResult {
   if (parsed["schemaVersion"] !== "v02b-design-report.1") {
@@ -849,6 +855,8 @@ export function validateV02BDesignReportContent(
   if (!matchesRoleSource(parsed, expected.sourceMode) || parsed["role"] !== "designer") {
     return fail("candidate_evidence_mismatch", "V02-B design report source markers are invalid.");
   }
+  const allowedPaths = expected.expectedAllowedPaths ?? DELIVERY_FIXTURE_ALLOWED_PATHS;
+  const protectedPaths = expected.expectedProtectedPaths ?? DELIVERY_FIXTURE_PROTECTED_PATHS;
   if (
     !nonEmptyString(parsed["designerSessionId"]) ||
     parsed["designId"] !== expected.sourceDesignId ||
@@ -859,11 +867,11 @@ export function validateV02BDesignReportContent(
     parsed["baselineRef"] !== expected.baselineRef ||
     parsed["rawRequirement"] !== expected.rawRequirement ||
     parsed["requirementSummary"] !== expected.requirementSummary ||
-    !stringArrayEqual(parsed["allowedPaths"], DELIVERY_FIXTURE_ALLOWED_PATHS) ||
-    !stringArrayEqual(parsed["protectedPaths"], DELIVERY_FIXTURE_PROTECTED_PATHS) ||
+    !stringArrayEqual(parsed["allowedPaths"], allowedPaths) ||
+    !stringArrayEqual(parsed["protectedPaths"], protectedPaths) ||
     !isIsoTimestamp(parsed["createdAt"])
   ) {
-    return fail("candidate_evidence_mismatch", "V02-B design report does not match the frozen fixed-fixture requirement.");
+    return fail("candidate_evidence_mismatch", "V02-B design report does not match the frozen task requirement.");
   }
   const rawCriteria = parsed["acceptanceCriteria"];
   if (!Array.isArray(rawCriteria) || rawCriteria.length !== expected.acceptanceCriteria.length) {

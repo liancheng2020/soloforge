@@ -39,6 +39,7 @@ import {
   validateV02BVerificationReportContent,
   type V02BIndependenceFacts,
 } from "./v02bContracts.js";
+import { resolveTaskPathPolicy } from "./pathPolicy.js";
 import type { V02BReviewReport } from "./v02bRunner.js";
 import type { V02BMinimalFailureHandoff, V02BSealedTestPlan, V02BVerificationReport } from "./v02bVerifier.js";
 import {
@@ -1735,6 +1736,7 @@ export class V02COrchestrator {
       );
       const parsedDesign = readJsonRecordSync(this.evidenceBaseDir, input.evidence.filePath);
       if (!parsedDesign.ok) throw new Error(`Completion rejected: ${parsedDesign.reason}`);
+      const pathPolicy = resolveTaskPathPolicy(context.task);
       const designCheck = validateV02BDesignReportContent(parsedDesign.record, {
         sourceMode: context.task.configSnapshot["sourceMode"],
         taskId: context.task.taskId,
@@ -1746,6 +1748,8 @@ export class V02COrchestrator {
         requirementSummary: input.frozenRequirementSummary,
         acceptanceCriteria: input.acceptanceCriteria,
         sourceDesignId: input.sourceDesignId,
+        expectedAllowedPaths: pathPolicy.allowedPaths,
+        expectedProtectedPaths: pathPolicy.protectedPaths,
       });
       if (!designCheck.ok) {
         throw new Error(`Completion rejected: design report content is invalid: ${designCheck.reason}`);
@@ -1828,6 +1832,7 @@ export class V02COrchestrator {
       this.verifyCompletionFileOrThrow(input.casesRelPath, input.casesSha256, "independent cases");
       const parsedPlan = readJsonRecordSync(this.evidenceBaseDir, input.planRelPath);
       if (!parsedPlan.ok) throw new Error(`Completion rejected: ${parsedPlan.reason}`);
+      const pathPolicy = resolveTaskPathPolicy(task);
       const planCheck = validateV02BSealedTestPlanContent(parsedPlan.record, {
         sourceMode: task.configSnapshot["sourceMode"],
         taskId: task.taskId,
@@ -1836,6 +1841,8 @@ export class V02COrchestrator {
         baselineRef: task.baselineRef,
         expectedPlanVersion: input.plan.verificationPlanVersion,
         expectedCriteriaIds: requirement.acceptanceCriteria.map((item) => item.id.trim()),
+        expectedAllowedPaths: pathPolicy.allowedPaths,
+        expectedProtectedPaths: pathPolicy.protectedPaths,
       });
       if (!planCheck.ok || planCheck.plan === undefined) {
         throw new Error(`Completion rejected: ${planCheck.ok ? "sealed test plan is missing after validation" : planCheck.reason}`);
@@ -1881,6 +1888,8 @@ export class V02COrchestrator {
           taskId: task.taskId,
           requirementVersion: input.node.requirementVersion,
           expectedPlanVersion: previous.verificationPlanVersion,
+          expectedAllowedPaths: pathPolicy.allowedPaths,
+          expectedProtectedPaths: pathPolicy.protectedPaths,
         });
         if (!oldPlanValidation.ok || oldPlanValidation.plan === undefined) {
           throw new Error(`Previous sealed plan is invalid: ${oldPlanValidation.ok ? "missing plan" : oldPlanValidation.reason}`);
@@ -2388,7 +2397,21 @@ export class V02COrchestrator {
         }
       }
       if (report.passed) {
-        const hardChecks = inspectV02CHardChecks({ candidate: storedCandidate, diffText: actualDiff, verifierReport: report });
+        const pathPolicy = resolveTaskPathPolicy(this.store.getTask(node.taskId));
+        const hardChecks = inspectV02CHardChecks({
+          candidate: storedCandidate,
+          diffText: actualDiff,
+          verifierReport: report,
+          allowedPaths: pathPolicy.allowedPaths,
+          forbiddenPaths: pathPolicy.forbiddenPaths,
+          protectedPaths: pathPolicy.protectedPaths,
+          effectiveAllowedPaths: pathPolicy.effectiveAllowedPaths,
+          effectiveForbiddenPaths: pathPolicy.effectiveForbiddenPaths,
+          hasAllowlistConstraint: pathPolicy.hasAllowlistConstraint,
+          constraintError: pathPolicy.constraintError,
+          constraints: pathPolicy.constraints,
+          isIsolatedProject: pathPolicy.isIsolatedProject,
+        });
         const failedChecks = hardChecks.filter((check) => !check.passed);
         if (failedChecks.length > 0) {
           if (canTransitionCandidate(candidate.status, "rejected")) {
@@ -3104,6 +3127,7 @@ export class V02COrchestrator {
     }
     const parsedDesign = readJsonRecordSync(this.evidenceBaseDir, designEv.filePath);
     if (!parsedDesign.ok) return deny("candidate_evidence_mismatch", parsedDesign.reason);
+    const pathPolicy = resolveTaskPathPolicy(task);
     const designCheck = validateV02BDesignReportContent(parsedDesign.record, {
       sourceMode: task.configSnapshot["sourceMode"],
       taskId,
@@ -3113,6 +3137,8 @@ export class V02COrchestrator {
       requirementSummary: frozenReq.frozenRequirementSummary ?? "",
       acceptanceCriteria: frozenReq.acceptanceCriteria,
       sourceDesignId: frozenReq.sourceDesignId,
+      expectedAllowedPaths: pathPolicy.allowedPaths,
+      expectedProtectedPaths: pathPolicy.protectedPaths,
     });
     if (!designCheck.ok) {
       return deny(designCheck.failureCode, `Design report validation failed: ${designCheck.reason}`);
@@ -3185,7 +3211,20 @@ export class V02COrchestrator {
     if (sha256(diffText) !== candidate.diffSha256) {
       return deny("candidate_digest_mismatch", "Candidate diff content does not match its sealed SHA-256.");
     }
-    const hardChecks = inspectV02CHardChecks({ candidate, diffText, verifierReport: verificationCheck.report });
+    const hardChecks = inspectV02CHardChecks({
+      candidate,
+      diffText,
+      verifierReport: verificationCheck.report,
+      allowedPaths: pathPolicy.allowedPaths,
+      forbiddenPaths: pathPolicy.forbiddenPaths,
+      protectedPaths: pathPolicy.protectedPaths,
+      effectiveAllowedPaths: pathPolicy.effectiveAllowedPaths,
+      effectiveForbiddenPaths: pathPolicy.effectiveForbiddenPaths,
+      hasAllowlistConstraint: pathPolicy.hasAllowlistConstraint,
+      constraintError: pathPolicy.constraintError,
+      constraints: pathPolicy.constraints,
+      isIsolatedProject: pathPolicy.isIsolatedProject,
+    });
     if (!hardChecks.every((check) => check.passed)) {
       return deny("hard_check_violation", hardChecks.filter((check) => !check.passed).map((check) => `${check.id}: ${check.reason}`).join(" "));
     }
@@ -3397,7 +3436,21 @@ export class V02COrchestrator {
     } catch {
       return [];
     }
-    return inspectV02CHardChecks({ candidate, diffText, verifierReport: checked.report });
+    const pathPolicy = resolveTaskPathPolicy(task);
+    return inspectV02CHardChecks({
+      candidate,
+      diffText,
+      verifierReport: checked.report,
+      allowedPaths: pathPolicy.allowedPaths,
+      forbiddenPaths: pathPolicy.forbiddenPaths,
+      protectedPaths: pathPolicy.protectedPaths,
+      effectiveAllowedPaths: pathPolicy.effectiveAllowedPaths,
+      effectiveForbiddenPaths: pathPolicy.effectiveForbiddenPaths,
+      hasAllowlistConstraint: pathPolicy.hasAllowlistConstraint,
+      constraintError: pathPolicy.constraintError,
+      constraints: pathPolicy.constraints,
+      isIsolatedProject: pathPolicy.isIsolatedProject,
+    });
   }
 
   markNeedsInspection(taskId: string, reason: string, failureCode: string): TaskRecord {

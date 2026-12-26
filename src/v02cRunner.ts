@@ -98,6 +98,18 @@ import {
   computeWorkspaceDiff,
   computeWorkspaceSnapshotDigest,
 } from "./workspaceDiff.js";
+import {
+  deriveIsolatedCommitMessage,
+  generateIsolatedPracticeTestPlan,
+  parseIsolatedProjectConfig,
+  readRegisteredProjectFromDb,
+  reviewIsolatedPracticeCandidate,
+  runIsolatedPracticeDesign,
+  runIsolatedPracticeDevelop,
+  runIsolatedPracticeVerification,
+  verifyIsolatedSourceRepository,
+  type V03CIsolatedProjectConfig,
+} from "./v03cIsolatedPractice.js";
 
 class V02CRunCancelled extends Error {}
 
@@ -382,6 +394,7 @@ async function runVerificationForScenario(params: {
   readonly verifierCancellationFault: V02CFaults["verifierCancellationFault"] | null;
   readonly onUnconfirmedExit: (reason: string) => void;
   readonly tempWorkspaceParent?: string;
+  readonly isolatedProjectConfig?: V03CIsolatedProjectConfig | null;
 }): Promise<PreparedReport> {
   const verifyId = makeId(`verify-v02c-r${String(params.node.round)}`, Date.now());
   const injected = params.transientFailureKind !== null;
@@ -447,6 +460,26 @@ async function runVerificationForScenario(params: {
     const text = `${JSON.stringify(report, null, 2)}\n`;
     await writeFile(path.join(params.evidenceDir, reportRelPath), text, "utf8");
     return { report, reportRelPath, reportSha256: sha256(text) };
+  }
+  if (params.isolatedProjectConfig !== undefined && params.isolatedProjectConfig !== null && !injected) {
+    return await runIsolatedPracticeVerification({
+      config: params.isolatedProjectConfig,
+      verifyId,
+      taskId: params.taskId,
+      candidate: params.candidate,
+      evidenceBaseDir: params.evidenceDir,
+      testPlanRelPath: params.planArtifacts.planEvidence.filePath,
+      expectedPlanSha256: params.planArtifacts.planEvidence.contentSha256,
+      nodeId: params.node.nodeId,
+      attemptId: params.attempt.attemptId,
+      expectedPlanVersion: params.planArtifacts.plan.verificationPlanVersion,
+      expectedRequirementDigest: params.requirementDigest,
+      expectedCriteriaIds: params.criteriaIds,
+      tempWorkspaceParent: params.tempWorkspaceParent ?? os.tmpdir(),
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+      onUnconfirmedExit: params.onUnconfirmedExit,
+    });
   }
   const result = await runV02BProgrammaticVerification({
     verifyId,
@@ -555,6 +588,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       : (options.independencePolicy ?? "independent_session");
   let effectiveScenario: V02CScenario = options.scenario ?? "normal";
   let effectiveFaults: V02CFaults = options.faults ?? {};
+  let isolatedProjectConfig: V03CIsolatedProjectConfig | null = null;
   if (options.external) effectiveIndependencePolicy = options.independencePolicy ?? "strict_cross_model";
   let runtime: Awaited<ReturnType<typeof prepareRoles>> | undefined;
   let workspaceLeaseToken: string | null = options.preAcquiredWorkspaceLeaseToken ?? null;
@@ -924,6 +958,12 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         });
       if (existing.configSnapshot["v03b1"] !== undefined && !matchesWorkbenchExecutionProfile(store, existing)) {
         return await resumeConfigConflict("Workbench execution profile no longer matches the frozen task creation record.");
+      }
+      if (existing.configSnapshot["v03cPractice"] !== undefined) {
+        isolatedProjectConfig = parseIsolatedProjectConfig(existing.configSnapshot);
+        if (isolatedProjectConfig === null || existing.baselineRef !== isolatedProjectConfig.headSha) {
+          return await resumeConfigConflict("Persisted isolated project practice binding is malformed or baselineRef mismatches headSha.");
+        }
       }
       const shouldCheckEvidenceDir =
         options.evidenceBaseDirExplicit === true ||
@@ -1296,6 +1336,22 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             failureCode: "temp_workspace_environment_changed",
             stopReason: reason,
             orchestratorDecision: "Temporary workspace environment changed; blocked before any role or verifier dispatch.",
+            writeReport: true,
+            preserveTaskReportPointer: true,
+          });
+        }
+      }
+      if (isolatedProjectConfig !== null) {
+        const registeredProject = readRegisteredProjectFromDb(stateDbPath, isolatedProjectConfig.projectId);
+        const repoCheck = await verifyIsolatedSourceRepository(isolatedProjectConfig, executionAbort.signal, registeredProject);
+        if (!repoCheck.ok) {
+          orchestrator.markStopped(activeTaskId, "blocked", repoCheck.reason, repoCheck.failureCode);
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: repoCheck.failureCode,
+            stopReason: repoCheck.reason,
+            orchestratorDecision: "Isolated project registration, permissions, repository identity, branch, or baseline HEAD drifted; blocked before any role or verifier dispatch.",
             writeReport: true,
             preserveTaskReportPointer: true,
           });
@@ -1694,6 +1750,22 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           justBeforeDispatch?.statusReason ?? "Cancellation requested immediately before role dispatch.",
         );
       }
+      if (isolatedProjectConfig !== null) {
+        const liveProject = readRegisteredProjectFromDb(stateDbPath, isolatedProjectConfig.projectId);
+        const liveRepoCheck = await verifyIsolatedSourceRepository(isolatedProjectConfig, executionAbort.signal, liveProject);
+        if (!liveRepoCheck.ok) {
+          orchestrator.markStopped(activeTaskId, "blocked", liveRepoCheck.reason, liveRepoCheck.failureCode);
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: liveRepoCheck.failureCode,
+            stopReason: liveRepoCheck.reason,
+            orchestratorDecision: `Live isolated project check failed before dispatching ${readyNode.nodeKey}; blocked while preserving historical evidence.`,
+            writeReport: true,
+            preserveTaskReportPointer: true,
+          });
+        }
+      }
 
       const startRes = orchestrator.startAttempt({
         taskId: activeTaskId,
@@ -1763,6 +1835,70 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         if (node.nodeType === "design") {
           const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
           if (!req) throw new Error("Requirement version missing for design.");
+          if (isolatedProjectConfig !== null) {
+            const preTimeoutIso = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
+            if (preTimeoutIso !== null) return preTimeoutIso;
+            const isoDesign = await runIsolatedPracticeDesign({
+              config: isolatedProjectConfig,
+              requirement: req,
+              decisions: store.listV02CDecisions(activeTaskId),
+              tempWorkspaceParent: effectiveTempWorkspaceParent ?? os.tmpdir(),
+              signal: executionAbort.signal,
+            });
+            if (isoDesign.kind === "unsupported") {
+              assertNotCancelled("isolated design rejection");
+              const elapsed = Math.max(0, clock.now() - startedClockMs);
+              orchestrator.abortAttempt({
+                taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
+                outcome: "blocked", failureCode: "design_not_ready", errorSummary: isoDesign.reason, resultSummary: isoDesign.reason, exitConfirmed: true, artifactSealed: false, elapsedMs: elapsed,
+              });
+              orchestrator.markStopped(activeTaskId, "blocked", isoDesign.reason, "design_not_ready");
+              return await finalizeReport({
+                status: "blocked", deliveryEligible: false, failureCode: "design_not_ready", stopReason: isoDesign.reason, orchestratorDecision: isoDesign.reason, writeReport: true,
+              });
+            }
+            if (isoDesign.kind === "needs_decision") {
+              assertNotCancelled("isolated requirement ambiguity persistence");
+              orchestrator.abortAttempt({
+                taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
+                outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: isoDesign.question, resultSummary: isoDesign.description, exitConfirmed: true, artifactSealed: false, elapsedMs: Math.max(0, clock.now() - startedClockMs),
+              });
+              const decision = orchestrator.requestDecision({
+                taskId: activeTaskId,
+                issueKey: `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`,
+                nodeId: node.nodeId,
+                attemptId: attempt.attemptId,
+                requirementVersion: taskBefore.currentRequirementVersion,
+                question: isoDesign.question,
+                description: isoDesign.description,
+                options: isoDesign.options,
+                recommendedOption: isoDesign.recommendedOption,
+                evidenceRefs: [...isoDesign.evidenceRefs, node.nodeId],
+              });
+              if (!decision.ok || decision.decision === null) throw new Error(decision.reason);
+              stagesExecuted += 1;
+              return await finalizeReport({
+                status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "requirement_ambiguity_waiting_for_human", orchestratorDecision: `Local decision ${decision.decision.decisionId} persisted for ${isoDesign.entryFile}; task paused before developer dispatch with zero model polling.`, writeReport: true,
+              });
+            }
+            const designId = makeId("v02c-design", clock.now());
+            const dirAbs = path.join(reportEvidenceBaseDir, designId);
+            await mkdir(dirAbs, { recursive: true });
+            const reportRel = toRelativeEvidencePath(designId, "report.json");
+            const designReport: V02BDesignReport = {
+              schemaVersion: "v02b-design-report.1", ...source, role: "designer", designerSessionId: makeId("sess-designer-v03c", clock.now()), designId, taskId: activeTaskId, requirementVersion: node.requirementVersion, createdAt: new Date(clock.now()).toISOString(), status: "passed", designReadiness: "ready", baselineRef: taskBefore.baselineRef, rawRequirement: req.rawRequirement, requirementSummary: isoDesign.summary, acceptanceCriteria: isoDesign.criteria, allowedPaths: isolatedProjectConfig.allowedPaths, protectedPaths: isolatedProjectConfig.protectedPaths, isolationProof: { readOnly: true, modifiedBusinessCode: false },
+            };
+            const designJson = `${JSON.stringify(designReport, null, 2)}\n`;
+            await writeFile(path.join(dirAbs, "report.json"), designJson, "utf8");
+            const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+            if (settled.timedOut) return settled.result;
+            assertNotCancelled("isolated design completion commit");
+            orchestrator.commitDesign({
+              node, attempt, elapsedMs: settled.elapsedMs, frozenRequirementSummary: isoDesign.summary, acceptanceCriteria: isoDesign.criteria, sourceDesignId: designId,
+              evidence: { evidenceType: "design_report", filePath: reportRel, contentSha256: sha256(designJson), requirementVersion: node.requirementVersion, summary: { designId, criteriaCount: isoDesign.criteria.length, requirementVersion: node.requirementVersion, entryFile: isoDesign.entryFile } },
+              resultSummary: `Designer froze isolated-project requirement v${String(node.requirementVersion)} (${isoDesign.entryFile}) with ${String(isoDesign.criteria.length)} acceptance criteria.`,
+            });
+          } else {
           const design = runtime ? await runRole({ requirement: req.rawRequirement, mandatory: V02B_FROZEN_ACCEPTANCE_CRITERIA }) : null;
           const triggerAmbiguity = design?.data["ambiguous"] === true || (taskBefore.currentRequirementVersion === 1) && (
             effectiveScenario === "human_ambiguity" ||
@@ -1821,6 +1957,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             evidence: { evidenceType: "design_report", filePath: reportRel, contentSha256: sha256(designJson), requirementVersion: node.requirementVersion, summary: { designId, criteriaCount: criteria.length, requirementVersion: node.requirementVersion } },
             resultSummary: `Designer froze requirement v${String(node.requirementVersion)} with ${String(criteria.length)} acceptance criteria.`,
           });
+          }
         } else if (node.nodeType === "test_plan") {
           const preTimeout = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
           if (preTimeout !== null) return preTimeout;
@@ -1840,15 +1977,30 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             prior: previous?.plan.scenarios ?? [], revision, changeReason,
           }) : null;
           const testerSessionId = tested?.participant.runId ?? makeId("sess-tester-v02c", clock.now());
-          const sealed = await generateSealedIndependentTestPlan({
-            taskId: activeTaskId, requirement: req, baselineRef: taskBefore.baselineRef, evidenceBaseDir: reportEvidenceBaseDir, planDirName: makeId("testplan-v02c", clock.now()), testerSessionId,
-            ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
-            planRevision: revision, changeReason, supplementalCases,
-            ...(runtime && tested ? {
-              sourceMode: runtime.mode, scenarios: parseCases(tested.data, previous?.plan.scenarios ?? []),
-              preservedCaseIds: previous?.plan.expectedCases.map(item => item.caseId) ?? [],
-            } : {}),
-          });
+          const sealed = isolatedProjectConfig !== null
+            ? await generateIsolatedPracticeTestPlan({
+                config: isolatedProjectConfig,
+                taskId: activeTaskId,
+                requirement: req,
+                decisions: store.listV02CDecisions(activeTaskId),
+                evidenceBaseDir: reportEvidenceBaseDir,
+                planDirName: makeId("testplan-v03c", clock.now()),
+                testerSessionId,
+                planRevision: revision,
+                ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
+                changeReason,
+                tempWorkspaceParent: effectiveTempWorkspaceParent ?? os.tmpdir(),
+                signal: executionAbort.signal,
+              })
+            : await generateSealedIndependentTestPlan({
+                taskId: activeTaskId, requirement: req, baselineRef: taskBefore.baselineRef, evidenceBaseDir: reportEvidenceBaseDir, planDirName: makeId("testplan-v02c", clock.now()), testerSessionId,
+                ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
+                planRevision: revision, changeReason, supplementalCases,
+                ...(runtime && tested ? {
+                  sourceMode: runtime.mode, scenarios: parseCases(tested.data, previous?.plan.scenarios ?? []),
+                  preservedCaseIds: previous?.plan.expectedCases.map(item => item.caseId) ?? [],
+                } : {}),
+              });
           const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
           if (settled.timedOut) return settled.result;
           assertNotCancelled("test plan completion commit");
@@ -1867,8 +2019,55 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const developerSessionId = runtime ? attempt.attemptId : makeId(`sess-dev-v02c-r${String(node.round)}`, clock.now());
           const devDirAbs = path.join(reportEvidenceBaseDir, devRunId);
           await mkdir(devDirAbs, { recursive: true });
-          const fixture = await createDeliveryRecordsFixture(effectiveTempWorkspaceParent);
           let diffText = ""; let diffSha256 = ""; let snapshotSha256 = ""; let candidateDigest = ""; let changedFiles: readonly string[] = []; let unauthorizedPaths: readonly string[] = []; let symlinkViolations: readonly string[] = [];
+          if (isolatedProjectConfig !== null) {
+            const remainingForReplay =
+              plannedMs !== null
+                ? effectiveTimeoutMs
+                : Math.max(
+                    1,
+                    Math.min(
+                      effectiveTimeoutMs,
+                      availableMs - Math.max(0, clock.now() - startedClockMs),
+                    ),
+                  );
+            const isoDev = await runIsolatedPracticeDevelop({
+              config: isolatedProjectConfig,
+              requirement: req,
+              decisions: store.listV02CDecisions(activeTaskId),
+              round: node.round,
+              devRunId,
+              handoff,
+              tempWorkspaceParent: effectiveTempWorkspaceParent ?? os.tmpdir(),
+              timeoutMs: remainingForReplay,
+              signal: executionAbort.signal,
+            });
+            diffText = isoDev.diffText;
+            diffSha256 = isoDev.diffSha256;
+            snapshotSha256 = isoDev.snapshotSha256;
+            candidateDigest = isoDev.candidateDigest;
+            changedFiles = isoDev.changedFiles;
+            unauthorizedPaths = isoDev.unauthorizedPaths;
+            symlinkViolations = isoDev.symlinkViolations;
+            if (isoDev.replayError !== undefined) {
+              const replay = isoDev.replayError;
+              if (!replay.exitConfirmed) {
+                const elapsedUnconfirmed = Math.max(0, clock.now() - startedClockMs);
+                unconfirmedExitOccurred = true;
+                orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: "unconfirmed_exit", failureCode: "exit_unconfirmed", errorSummary: replay.reason, resultSummary: replay.reason, exitConfirmed: false, artifactSealed: false, elapsedMs: elapsedUnconfirmed });
+                return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "exit_unconfirmed", stopReason: replay.reason, orchestratorDecision: `Isolated developer clean replay exit could not be confirmed: ${replay.reason}`, writeReport: true });
+              }
+              if (replay.cancelled || executionAbort.signal.aborted) {
+                throw new V02CRunCancelled(`Isolated developer sealing was cancelled during clean replay: ${replay.reason}`);
+              }
+              const settledFailure = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs, boundaryCountsAsTimeout: true });
+              if (settledFailure.timedOut) return settledFailure.result;
+              orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: "failed", failureCode: "clean_replay_failed", errorSummary: replay.reason, resultSummary: replay.reason, exitConfirmed: true, artifactSealed: false, elapsedMs: settledFailure.elapsedMs });
+              orchestrator.markStopped(activeTaskId, "failed", replay.reason, "clean_replay_failed");
+              return await finalizeReport({ status: "failed", deliveryEligible: false, failureCode: "clean_replay_failed", stopReason: replay.reason, orchestratorDecision: `Isolated developer clean replay failed during sealing: ${replay.reason}`, writeReport: true });
+            }
+          } else {
+          const fixture = await createDeliveryRecordsFixture(effectiveTempWorkspaceParent);
           try {
             const beforeSnapshot = await captureWorkspaceSnapshot(fixture.rootDir);
             if (runtime) {
@@ -1961,6 +2160,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           } finally {
             if (!unconfirmedExitOccurred) await cleanupDeliveryRecordsFixture(fixture.rootDir).catch(() => {});
           }
+          }
           const diffRelPath = toRelativeEvidencePath(devRunId, "candidate.diff");
           const reportRelPath = toRelativeEvidencePath(devRunId, "report.json");
           await writeFile(path.join(devDirAbs, "candidate.diff"), diffText, "utf8");
@@ -2002,6 +2202,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             taskId: activeTaskId, candidate, evidenceDir: reportEvidenceBaseDir, node, attempt, planArtifacts, requirementDigest: req.requirementDigest, baselineRef: taskBefore.baselineRef, criteriaIds: req.acceptanceCriteria.map((item) => item.id.trim()), timeoutMs: remaining, signal: executionAbort.signal, transientFailureKind: injected ? (effectiveFaults.environmentFailureKind ?? "environment_error") : null,
             verifierCancellationFault: effectiveFaults.verifierCancellationFault ?? null,
             ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceParent: effectiveTempWorkspaceParent } : {}),
+            ...(isolatedProjectConfig !== null ? { isolatedProjectConfig } : {}),
             onUnconfirmedExit: (reason) => {
               pendingUnconfirmedVerifierReason = reason;
               unconfirmedExitOccurred = true;
@@ -2088,9 +2289,10 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             ? participantHistory(store, activeTaskId).find(p => p.runId === candidate.attemptId && p.role === "developer")
             : buildMockParticipantSummary("developer", devReport.developerSessionId);
           if (!devParticipant || devParticipant.runId !== devReport.developerSessionId) throw new Error("Developer identity mismatch.");
+          const boundCandidateDiff = await readBound(candidate.diffPath, candidate.diffSha256);
           const reviewed = runtime ? await runRole({
             requirement: req.rawRequirement, criteria: req.acceptanceCriteria, summary: req.frozenRequirementSummary,
-            diff: await readBound(candidate.diffPath, candidate.diffSha256),
+            diff: boundCandidateDiff,
             candidateDigest: candidate.candidateDigest, cases: verReport.cases,
           }) : null;
           const judgement = reviewed ? parseReview(reviewed.data) : null;
@@ -2104,6 +2306,20 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const triggerSupplement = planRevision === 1 && (
             effectiveScenario === "supplement_defect" || effectiveScenario === "supplement_correct"
           );
+          const isoReviewAudit = isolatedProjectConfig !== null
+            ? reviewIsolatedPracticeCandidate({
+                config: isolatedProjectConfig,
+                requirement: req,
+                decisions: store.listV02CDecisions(activeTaskId),
+                candidate,
+                diffText: boundCandidateDiff,
+                verificationReport: verReport,
+                verificationPlanVersion: planArtifacts.plan.verificationPlanVersion,
+                hardChecks: orchestrator.getHardChecksForCandidate(activeTaskId, candidate.candidateId),
+                reviewerSessionId,
+                independencePolicy: effectiveIndependencePolicy,
+              })
+            : null;
           const disposition:
             | "approve"
             | "insufficient_evidence"
@@ -2115,26 +2331,32 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               ? "independence_blocked"
               : triggerSupplement
                 ? "insufficient_evidence"
-                : judgement?.verdict ?? "approve";
+                : isoReviewAudit !== null
+                  ? isoReviewAudit.disposition
+                  : judgement?.verdict ?? "approve";
           const verCases = new Map(verReport.cases.map((item) => [item.criterionId, item]));
-          const criteriaResults = judgement?.results ?? req.acceptanceCriteria.map((ac) => {
-            const id = ac.id.trim(); const vc = verCases.get(id);
-            if (disposition === "insufficient_evidence" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Reviewer requires supplemental evidence for setFilter(null) clearing and persisted-state isolation." };
-            if (disposition === "requirement_ambiguous" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves legacy cached-state precedence ambiguous; local human adjudication required." };
-            if (vc === undefined || !verReport.passed || !vc.passed) return { id, status: "insufficient_evidence" as const, evidence: `No passing programmatic evidence for ${id}.` };
-            return { id, status: "pass" as const, evidence: `Verified diff ${candidate.diffPath} and programmatic case ${vc.caseId} under plan ${planArtifacts.plan.verificationPlanVersion}: ${vc.actual}` };
-          });
+          const criteriaResults = isoReviewAudit !== null
+            ? isoReviewAudit.criteriaResults
+            : judgement?.results ?? req.acceptanceCriteria.map((ac) => {
+                const id = ac.id.trim(); const vc = verCases.get(id);
+                if (disposition === "insufficient_evidence" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Reviewer requires supplemental evidence for setFilter(null) clearing and persisted-state isolation." };
+                if (disposition === "requirement_ambiguous" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves legacy cached-state precedence ambiguous; local human adjudication required." };
+                if (vc === undefined || !verReport.passed || !vc.passed) return { id, status: "insufficient_evidence" as const, evidence: `No passing programmatic evidence for ${id}.` };
+                return { id, status: "pass" as const, evidence: `Verified diff ${candidate.diffPath} and programmatic case ${vc.caseId} under plan ${planArtifacts.plan.verificationPlanVersion}: ${vc.actual}` };
+              });
           const deliveryEligible = disposition === "approve" && independence.passed && verReport.passed && criteriaResults.every((item) => item.status === "pass");
           const reviewStatus = disposition === "approve" && deliveryEligible ? "passed" : "blocked";
           const reviewVerdict = disposition === "approve" ? "approve" : disposition === "implementation_defect" ? "request_changes" : "blocked";
           const reviewFailureCode = disposition === "approve" ? null : disposition === "requirement_ambiguous" ? "design_needs_clarification" : disposition === "independence_blocked" ? (independence.failureCode ?? "cross_model_unverified") : "review_changes_requested";
-          const reviewSummary = judgement && independence.passed ? judgement.summary : disposition === "approve" ? `Fresh-session Reviewer (${reviewerSessionId}) approved candidate ${candidate.candidateId} under plan ${planArtifacts.plan.verificationPlanVersion} (${effectiveIndependencePolicy}).` : disposition === "insufficient_evidence" ? `Reviewer (${reviewerSessionId}) requests supplemental evidence for AC-3; candidate remains unchanged for Tester follow-up.` : disposition === "requirement_ambiguous" ? `Reviewer (${reviewerSessionId}) found AC-3 requirement ambiguity requiring local human adjudication.` : disposition === "independence_blocked" ? `Independent review blocked by policy ${effectiveIndependencePolicy}: ${independence.reason}` : reviewFailureCode ?? "Reviewer requested changes.";
+          const reviewSummary = isoReviewAudit !== null && independence.passed
+            ? isoReviewAudit.summary
+            : judgement && independence.passed ? judgement.summary : disposition === "approve" ? `Fresh-session Reviewer (${reviewerSessionId}) approved candidate ${candidate.candidateId} under plan ${planArtifacts.plan.verificationPlanVersion} (${effectiveIndependencePolicy}).` : disposition === "insufficient_evidence" ? `Reviewer (${reviewerSessionId}) requests supplemental evidence for AC-3; candidate remains unchanged for Tester follow-up.` : disposition === "requirement_ambiguous" ? `Reviewer (${reviewerSessionId}) found AC-3 requirement ambiguity requiring local human adjudication.` : disposition === "independence_blocked" ? `Independent review blocked by policy ${effectiveIndependencePolicy}: ${independence.reason}` : reviewFailureCode ?? "Reviewer requested changes.";
           const reviewId = makeId(`review-v02c-r${String(candidate.round)}`, clock.now());
           const rel = toRelativeEvidencePath(reviewId, "report.json");
           const dir = path.join(reportEvidenceBaseDir, reviewId);
           await mkdir(dir, { recursive: true });
           const reviewReport: V02BReviewReport = {
-            schemaVersion: "v02b-review-report.1", ...source, role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
+            schemaVersion: "v02b-review-report.1", ...source, role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, ...(isolatedProjectConfig !== null && disposition === "approve" && deliveryEligible ? { suggestedCommitMessage: deriveIsolatedCommitMessage(req.rawRequirement) } : {}), isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
           };
           const reviewJson = `${JSON.stringify(reviewReport, null, 2)}\n`;
           await writeFile(path.join(dir, "report.json"), reviewJson, "utf8");
@@ -2151,8 +2373,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
           if (settled.timedOut) return settled.result;
           assertNotCancelled("review completion commit");
+          const isoFailedIds = isoReviewAudit !== null ? isoReviewAudit.criteriaResults.filter((r) => r.status !== "pass").map((r) => r.id) : [];
           const action = orchestrator.commitReview({
-            node, attempt, elapsedMs: settled.elapsedMs, candidate, report: reviewReport, reportRelPath: rel, reportSha256: sha256(reviewJson), disposition, requestedCriteriaIds: judgement ? judgement.results.filter(r => r.status !== "pass").map(r => r.id) : ["AC-3"], reviewSessionReason: judgement?.summary ?? "reviewer_evidence_insufficient_set_filter_null",
+            node, attempt, elapsedMs: settled.elapsedMs, candidate, report: reviewReport, reportRelPath: rel, reportSha256: sha256(reviewJson), disposition, requestedCriteriaIds: isoReviewAudit !== null ? (isoFailedIds.length > 0 ? isoFailedIds : ["AC-4"]) : judgement ? judgement.results.filter(r => r.status !== "pass").map(r => r.id) : ["AC-3"], reviewSessionReason: isoReviewAudit !== null ? (isoReviewAudit.findings.join(" ; ") || isoReviewAudit.summary) : judgement?.summary ?? "reviewer_evidence_insufficient_set_filter_null",
             ...(disposition === "requirement_ambiguous" ? { decisionRequest: { issueKey: `ambiguity:req-v${String(node.requirementVersion)}:review`, question: "清除筛选后，旧本地存储中的 uncertain 是否还能恢复筛选？", description: "Reviewer 发现冻结验收单 AC-3 没有明确旧缓存恢复规则，不能由模型多数同意或人工口头批准绕过；需选择澄清后的需求版本，旧测试、审查和授权将全部失效。", options: buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: req.rawRequirement }), recommendedOption: "url_only" } } : {}),
           });
           if (action.kind === "approved") {
@@ -2168,6 +2391,14 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
                     ? executionAbort.signal.reason.message
                     : "Cancellation requested before final authorization."),
               );
+            }
+            if (isolatedProjectConfig !== null) {
+              const liveProject = readRegisteredProjectFromDb(stateDbPath, isolatedProjectConfig.projectId);
+              const liveCheck = await verifyIsolatedSourceRepository(isolatedProjectConfig, executionAbort.signal, liveProject);
+              if (!liveCheck.ok) {
+                orchestrator.markStopped(activeTaskId, "blocked", liveCheck.reason, liveCheck.failureCode);
+                return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: liveCheck.failureCode, stopReason: liveCheck.reason, orchestratorDecision: `Live isolated project check failed before delivery authorization: ${liveCheck.reason}`, writeReport: true });
+              }
             }
             const auth = orchestrator.verifyCandidateAuthorization(activeTaskId, action.candidate.candidateId);
             if (auth.authorized) {

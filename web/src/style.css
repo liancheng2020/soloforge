@@ -10,3 +10,4 @@
 .project-switch code{flex:none}
 .summary-grid{grid-template-columns:minmax(0,1.45fr) minmax(0,1fr) minmax(0,1fr)}
 .summary-grid>.panel{min-width:0}
+@media(max-width:980px){.summary-grid{grid-template-columns:minmax(0,1fr)}}

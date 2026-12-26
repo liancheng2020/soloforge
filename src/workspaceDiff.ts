@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { isPathAllowedByPolicy } from "./pathPolicy.js";
 import { executeProcess } from "./processExecutor.js";
 import { redactText } from "./redaction.js";
 import { isSafeRelativePosixPath, type WorkspaceDiffSummary } from "./types.js";
@@ -28,6 +29,9 @@ export interface PatchReplayOptions {
   readonly patchText: string;
   readonly afterSnapshot?: WorkspaceSnapshot;
   readonly trustedAllowedPaths: readonly string[];
+  readonly forbiddenPaths?: readonly string[];
+  readonly protectedPaths?: readonly string[];
+  readonly ignoreDirs?: readonly string[];
   readonly timeoutMs?: number;
   readonly killGraceMs?: number;
   readonly confirmExitTimeoutMs?: number;
@@ -80,12 +84,16 @@ function decodeSnapshotFile(rawBuffer: Buffer): { readonly text: string; readonl
   }
 }
 
-export async function captureWorkspaceSnapshot(rootDir: string): Promise<WorkspaceSnapshot> {
+export async function captureWorkspaceSnapshot(
+  rootDir: string,
+  options?: { readonly ignoreDirs?: readonly string[] },
+): Promise<WorkspaceSnapshot> {
   const rootRealPath = await realpath(rootDir);
   const files = new Map<string, string>();
   const rawFiles = new Map<string, Buffer>();
   const binaryFiles = new Set<string>();
   const symlinkViolations: string[] = [];
+  const ignoreDirSet = new Set(options?.ignoreDirs ?? []);
 
   async function walk(currentDir: string): Promise<void> {
     const entries = await readdir(currentDir);
@@ -119,6 +127,9 @@ export async function captureWorkspaceSnapshot(rootDir: string): Promise<Workspa
       }
 
       if (info.isDirectory()) {
+        if (ignoreDirSet.has(entryName)) {
+          continue;
+        }
         await walk(fullPath);
       } else if (info.isFile()) {
         const rawBuffer = await readFile(fullPath);
@@ -487,8 +498,11 @@ export function computeWorkspaceDiff(
   after: WorkspaceSnapshot,
   allowedPaths: readonly string[],
   extraSecrets?: readonly string[],
+  policyOptions?: {
+    readonly forbiddenPaths?: readonly string[];
+    readonly protectedPaths?: readonly string[];
+  },
 ): ComputedWorkspaceDiff {
-  const allowedSet = new Set(allowedPaths);
   const allPaths = new Set<string>([...before.files.keys(), ...after.files.keys()]);
   const sortedPaths = [...allPaths].sort();
 
@@ -527,10 +541,14 @@ export function computeWorkspaceDiff(
     }
   }
 
+  const pathPolicy = {
+    allowedPaths,
+    ...(policyOptions?.forbiddenPaths !== undefined ? { forbiddenPaths: policyOptions.forbiddenPaths } : {}),
+    ...(policyOptions?.protectedPaths !== undefined ? { protectedPaths: policyOptions.protectedPaths } : {}),
+  };
   for (const relPath of changedFiles) {
-    const normalized = path.posix.normalize(relPath);
-    const isTraversal = normalized.startsWith("..") || path.posix.isAbsolute(normalized);
-    if (isTraversal || !allowedSet.has(normalized)) {
+    const verdict = isPathAllowedByPolicy(relPath, pathPolicy);
+    if (!verdict.allowed) {
       unauthorizedPaths.push(relPath);
     }
   }
@@ -621,11 +639,19 @@ function parsePatchPathHeader(line: string, marker: "--- " | "+++ "): string | n
 function validateGitPatchSafety(
   patchText: string,
   trustedAllowedPaths: readonly string[],
+  policyOptions?: {
+    readonly forbiddenPaths?: readonly string[];
+    readonly protectedPaths?: readonly string[];
+  },
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
   if (patchText.trim().length === 0) {
     return { ok: false, reason: "Delivered workspace.diff is empty and cannot be replayed." };
   }
-  const allowedSet = new Set(trustedAllowedPaths);
+  const pathPolicy = {
+    allowedPaths: trustedAllowedPaths,
+    ...(policyOptions?.forbiddenPaths !== undefined ? { forbiddenPaths: policyOptions.forbiddenPaths } : {}),
+    ...(policyOptions?.protectedPaths !== undefined ? { protectedPaths: policyOptions.protectedPaths } : {}),
+  };
   const lines = patchText.replace(/\r\n/g, "\n").split("\n");
   let sawGitHeader = false;
   let inHunk = false;
@@ -637,7 +663,7 @@ function validateGitPatchSafety(
       return null;
     }
     const rel = rawPath.slice(expectedPrefix.length);
-    if (!isSafeRelativePosixPath(rel) || !allowedSet.has(rel)) {
+    if (!isSafeRelativePosixPath(rel) || !isPathAllowedByPolicy(rel, pathPolicy).allowed) {
       return null;
     }
     return rel;
@@ -767,7 +793,10 @@ export async function applyDeliveredPatchToCleanWorkspace(
   options: PatchReplayOptions,
 ): Promise<PatchReplayResult> {
   const cleanRealRoot = await realpath(options.cleanRootDir);
-  const safetyCheck = validateGitPatchSafety(options.patchText, options.trustedAllowedPaths);
+  const safetyCheck = validateGitPatchSafety(options.patchText, options.trustedAllowedPaths, {
+    ...(options.forbiddenPaths !== undefined ? { forbiddenPaths: options.forbiddenPaths } : {}),
+    ...(options.protectedPaths !== undefined ? { protectedPaths: options.protectedPaths } : {}),
+  });
   if (!safetyCheck.ok) {
     return {
       ok: false,
@@ -827,7 +856,10 @@ export async function applyDeliveredPatchToCleanWorkspace(
     };
   }
 
-  const replayedSnapshot = await captureWorkspaceSnapshot(cleanRealRoot);
+  const replayedSnapshot = await captureWorkspaceSnapshot(
+    cleanRealRoot,
+    options.ignoreDirs !== undefined ? { ignoreDirs: options.ignoreDirs } : undefined,
+  );
   if (replayedSnapshot.symlinkViolations.length > 0) {
     return {
       ok: false,

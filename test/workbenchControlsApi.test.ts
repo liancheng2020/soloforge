@@ -133,7 +133,10 @@ async function waitForStatus(
     });
     assert.equal(res.status, 200);
     const task = record(record(res.json)["task"]);
-    if (typeof task["status"] === "string" && expected.includes(task["status"])) {
+    // ready_for_delivery precedes final report sealing. Wait for the runner
+    // to finish, then assert delivery eligibility separately without retrying it.
+    const settled = record(task["recovery"])["inFlight"] === false;
+    if (settled && typeof task["status"] === "string" && expected.includes(task["status"])) {
       return task;
     }
     await new Promise((resolve) => setTimeout(resolve, 80));

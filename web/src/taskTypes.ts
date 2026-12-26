@@ -46,15 +46,20 @@ export interface TaskBudgets {
   };
 }
 
+export type TaskExecutionMode = "offline_mock_fixture" | "isolated_project_practice";
+
 export interface TaskExecutionDisclosure {
-  mode: "offline_mock_fixture";
+  mode: TaskExecutionMode;
   label: string;
-  fixtureKind: "fictional_delivery_records";
+  fixtureKind: "fictional_delivery_records" | "isolated_project_workspace";
   fixtureRequirement: string;
   touchesRegisteredRepository: false;
   startsRealCli: false;
   callsRealModel: false;
   realDeliveryAuthorized: false;
+  repositoryScriptExecutionAuthorized?: false;
+  localVerificationToolchain?: string;
+  unverifiedItems?: string[];
   description: string;
 }
 
@@ -76,9 +81,9 @@ export interface TaskBinding {
   requirement: string;
   requirementDigest: string;
   constraints: string | null;
-  executionMode: "offline_mock_fixture";
+  executionMode: TaskExecutionMode;
   fixture: {
-    kind: "fictional_delivery_records";
+    kind: "fictional_delivery_records" | "isolated_project_workspace";
     rawRequirement: string;
     baselineRef: string;
     acceptanceCriteria: { id: string; description: string; verificationMethod?: string }[];
@@ -95,9 +100,11 @@ export interface TaskBinding {
     roleMaxLaunches: Record<AgentRole, number>;
   };
   authorization: {
-    offlineFixtureExecution: true;
+    offlineFixtureExecution: boolean;
+    isolatedProjectPractice?: true;
     realExecution: false;
     registeredRepositoryModification: false;
+    repositoryScriptExecution?: false;
     realDelivery: false;
   };
 }
@@ -112,7 +119,7 @@ export interface TaskView {
   updatedAt: string;
   currentRequirementVersion: number;
   stateVersion: number;
-  executionMode: "offline_mock_fixture";
+  executionMode: TaskExecutionMode;
   bindingIntegrity: "valid" | "missing" | "invalid";
   binding: TaskBinding | null;
   configuration: {

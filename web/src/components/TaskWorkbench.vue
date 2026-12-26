@@ -33,7 +33,7 @@ let pollFailures = 0;
 let disposed = false;
 
 const selectedTask = computed(() => tasks.value.find((item) => item.taskId === selectedTaskId.value) ?? null);
-const hasActiveTasks = computed(() => tasks.value.some((item) => item.recovery.inFlight && (item.status === "queued" || item.status === "running" || item.status === "cancelling")));
+const hasActiveTasks = computed(() => tasks.value.some((item) => item.recovery.inFlight));
 const createPanelKey = computed(() => `${String(showCreate.value)}:${props.projects.map((item) => item.id).join("|")}`);
 
 function upsertTask(task: TaskView): void {
@@ -300,7 +300,7 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
 <template>
   <section class="task-workbench" aria-labelledby="task-workbench-title">
     <div class="task-head">
-      <div><p class="eyebrow">离线任务</p><h2 id="task-workbench-title">Web 任务创建与追踪</h2><p>本阶段仅支持固定 deliveryFilter 样例的离线 Mock 演练；所有状态与产物通过现有 V02-C 编排器、SQLite 和证据目录持久化。</p></div>
+      <div><p class="eyebrow">离线任务</p><h2 id="task-workbench-title">Web 任务创建与追踪</h2><p>支持默认 <code>offline_mock_fixture</code> 固定样例演练与显式 <code>isolated_project_practice</code> 隔离项目演练；所有状态与产物通过现有 V02-C 编排器、SQLite 和证据目录持久化。</p></div>
       <div class="head-actions"><button type="button" :disabled="refreshing" @click="refreshAll">{{ refreshing ? '刷新中…' : '刷新任务' }}</button><button type="button" class="primary" :disabled="projects.length === 0 || showCreate" @click="openCreate">＋ 新建离线任务</button></div>
     </div>
 
@@ -322,7 +322,7 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
       <div v-if="tasks.length === 0 && !showCreate" class="panel empty task-empty"><div class="empty-icon">▷</div><h3>尚未创建离线任务</h3><p>选择已登记项目、填写任务意图、确认四角色配置和预算后，可以启动一条真正经过 V02-C 编排器的离线 Mock 演练。</p><button type="button" class="primary" :disabled="projects.length === 0" @click="openCreate">新建第一个离线任务</button></div>
 
       <div v-else-if="tasks.length > 0" class="task-layout">
-        <aside class="task-list" aria-label="任务列表"><div class="list-caption"><span>最近任务</span><span>{{ tasks.length }} 条</span></div><button v-for="task in tasks" :key="task.taskId" type="button" class="task-item" :class="{ selected: task.taskId === selectedTaskId }" @click="selectTask(task.taskId)"><span class="task-item-top"><strong>{{ task.title }}</strong><span class="status-tag" :class="taskStatusClass(task)">{{ taskStatusLabel(task) }}</span></span><code>{{ task.taskId }}</code><span class="task-item-meta">{{ projectName(task) }}</span><span class="task-item-meta">{{ nodeText(task) }} · {{ task.progress.completedNodes }}/{{ task.progress.totalNodes }}</span><small>{{ dateText(task.updatedAt) }}</small></button></aside>
+        <aside class="task-list" aria-label="任务列表"><div class="list-caption"><span>最近任务</span><span>{{ tasks.length }} 条</span></div><button v-for="task in tasks" :key="task.taskId" type="button" class="task-item" :class="{ selected: task.taskId === selectedTaskId }" @click="selectTask(task.taskId)"><span class="task-item-top"><strong>{{ task.title }}</strong><span class="status-tag" :class="taskStatusClass(task)">{{ taskStatusLabel(task) }}</span></span><code>{{ task.taskId }}</code><span class="task-item-meta">{{ projectName(task) }} · {{ task.executionMode === 'isolated_project_practice' ? '隔离项目演练' : '固定样例' }}</span><span class="task-item-meta">{{ nodeText(task) }} · {{ task.progress.completedNodes }}/{{ task.progress.totalNodes }}</span><small>{{ dateText(task.updatedAt) }}</small></button></aside>
         <TaskDetailPanel
           v-if="selectedTask"
           :task="selectedTask"

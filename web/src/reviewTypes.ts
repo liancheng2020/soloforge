@@ -1,4 +1,4 @@
-import type { TaskView } from "./taskTypes";
+import type { TaskExecutionMode, TaskView } from "./taskTypes";
 
 export type CriterionReviewStatus =
   | "passed"
@@ -584,6 +584,9 @@ export interface ReviewDeliverySummary {
   remainingRisks: string[];
   unmetConditions: string[];
   authorizationBasis: string;
+  targetBranch: string | null;
+  reworkReason: string | null;
+  unverifiedItems: string[];
   fixtureDeliveryEligible: boolean;
   realDeliveryAuthorized: false;
   commitSuggestion: ReviewCommitSuggestion;
@@ -602,7 +605,7 @@ export interface TaskReviewBundle {
     v02cScenario: string | null;
     executionProvenance: {
       simulated: true;
-      workbenchMode: "offline_mock_fixture";
+      workbenchMode: TaskExecutionMode;
       v02cSourceMode: string;
       verifierIsAgent: false;
       roleActorLabel: string;

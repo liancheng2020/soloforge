@@ -616,6 +616,7 @@ watch(
     () => props.task.evidence.total,
     () => props.task.evidence.valid,
     () => props.task.evidence.invalid,
+    () => props.task.recovery.inFlight,
     () => props.refreshNonce ?? 0,
   ],
   () => {
@@ -678,8 +679,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="offline-banner">
-      <strong>离线 Mock 固定样例 · fictional_delivery_records</strong>
-      <span>登记项目只用于档案与基线绑定；执行使用临时虚构副本，不修改真实仓库，不启动真实 CLI，不调用模型，不产生正式交付授权。</span>
+      <template v-if="effectiveTask.executionMode === 'isolated_project_practice'">
+        <strong>隔离项目演练 · isolated_project_practice（离线角色替身 + 受控本地验证）</strong>
+        <span>从冻结基线 HEAD 在受控临时副本执行并重放候选补丁；不修改登记仓库，不执行目标仓库脚本，不启动真实 CLI，不调用付费模型，realDeliveryAuthorized 固定为 false。</span>
+      </template>
+      <template v-else>
+        <strong>离线 Mock 固定样例 · fictional_delivery_records</strong>
+        <span>登记项目只用于档案与基线绑定；执行使用临时虚构副本，不修改真实仓库，不启动真实 CLI，不调用模型，不产生正式交付授权。</span>
+      </template>
     </div>
     <div v-if="effectiveTask.recovery.notice" class="inline-banner warn" role="status"><strong>重启恢复提示</strong><span>{{ effectiveTask.recovery.notice }}</span></div>
     <div v-if="effectiveTask.bindingIntegrity !== 'valid'" class="inline-banner error" role="alert"><strong>任务绑定异常</strong><span>配置快照、项目绑定或幂等记录缺失/损坏；详情只保留持久化诊断，不能采信为有效授权。</span></div>
@@ -725,7 +732,7 @@ onBeforeUnmount(() => {
     <div class="result-box" :class="statusClass">
       <div>
         <span>当前结论与阻塞概览</span>
-        <strong>{{ effectiveTask.result.fixtureStatus === 'passed' && effectiveTask.result.fixtureDeliveryEligible ? '离线 Mock 演练通过' : historicalConclusionInvalid ? '当前结论无效' : statusLabel(effectiveTask.status) }}</strong>
+        <strong>{{ effectiveTask.result.fixtureStatus === 'passed' && effectiveTask.result.fixtureDeliveryEligible ? (effectiveTask.executionMode === 'isolated_project_practice' ? '隔离项目本地待推送预览就绪' : '离线 Mock 演练通过') : historicalConclusionInvalid ? '当前结论无效' : statusLabel(effectiveTask.status) }}</strong>
       </div>
       <p>{{ statusMessage }}</p>
       <ul v-if="freshReview && freshReview.header.activeBlockers.length > 0 && !effectiveTask.result.fixtureDeliveryEligible" class="top-blockers">
@@ -874,10 +881,10 @@ onBeforeUnmount(() => {
             <dt>硬性禁止</dt><dd>外发内容 · 自动安装依赖 · 执行仓库脚本</dd>
           </dl>
           <dl class="facts">
-            <dt>实际执行模式</dt><dd><strong>offline_mock_fixture</strong> · 固定 deliveryFilter 样例</dd>
+            <dt>实际执行模式</dt><dd><strong>{{ effectiveTask.executionMode }}</strong> · {{ effectiveTask.executionMode === 'isolated_project_practice' ? '隔离项目演练（受控临时副本 + 本地验证）' : '固定 deliveryFilter 样例' }}</dd>
             <dt>自然语言需求</dt><dd class="multiline">{{ effectiveTask.binding.requirement }}</dd>
             <dt>补充约束</dt><dd class="multiline">{{ effectiveTask.binding.constraints ?? '未填写' }}</dd>
-            <dt>固定样例需求</dt><dd class="multiline">{{ effectiveTask.binding.fixture.rawRequirement }}</dd>
+            <dt>{{ effectiveTask.executionMode === 'isolated_project_practice' ? '实际执行需求' : '固定样例需求' }}</dt><dd class="multiline">{{ effectiveTask.binding.fixture.rawRequirement }}</dd>
             <dt>配置快照</dt><dd><code>{{ effectiveTask.binding.configuration.snapshotId }}</code><br /><code>{{ effectiveTask.binding.configuration.snapshotHash }}</code></dd>
             <dt>预览摘要</dt><dd><code>{{ effectiveTask.binding.configuration.previewDigest }}</code></dd>
             <dt>独立性策略</dt><dd><code>{{ effectiveTask.binding.configuration.independencePolicy }}</code>（离线 Mock 不构成真实会话证据）</dd>
