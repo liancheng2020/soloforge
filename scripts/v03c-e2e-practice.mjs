@@ -317,8 +317,11 @@ async function main() {
       if (Date.now() >= deadline) throw new Error("等待演练结束超时 " + task.status);
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
-    await page.locator(".task-detail .result-box strong", { hasText: "隔离项目本地待推送预览就绪" })
-      .waitFor({ timeout: 20_000 });
+    const result = page.locator(".task-detail .result-box");
+    await result.getByText("隔离项目本地待推送预览就绪", { exact: true }).waitFor({ timeout: 20_000 });
+    const resultMessage = await result.locator("p").innerText();
+    assert.match(resultMessage, /隔离项目演练.*离线角色.*受控副本/);
+    assert.doesNotMatch(resultMessage, /固定样例/);
     await page.getByRole("tab", { name: "交付摘要与提交建议" }).click();
     await page.locator('[data-testid="review-delivery-summary"]').waitFor({ timeout: 20_000 });
     const deliveryText = await page.locator('[data-testid="review-delivery-summary"]').innerText();

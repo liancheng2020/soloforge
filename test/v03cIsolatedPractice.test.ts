@@ -652,6 +652,10 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
       await fx.taskService.waitForTask(legacyCreated.task.taskId);
       assert.equal(fx.taskService.get(legacyCreated.task.taskId).result.fixtureDeliveryEligible, true);
 
+      const legacySuggestion = fx.reviewService.getReview(legacyCreated.task.taskId).deliverySummary.commitSuggestion;
+      assert.equal(legacySuggestion.source, "deterministic_local_fallback");
+      assert.match(legacySuggestion.message, /离线 Mock 固定样例演练/);
+
       // 2. Explicit isolated_project_practice (url_only decision)
       const templateBefore = fx.roleConfigService.getTemplate(fx.templateId);
       const isoReq = {
@@ -673,7 +677,13 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
       await fx.taskService.waitForTask(taskId);
       const waitingView = fx.taskService.get(taskId);
       assert.equal(waitingView.status, "waiting_decision");
-      const pendingDecision = fx.reviewService.getReview(taskId).timeline.decisions.find((item) => item.status === "pending");
+      const pendingReview = fx.reviewService.getReview(taskId);
+      const draft = pendingReview.deliverySummary.commitSuggestion;
+      assert.equal(draft.source, "deterministic_local_fallback");
+      assert.equal(draft.eligibleForUse, false);
+      assert.match(draft.message, /隔离项目演练.*受控副本.*未授权真实交付/);
+      assert.doesNotMatch(draft.message, /固定样例/);
+      const pendingDecision = pendingReview.timeline.decisions.find((item) => item.status === "pending");
       assert.ok(pendingDecision !== undefined);
 
       const decided = await fx.taskService.decide(taskId, pendingDecision.decisionId, {
@@ -703,6 +713,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
       assert.equal(finalView.result.fixtureDeliveryEligible, true);
       assert.equal(finalReview.deliverySummary.fixtureDeliveryEligible, true);
       assert.equal(finalReview.deliverySummary.realDeliveryAuthorized, false);
+      assert.equal(finalReview.deliverySummary.commitSuggestion.source, "sealed_review_report");
       assert.equal(finalReview.deliverySummary.commitSuggestion.message, "feat: 支持筛选结果不确定的投递记录");
       assert.equal(finalReview.candidates.length, 2);
 
@@ -1505,11 +1516,21 @@ onMounted(() => {
         assert.match(deliveryText, /feat: 支持筛选结果不确定的投递记录/);
         assert.match(deliveryText, /soloforge\//);
         assert.match(deliveryText, /realDeliveryAuthorized/);
+        const checkResult = async (): Promise<void> => {
+          const result = page.locator(".task-detail .result-box");
+          assert.equal(await result.locator("strong").innerText(), "隔离项目本地待推送预览就绪");
+          const text = await result.locator("p").innerText();
+          assert.match(text, /隔离项目演练.*离线角色.*受控副本/);
+          assert.match(text, /未执行目标仓库脚本.*未授权真实交付/);
+          assert.doesNotMatch(text, /固定样例/);
+        };
+        await checkResult();
         await saveShot("desktop-1440-delivery-summary.png");
 
         await page.setViewportSize({ width: 390, height: 844 });
         const deliveryNarrowOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
         assert.ok(deliveryNarrowOverflow <= 1, `390px delivery overflow: ${String(deliveryNarrowOverflow)}px`);
+        await checkResult();
         await saveShot("mobile-390-delivery-summary.png");
         assert.deepEqual(runtimeErrors, [], `Browser runtime/console errors: ${runtimeErrors.join(" | ")}`);
         assert.deepEqual(httpErrors, [], `HTTP >=400 errors: ${httpErrors.join(" | ")}`);

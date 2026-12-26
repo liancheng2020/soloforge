@@ -271,6 +271,13 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       assert.match(detailText, /单次覆盖/);
       const taskId = (await detail.locator(".task-id").innerText()).trim();
       assert.match(taskId, /^task-v03b1-/);
+      const checkFixtureResult = async (): Promise<void> => {
+        const result = detail.locator(".result-box");
+        await result.getByText("离线 Mock 演练通过", { exact: true }).waitFor();
+        assert.match(await result.locator("p").innerText(), /离线 Mock 固定样例/);
+        assert.doesNotMatch(await result.innerText(), /隔离项目演练/);
+      };
+      await checkFixtureResult();
       await takeScreenshot(page, tmp, "02-task-detail-desktop.png");
 
       const serverState = await page.evaluate(async ({ taskId: id, projectId }) => {
@@ -299,6 +306,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.waitForTimeout(150);
       const narrowDetail = await page.evaluate(() => ({ width: window.innerWidth, scrollWidth: document.documentElement.scrollWidth }));
       assert.equal(narrowDetail.scrollWidth <= narrowDetail.width + 1, true, `task detail overflows at 390px: ${JSON.stringify(narrowDetail)}`);
+      await checkFixtureResult();
       await takeScreenshot(page, tmp, "03-task-detail-narrow.png");
 
       await page.getByRole("button", { name: "＋ 新建离线任务", exact: true }).click();

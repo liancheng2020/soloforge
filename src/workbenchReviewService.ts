@@ -600,6 +600,7 @@ function summarizeEvent(event: OrchestrationEventRecord): string {
 }
 
 function buildDeterministicCommitSuggestion(params: {
+  readonly executionMode: WorkbenchTaskExecutionMode | null;
   readonly title: string;
   readonly requirement: string | null;
   readonly requirementVersion: number;
@@ -640,12 +641,18 @@ function buildDeterministicCommitSuggestion(params: {
   const fileScope = changedCount > 0
     ? changedFiles.slice(0, 5).join(", ") + (changedCount > 5 ? ` 等 ${String(changedCount)} 个文件` : "")
     : "尚无封存改动文件";
+  let verificationScope = "任务绑定不可用，无法确认执行模式";
+  if (params.executionMode === "isolated_project_practice") {
+    verificationScope = "隔离项目演练（离线角色替身，验证范围限受控副本，未执行目标仓库脚本，未授权真实交付）";
+  } else if (params.executionMode === "offline_mock_fixture") {
+    verificationScope = "离线 Mock 固定样例演练（非真实仓库交付）";
+  }
   const detailLines = [
     subjectLine,
     "",
     `需求版本：R${String(params.requirementVersion)}${params.candidate !== null ? ` · 候选 ${params.candidate.candidateId}（第 ${String(params.candidate.round)} 轮）` : ""}`,
     `变更范围：${fileScope}`,
-    "验证口径：离线 Mock 固定样例演练（非真实仓库交付）",
+    `验证口径：${verificationScope}`,
   ];
   return {
     message: detailLines.join("\n"),
@@ -1803,6 +1810,7 @@ export class WorkbenchReviewService {
         : null;
 
     const commitSuggestion = buildDeterministicCommitSuggestion({
+      executionMode: taskView.binding?.executionMode ?? null,
       title: taskView.binding?.title ?? taskView.title,
       requirement: taskView.binding?.requirement ?? currentReq?.rawRequirement ?? null,
       requirementVersion: task.currentRequirementVersion,

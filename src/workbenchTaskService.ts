@@ -749,7 +749,8 @@ function taskRequestDigest(input: TaskRequestInput): string {
   return sha256(canonicalJson({ schemaVersion: V03B1_TASK_SCHEMA, request: input }));
 }
 
-function budgetProjection(limits: V02CLimits, resolution: RoleConfigurationResolution) {
+function budgetProjection(limits: V02CLimits, resolution: RoleConfigurationResolution, mode: WorkbenchTaskExecutionMode) {
+  const label = mode === V03C_EXECUTION_MODE ? "隔离项目演练使用离线角色替身，" : "离线 Mock ";
   return {
     limits,
     roleMaxLaunches: {
@@ -759,8 +760,8 @@ function budgetProjection(limits: V02CLimits, resolution: RoleConfigurationResol
       reviewer: resolution.roles.reviewer.config.maxLaunches,
     } satisfies Readonly<Record<AgentRole, number>>,
     accounting: {
-      cliLaunches: { value: 0, source: "offline_mock_fixture" as const, note: "离线 Mock 不启动真实 Codex/Claude CLI。" },
-      modelApiRequests: { value: 0, source: "offline_mock_fixture" as const, note: "离线 Mock 不调用模型或付费 API。" },
+      cliLaunches: { value: 0, source: mode, note: `${label}不启动真实 Codex/Claude CLI。` },
+      modelApiRequests: { value: 0, source: mode, note: `${label}不调用模型或付费 API。` },
       tokenUsage: { value: null, source: "unknown" as const, note: "未发生模型调用，不能虚构或记为零 Token。" },
       cost: { totalUsd: null, currency: "USD" as const, source: "unknown" as const, note: "未知费用保持 unknown，不做金额估算。" },
       programmaticVerifications: { source: "v02c_usage_ledger" as const, note: "程序验证次数单独记录，不计入角色启动或模型 API 请求。" },
@@ -1317,7 +1318,7 @@ export class WorkbenchTaskService {
         constraints: evaluation.input.constraints,
       },
       configuration: evaluation.resolution,
-      budgets: budgetProjection(evaluation.input.budgets, evaluation.resolution),
+      budgets: budgetProjection(evaluation.input.budgets, evaluation.resolution, evaluation.input.executionMode),
       execution: executionProjection(evaluation.input.executionMode, evaluation.input.requirement),
       checks: {
         canCreate: evaluation.canCreate,

@@ -240,6 +240,9 @@ const statusMessage = computed(() => {
     return "正在加载并核验任务审阅证据，完成核验前不展示肯定性交付授权。";
   }
   if (effectiveTask.value.result.fixtureStatus === "passed" && effectiveTask.value.result.fixtureDeliveryEligible) {
+    if (effectiveTask.value.executionMode === "isolated_project_practice") {
+      return "隔离项目演练已完成。离线角色替身生成了候选补丁，SoloForge 已在受控副本上重放补丁并实测页面。未执行目标仓库脚本，未调用真实模型，未授权真实交付。";
+    }
     return "离线 Mock 固定样例已按 V02-C 编排完成并封存报告；此项只表示离线演练结果，不代表真实项目执行成功或正式交付授权。";
   }
   if (historicalConclusionInvalid.value) {

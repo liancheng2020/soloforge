@@ -1,6 +1,6 @@
 # SoloForge v0.1.0
 
-SoloForge 是一个本地命令行工具，用一次性虚构项目验证 AI 改码、外部测试和独立审查。**v0.1 已在受监督的独立会话模式下完成 M0 验收。** [验收记录](docs/v0.1-acceptance.md) · [版本路线图](ROADMAP.md)
+SoloForge 提供本地命令行与 Web 工作台，用于编排开发任务、验证候选改动和审阅证据。**v0.3 本地工作台已通过[离线验收](docs/v03c-isolated-practice.md#v03-acceptance)。** [M0 验收记录](docs/v0.1-acceptance.md) · [版本路线图](ROADMAP.md)
 
 `collab` 将三次独立的 CLI 执行串在一起：
 
@@ -8,7 +8,7 @@ SoloForge 是一个本地命令行工具，用一次性虚构项目验证 AI 改
 2. Developer 修改样例，外部验证器检查差异、运行断言并在干净副本重放补丁。
 3. Reviewer 在新会话中只读审查同一候选，逐条给出结论。编排器复核证据后才决定是否通过。
 
-**边界：** V01/V02 固定样例执行仍只支持临时虚构仓库，拒绝真实仓库路径。程序验证器不是独立 Agent。`deliveryEligible=true` 只表示该候选满足本次本地策略，不会提交或推送代码。V02-A 的 SQLite 任务持久化、依赖调度与可靠交接已通过[离线验收](docs/v02a-acceptance.md)，V02-B 四角色闭环已通过独立验收；V02-C 已通过离线验收。[四角色真实 CLI 诊断](docs/v02-diagnostic.md)已通过独立会话验证，严格跨模型验收仍受模型身份证据阻塞。本地 Web 工作台已提供 V03-A1 项目档案、V03-A2 连接/角色模板配置与 V03-B1 离线 Mock 任务创建/追踪；V03-B1 不执行真实仓库、不启动真实 CLI 或调用模型，也不授予正式交付资格。发布版本仍为 `0.1.0`，不含飞书通知或 Git 推送。
+**边界：** V01/V02 固定样例执行仍只支持临时虚构仓库，拒绝真实仓库路径。程序验证器不是独立 Agent。`deliveryEligible=true` 只表示该候选满足本次本地策略，不会提交或推送代码。V02-A 的 SQLite 任务持久化、依赖调度与可靠交接已通过[离线验收](docs/v02a-acceptance.md)，V02-B 四角色闭环已通过独立验收；V02-C 已通过离线验收。[四角色真实 CLI 诊断](docs/v02-diagnostic.md)已通过独立会话验证，严格跨模型验收仍受模型身份证据阻塞。发布版本仍为 `0.1.0`，不含飞书通知或 Git 推送。
 
 **模式：** v0.1 实测为 `independent_session` + `supervised_degraded`，证明会话分离，不证明上游模型不同，也不提供操作系统级沙箱。默认 `strict_cross_model` 不会自动降级。示例配置关闭真实调用；离线演示无需账号或密钥。
 
@@ -417,6 +417,10 @@ V03-B3 在既有“任务”页的任务详情视图中补全本地人工裁决�
 - **诚实取消（二次确认）**：支持取消 `queued` / `running` / `waiting_decision` / `cancelling` 任务，`POST /api/tasks/:taskId/cancel` 触发 `AbortController` 并在限定窗口内等待退出确认；仅确认进程退出并释放租约后才返回 `cancelled`，未确认退出时如实保留 `cancelling` 或转入 `needs_inspection`，绝不伪造已取消；已取消任务拒绝迟到裁决或恢复。
 - **安全恢复**：`GET /api/tasks/:taskId/recovery` 仅只读展示恢复结论、阻断项、未封存尝试、证据异常与租约状态；刷新页面绝不自动续跑。`POST /api/tasks/:taskId/resume` 经绑定、快照、路径隔离与 `inspectRecovery()` 核查后，严格复用原冻结配置、剩余预算与已验证证据继续执行，运行中重复触发幂等保护。
 - **新增测试**：`test/workbenchControlsService.test.ts`、`test/workbenchControlsApi.test.ts` 与 `test/workbenchControlsBrowser.test.ts` 覆盖服务层、HTTP API、重启恢复、租约异常与桌面/390px 浏览器场景；保持 `realDeliveryAuthorized=false`，不包含 v0.4 后台守护、飞书通知或远端推送。
+
+## V03-C 隔离项目演练
+
+工作台默认使用内置固定样例。新建任务时可选择[隔离项目演练](docs/v03c-isolated-practice.md)，从登记仓库的冻结基线创建无远端副本。离线角色替身生成补丁，SoloForge 用本地工具链实测候选页面。任务详情可查看逐项证据、拟建分支与建议提交信息。演练不运行目标仓库脚本、不调用真实模型，也不授权提交或推送。
 
 ## V02 真实跨模型：当前已实现边界（待独立复核）
 

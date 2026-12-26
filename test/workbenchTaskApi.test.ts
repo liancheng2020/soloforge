@@ -135,6 +135,25 @@ describe("V03-B1 task HTTP API, concurrency idempotency and restart recovery", (
       assert.equal(record(record(preview["execution"]))["realDeliveryAuthorized"], false);
       assert.equal(record(preview["budgets"])["limits"] !== undefined, true);
 
+      const isolatedMode = "isolated_project_practice";
+      const isolatedResponse = await jsonRequest(`${server.url}/api/tasks/preview`, {
+        method: "POST", headers: headers(), body: JSON.stringify({ ...request, executionMode: isolatedMode }),
+      });
+      assert.equal(isolatedResponse.status, 200);
+      const isolated = record(record(isolatedResponse.json)["preview"]);
+      assert.equal(record(isolated["execution"])["mode"], isolatedMode);
+      for (const [mode, result] of [[request.executionMode, preview], [isolatedMode, isolated]] as const) {
+        const accounting = record(record(result["budgets"])["accounting"]);
+        for (const key of ["cliLaunches", "modelApiRequests"]) {
+          const counter = record(accounting[key]);
+          assert.equal(counter["source"], mode);
+          assert.equal(counter["value"], 0);
+          assert.match(String(counter["note"]), mode === isolatedMode ? /隔离项目/ : /离线 Mock/);
+        }
+        assert.equal(record(accounting["tokenUsage"])["source"], "unknown");
+        assert.equal(record(accounting["cost"])["source"], "unknown");
+      }
+
       const fullBody = {
         ...request,
         projectConfigVersion: projectBinding["configVersion"],
