@@ -38,6 +38,7 @@ import { resolveTaskPathPolicy } from "./pathPolicy.js";
 import type { V02BReviewReport } from "./v02bRunner.js";
 import type { V02BMinimalFailureHandoff, V02BSealedTestPlan, V02BVerificationReport } from "./v02bVerifier.js";
 import {
+  V02C_LIMIT_CEILINGS,
   checkV02CDispatchQuota,
   classifyVerifierFailure,
   failureActualResults,
@@ -66,7 +67,7 @@ import type {
 import { isRecord, type BillingMode, type NumberedAcceptanceCriterion, type UsageDataSource } from "./types.js";
 import { resolveLatestTesterPlan, validateTesterPlanPair } from "./workbenchEvidenceValidator.js";
 import { readJsonRecordSync, evidenceDiskOk } from "./orchestration/v02cEvidence.js";
-import { inspectWorkflowRecovery } from "./orchestration/v02cRecovery.js";
+import { inspectWorkflowRecovery, repositoryWriterConflict, usageMatchesAttempts, validDecisionDeadline } from "./orchestration/v02cRecovery.js";
 import { authorizeCurrentCandidate, persistedIndependenceFacts } from "./orchestration/v02cAuthorization.js";
 
 export interface V02CCreateTaskInput {
@@ -366,6 +367,7 @@ export class V02COrchestrator {
     readonly reason?: string;
   }): ReturnType<TaskOrchestrator["acquireWorkspaceLease"]> {
     return this.base.acquireWorkspaceLease({
+      leaseTtlMs: V02C_LIMIT_CEILINGS.maxTaskMs + 60_000,
       workspaceKey: input.workspaceKey,
       taskId: input.taskId,
       ...(input.reason !== undefined ? { reason: input.reason } : {}),
@@ -469,6 +471,17 @@ export class V02COrchestrator {
         this.appendDecisionEvent(task, "decision_expired", expired);
       }
       const policy = this.getPolicy(task.taskId);
+      // A manual decision requested after a stopped run also needs a durable reservation.
+      const reservation = this.store.getWorkspaceLease(task.workspaceKey);
+      if (reservation && (reservation.taskId !== task.taskId || reservation.status === "blocked_unconfirmed_exit")) {
+        return { ok: false, deduplicated: false, decision: null, failureCode: "writer_lease_busy", reason: "Cannot reserve this workspace." };
+      }
+      if (!reservation) {
+        const acquired = this.acquireWorkspaceLease({ taskId: task.taskId, workspaceKey: task.workspaceKey });
+        if (!acquired.acquired) {
+          return { ok: false, deduplicated: false, decision: null, failureCode: acquired.failureCode, reason: acquired.reason };
+        }
+      }
       const decisionId = makeId("decision", nowMs);
       const decision = this.store.insertV02CDecision({
         decisionId,
@@ -617,6 +630,9 @@ export class V02COrchestrator {
         return reject("decision_cancelled", `Decision ${decision.decisionId} was cancelled with its task.`);
       }
       const nowMs = this.nowMs();
+      if (!validDecisionDeadline(decision)) {
+        return reject("recovery_needs_inspection", "Decision deadline is invalid.");
+      }
       if (Date.parse(decision.expiresAt) <= nowMs) {
         const expired = this.store.updateV02CDecision({
           decisionId: decision.decisionId,
@@ -653,7 +669,7 @@ export class V02COrchestrator {
       // Inspect before invalidating R1 evidence or superseding any attempts. A
       // decision is not proof that the former execution has exited.
       const recovery = this.inspectRecovery(task.taskId, { readOnly: true });
-      if (recovery.verdict !== "waiting_decision") {
+      if (recovery.verdict !== "waiting_decision" || !recovery.failureCodes.includes("decision_pending")) {
         if (recovery.verdict === "needs_inspection") {
           this.markNeedsInspection(task.taskId, recovery.summary, recovery.failureCodes[0] ?? "unknown_process_state");
         }
@@ -823,6 +839,9 @@ export class V02COrchestrator {
       if (task.status === "cancelled" || task.status === "cancelling") {
         return { started: false, failureCode: "task_cancelled", reason: `Task ${task.taskId} is ${task.status}.`, quotaDenied: false };
       }
+      if (task.status !== "queued" && task.status !== "running" && task.status !== "waiting_decision") {
+        return { started: false, failureCode: "invalid_state_transition", reason: `Task ${task.taskId} is ${task.status}.`, quotaDenied: false };
+      }
       if (task.status === "waiting_decision") {
         return { started: false, failureCode: "decision_pending", reason: `Task ${task.taskId} is waiting_decision; no model or verifier may start.`, quotaDenied: false };
       }
@@ -847,17 +866,27 @@ export class V02COrchestrator {
       ) {
         return { started: false, failureCode: "writer_lease_busy", reason: `Workspace ${task.workspaceKey} is not held by task ${task.taskId} under the supplied token.`, quotaDenied: false };
       }
+      if (node.nodeType === "develop") {
+        const owner = repositoryWriterConflict(this.store, task);
+        if (owner !== null) {
+          return { started: false, failureCode: "writer_lease_busy", reason: `Repository reserved by ${owner}.`, quotaDenied: false };
+        }
+      }
       const policy = this.getPolicy(task.taskId);
       const roleMaxLaunches = storedRoleLaunchLimits(task);
+      const charges = this.store.listV02CUsage(task.taskId);
+      if (!usageMatchesAttempts(charges, this.store.listAttempts(task.taskId))) {
+        const reason = "Quota records no longer match the persisted attempts.";
+        this.markNeedsInspection(task.taskId, reason, "budget_ledger_mismatch");
+        return { started: false, failureCode: "budget_ledger_mismatch", reason, quotaDenied: false };
+      }
       const usage = summarizeV02CUsage(
-        this.store.listV02CUsage(task.taskId),
+        charges,
         limitsFromPolicy(policy),
         roleMaxLaunches,
       );
       const category = node.role === "verifier" ? "programmatic_verify" : "role_start";
-      const previousProgrammatic = this.store
-        .listV02CUsage(task.taskId)
-        .filter((entry) => entry.nodeId === node.nodeId && entry.category === "programmatic_verify").length;
+      const previousProgrammatic = charges.filter((entry) => entry.nodeId === node.nodeId && entry.category === "programmatic_verify").length;
       const safeRetry = category === "programmatic_verify" && previousProgrammatic > 0;
       const denial = checkV02CDispatchQuota({
         category,
@@ -1028,6 +1057,7 @@ export class V02COrchestrator {
       node.status !== "running" ||
       node.activeAttemptId !== attempt.attemptId ||
       attempt.status !== "running" ||
+      attempt.leaseStatus !== "active" ||
       attempt.leaseToken !== input.leaseToken ||
       attempt.attemptNo !== node.latestAttemptNo
     ) {
@@ -1048,7 +1078,8 @@ export class V02COrchestrator {
       workspaceLease === null ||
       workspaceLease.status !== "active" ||
       workspaceLease.taskId !== task.taskId ||
-      workspaceLease.attemptId !== attempt.attemptId
+      workspaceLease.attemptId !== attempt.attemptId ||
+      Date.parse(workspaceLease.expiresAt) <= Date.now()
     ) {
       throw new Error("Completion rejected: active workspace lease is not held by this attempt.");
     }
@@ -2115,6 +2146,11 @@ export class V02COrchestrator {
 
   commitVerification(input: V02CVerificationCommitInput): V02CWorkflowAction {
     return this.store.runInTransaction<V02CWorkflowAction>(() => {
+      return this.commitVerificationInTx(input);
+    });
+  }
+
+  private commitVerificationInTx(input: V02CVerificationCommitInput): V02CWorkflowAction {
       const { candidate, node } = input;
       const context = this.assertCommitContext({
         taskId: node.taskId,
@@ -2503,11 +2539,15 @@ export class V02COrchestrator {
         null,
       );
       return { kind: "dispatch_rework", node: reworkNode };
-    });
   }
 
   commitReview(input: V02CReviewCommitInput): V02CWorkflowAction {
     return this.store.runInTransaction<V02CWorkflowAction>(() => {
+      return this.commitReviewInTx(input);
+    });
+  }
+
+  private commitReviewInTx(input: V02CReviewCommitInput): V02CWorkflowAction {
       const { node, candidate, disposition } = input;
       const context = this.assertCommitContext({
         taskId: node.taskId,
@@ -2926,7 +2966,6 @@ export class V02COrchestrator {
       });
       this.setTaskStatus(node.taskId, "blocked", report.summary, failureCode);
       return { kind: "stopped", failureCode, reason: report.summary };
-    });
   }
 
   verifyCandidateAuthorization(taskId: string, candidateId: string): CandidateAuthorizationResult {
@@ -3059,6 +3098,8 @@ export class V02COrchestrator {
     taskId: string,
     options?: { readonly readOnly?: boolean; readonly allowedLeaseToken?: string },
   ): RecoveryInspectionResult {
-    return inspectWorkflowRecovery(this, this.nowMs, this.setTaskStatus.bind(this), taskId, options);
+    const inspect = () => inspectWorkflowRecovery(this, this.nowMs, this.setTaskStatus.bind(this), taskId, options);
+    // The lease snapshot and any recovery writes must belong to one SQLite transaction.
+    return options?.readOnly ? inspect() : this.store.runInTransaction(inspect);
   }
 }

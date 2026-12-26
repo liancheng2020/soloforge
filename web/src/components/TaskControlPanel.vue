@@ -54,6 +54,14 @@ const activePendingDecision = computed<ReviewDecisionRecord | null>(
 const expiredPendingDecisions = computed(() =>
   pendingDecisions.value.filter((item) => Date.parse(item.expiresAt) <= nowMs.value),
 );
+const persistedExpiredDecisions = computed(() =>
+  props.decisions.filter((item) => item.status === "expired"),
+);
+const visibleExpiredDecisions = computed(() =>
+  expiredPendingDecisions.value.length > 0
+    ? expiredPendingDecisions.value
+    : (props.task.status === "waiting_decision" && activePendingDecision.value === null ? persistedExpiredDecisions.value : []),
+);
 const historicalDecisions = computed(() => props.decisions.filter((item) => item.status !== "pending"));
 const showDecisionSection = computed(
   () => props.task.status === "waiting_decision" || props.decisions.length > 0,
@@ -329,7 +337,7 @@ async function confirmCancel(): Promise<void> {
       <div class="card-head">
         <h4>本地人工裁决</h4>
         <span class="chip" :class="activePendingDecision ? 'warn' : 'muted'">
-          {{ activePendingDecision ? '待人工确认' : expiredPendingDecisions.length > 0 ? '待裁决已过期' : `历史记录 ${historicalDecisions.length} 条` }}
+          {{ activePendingDecision ? '待人工确认' : visibleExpiredDecisions.length > 0 ? '待裁决已过期' : `历史记录 ${historicalDecisions.length} 条` }}
         </span>
       </div>
 
@@ -410,7 +418,7 @@ async function confirmCancel(): Promise<void> {
       </div>
 
       <div
-        v-for="exp in expiredPendingDecisions"
+        v-for="exp in visibleExpiredDecisions"
         :key="exp.decisionId"
         class="inline-alert bad"
         role="alert"

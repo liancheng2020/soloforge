@@ -1409,7 +1409,34 @@ onMounted(() => {
     }
   });
 
-  it("enforces counterexamples: unsupported requirement, stale preview, duplicate conflict, budget limit, baseline/permission drift on decide, lease block, cancel", async () => {
+  it("stops at maxRoleStarts=1 on a repository with no competing reservation", async () => {
+    const fx = await createFixture();
+    try {
+      const baseReq = { projectId: fx.projectId, requirement: FEEDRELAY_REQUIREMENT, executionMode: V03C_EXECUTION_MODE };
+      const tightLimits: V02CLimits = { ...V02C_LIMIT_DEFAULTS, maxRoleStarts: 1 };
+      const tightReq = { ...baseReq, title: "预算耗尽反例", budgets: tightLimits };
+      const tightPreview = await fx.taskService.preview(tightReq);
+      const tightTask = await fx.taskService.create(makeCreatePayload(tightPreview, tightReq), "v03c-counter-budget-0005");
+      await fx.taskService.waitForTask(tightTask.task.taskId);
+      const tightWaiting = fx.taskService.get(tightTask.task.taskId);
+      const tightDecision = fx.reviewService.getReview(tightTask.task.taskId).timeline.decisions.find((d) => d.status === "pending");
+      assert.ok(tightDecision !== undefined);
+      await fx.taskService.decide(tightTask.task.taskId, tightDecision.decisionId, {
+        option: "url_only",
+        autoResume: false,
+        expectedStateVersion: tightWaiting.stateVersion,
+      });
+      await fx.taskService.resume(tightTask.task.taskId, {});
+      await fx.taskService.waitForTask(tightTask.task.taskId);
+      assert.equal(fx.taskService.get(tightTask.task.taskId).result.fixtureDeliveryEligible, false);
+      assert.equal(fx.taskService.get(tightTask.task.taskId).failureCode, "execution_limit_exceeded");
+      assert.equal(fx.stateStore.listAttempts(tightTask.task.taskId).length, 1);
+    } finally {
+      await fx.close();
+    }
+  });
+
+  it("enforces counterexamples: unsupported requirement, stale preview, duplicate conflict, baseline/permission drift on decide, lease block, cancel", async () => {
     const fx = await createFixture();
     try {
       // A. Unsupported requirement rejected by Design without falling back to fixture
@@ -1487,25 +1514,7 @@ onMounted(() => {
       assert.equal(cancelResult.task.status, "cancelled");
       assert.equal(cancelResult.task.controls.canResume, false);
 
-      // E. Tight budget (maxRoleStarts=1) stops cleanly
-      const tightLimits: V02CLimits = { ...V02C_LIMIT_DEFAULTS, maxRoleStarts: 1 };
-      const tightReq = { ...baseReq, title: "预算耗尽反例", budgets: tightLimits };
-      const tightPreview = await fx.taskService.preview(tightReq);
-      const tightTask = await fx.taskService.create(makeCreatePayload(tightPreview, tightReq), "v03c-counter-budget-0005");
-      await fx.taskService.waitForTask(tightTask.task.taskId);
-      const tightWaiting = fx.taskService.get(tightTask.task.taskId);
-      const tightDecision = fx.reviewService.getReview(tightTask.task.taskId).timeline.decisions.find((d) => d.status === "pending");
-      assert.ok(tightDecision !== undefined);
-      await fx.taskService.decide(tightTask.task.taskId, tightDecision.decisionId, {
-        option: "url_only",
-        autoResume: false,
-        expectedStateVersion: tightWaiting.stateVersion,
-      });
-      await fx.taskService.resume(tightTask.task.taskId, {});
-      await fx.taskService.waitForTask(tightTask.task.taskId);
-      assert.equal(fx.taskService.get(tightTask.task.taskId).result.fixtureDeliveryEligible, false);
-
-      // F. Live HEAD drift blocks decide with project_head_changed
+      // E. Live HEAD drift blocks decide with project_head_changed
       const driftPreview = await fx.taskService.preview({ ...baseReq, title: "基线漂移反例" });
       const driftTask = await fx.taskService.create(
         makeCreatePayload(driftPreview, { ...baseReq, title: "基线漂移反例" }),

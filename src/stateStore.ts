@@ -1434,6 +1434,42 @@ export class SqliteStateStore {
     });
   }
 
+  listAllWorkbenchRows(): readonly { readonly taskId: string; readonly createdAt: string; readonly task: TaskRecord | null }[] {
+    this.ensureOpen();
+    const rows = this.db.prepare(`
+      SELECT * FROM tasks
+      WHERE workflow_mode='four_role_v02c' AND task_id GLOB 'task-v03b1-*'
+      ORDER BY created_at DESC, task_id DESC
+    `).all() as SqlRow[];
+    return rows.map((row) => {
+      const taskId = asString(row, "task_id");
+      const createdAt = asString(row, "created_at");
+      try { return { taskId, createdAt, task: parseTaskRow(row) }; }
+      catch { return { taskId, createdAt, task: null }; }
+    });
+  }
+
+  findRepositoryOwner(
+    identity: { readonly device: string; readonly inode: string; readonly birthtimeNs: string },
+    taskId: string,
+  ): string | null {
+    this.ensureOpen();
+    // SQLite insertion order resolves ties between simultaneous read-only
+    // requests. Never let an older task preempt an already running developer.
+    const owner = this.db.prepare(`
+      SELECT t.task_id FROM tasks t
+      WHERE t.task_id <> ? AND t.status IN ('queued','running','waiting_decision','cancelling','needs_inspection')
+        AND json_valid(t.config_snapshot_json)
+        AND json_extract(t.config_snapshot_json, '$.v03cPractice.repositoryIdentity.commonDir.device') = ?
+        AND json_extract(t.config_snapshot_json, '$.v03cPractice.repositoryIdentity.commonDir.inode') = ?
+        AND json_extract(t.config_snapshot_json, '$.v03cPractice.repositoryIdentity.commonDir.birthtimeNs') = ?
+        AND (t.rowid < (SELECT rowid FROM tasks WHERE task_id = ?)
+          OR EXISTS (SELECT 1 FROM execution_attempts a WHERE a.task_id = t.task_id AND a.role = 'developer' AND a.status = 'running'))
+      ORDER BY t.rowid LIMIT 1
+    `).get(taskId, identity.device, identity.inode, identity.birthtimeNs, taskId) as SqlRow | undefined;
+    return owner ? asString(owner, "task_id") : null;
+  }
+
   getTaskByCollabId(collabId: string): TaskRecord | null {
     this.ensureOpen();
     const row = this.db.prepare("SELECT * FROM tasks WHERE collab_id = ?").get(collabId) as

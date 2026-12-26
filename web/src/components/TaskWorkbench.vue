@@ -364,7 +364,7 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
       <div v-if="projects.length === 0 && tasks.length === 0" class="panel empty"><div class="empty-icon">＋</div><h3>还没有可绑定项目</h3><p>请先到“项目”页登记本地 Git 仓库；任务不会接受任意文件系统路径。</p></div>
       <div v-else class="lookup-row">
         <form class="lookup-form" @submit.prevent="submitLookup"><label for="task-id-lookup">按任务 ID 恢复查看</label><input id="task-id-lookup" v-model="lookupInput" autocomplete="off" placeholder="task-v03b1-…" /><button type="submit" :disabled="lookupInput.trim().length === 0">查看任务</button></form>
-        <span>页面刷新会从 URL 中的任务 ID 与 SQLite 恢复；服务重启后只读查看，不自动续跑。</span>
+        <span>本地服务运行时关闭页面不取消已受理任务，重开可继续追踪；服务重启会先核查租约、配置、预算与证据，刷新和只读查询不自动续跑。</span>
       </div>
 
       <div v-if="tasks.length === 0 && !selectedTask && !showCreate" class="panel empty task-empty"><div class="empty-icon">▷</div><h3>尚未创建离线任务</h3><p>选择已登记项目、填写任务意图、确认四角色配置和预算后，可以启动一条真正经过 V02-C 编排器的离线 Mock 演练。</p><button type="button" class="primary" :disabled="projects.length === 0" @click="openCreate">新建第一个离线任务</button></div>

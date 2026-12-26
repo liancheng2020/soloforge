@@ -6,14 +6,15 @@ import { V03B1_EXECUTION_MODE } from "../shared/contracts/task.js";
 export { V03B1_EXECUTION_MODE };
 import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { rmdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildV02CConfigSnapshot, resumeV02CFourRoleTask, runV02CFourRoleTask } from "./v02cRunner.js";
 import { V02COrchestrator } from "./v02cOrchestrator.js";
 import { matchesWorkbenchExecutionProfile } from "./taskOrchestrator.js";
 import { resolveV02CLimits } from "./v02cPolicies.js";
-import { V02C_LIMIT_DEFAULTS, V02C_SCENARIOS, type V02CDecisionRecord, type V02CLimits, type V02CScenario, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
+import { V02C_LIMIT_DEFAULTS, V02C_SCENARIOS, type V02CDecisionRecord, type V02CLimits, type V02CRunTestHooks, type V02CScenario, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
+import { isPidAlive } from "./processExecutor.js";
 import {
   computeDeliveryRecordsBaselineRef,
   V02B_FROZEN_ACCEPTANCE_CRITERIA,
@@ -23,12 +24,13 @@ import { RoleConfigError, type ConfigurationSnapshotRecord, type RoleConfigurati
 import type { RoleConfigService } from "./roleConfigService.js";
 import { insertSnapshotRecord } from "./roleConfigStore.js";
 import { TaskRowError, type SqliteStateStore } from "./stateStore.js";
-import type {
-  EvidenceRecord,
-  ExecutionNodeRecord,
-  RecoveryInspectionResult,
-  TaskDetailSnapshot,
-  TaskRecord,
+import {
+  canTransitionTask,
+  type EvidenceRecord,
+  type ExecutionNodeRecord,
+  type RecoveryInspectionResult,
+  type TaskDetailSnapshot,
+  type TaskRecord,
 } from "./stateTypes.js";
 import type { AgentRole } from "./types.js";
 import { isRecord, type NumberedAcceptanceCriterion } from "./types.js";
@@ -78,6 +80,42 @@ export class WorkbenchTaskError extends Error {
   }
 }
 
+export interface StartupTaskReconciliationEntry {
+  readonly taskId: string;
+  readonly previousStatus: string | null;
+  readonly status: string;
+  readonly outcome:
+    | "clean_resumable"
+    | "waiting_decision"
+    | "waiting_decision_expired"
+    | "blocked_active_writer"
+    | "marked_needs_inspection"
+    | "already_needs_inspection"
+    | "terminal"
+    | "cancelled"
+    | "corrupt_row";
+  readonly blockers: readonly string[];
+  readonly failureCodes: readonly string[];
+  readonly remainingBudget: {
+    readonly roleStarts: number;
+    readonly reworkRounds: number;
+    readonly taskExecutionMs: number;
+    readonly safeRetries: number;
+  } | null;
+}
+
+export interface StartupReconciliationReport {
+  readonly checkedAt: string;
+  readonly totalTasks: number;
+  readonly inspectedCount: number;
+  readonly corruptRowCount: number;
+  readonly activeWriterCount: number;
+  readonly resumableCount: number;
+  readonly waitingDecisionCount: number;
+  readonly markedNeedsInspectionCount: number;
+  readonly entries: readonly StartupTaskReconciliationEntry[];
+}
+
 export interface WorkbenchTaskServiceOptions {
   readonly store: WorkbenchStore;
   readonly roleConfigService: RoleConfigService;
@@ -85,7 +123,7 @@ export interface WorkbenchTaskServiceOptions {
   readonly stateDbPath: string;
   readonly evidenceBaseDir: string;
   readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
-  readonly testHooks?: {
+  readonly testHooks?: V02CRunTestHooks & {
     readonly afterSnapshotInserted?: () => void;
   };
 }
@@ -1021,6 +1059,7 @@ export class WorkbenchTaskService {
   private readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
   private readonly testHooks: WorkbenchTaskServiceOptions["testHooks"];
   private readonly inFlight = new Map<string, InFlightTaskEntry>();
+  private startupReconciliation: StartupReconciliationReport | null = null;
 
   constructor(options: WorkbenchTaskServiceOptions) {
     this.store = options.store;
@@ -1030,6 +1069,274 @@ export class WorkbenchTaskService {
     this.evidenceBaseDir = path.resolve(options.evidenceBaseDir);
     this.inspectProject = options.inspectProject;
     this.testHooks = options.testHooks;
+  }
+
+  getStartupReconciliation(): StartupReconciliationReport | null {
+    return this.startupReconciliation;
+  }
+
+  reconcileOnStartup(): StartupReconciliationReport {
+    const checkedAt = new Date().toISOString();
+    const rows = this.stateStore.listAllWorkbenchRows();
+    const entries: StartupTaskReconciliationEntry[] = [];
+    let corruptRowCount = 0;
+    let activeWriterCount = 0;
+    let resumableCount = 0;
+    let waitingDecisionCount = 0;
+    let markedNeedsInspectionCount = 0;
+
+    for (const row of rows) {
+      if (row.task === null) {
+        corruptRowCount += 1;
+        entries.push({
+          taskId: row.taskId,
+          previousStatus: null,
+          status: "needs_inspection",
+          outcome: "corrupt_row",
+          blockers: ["任务持久化记录损坏，已隔离为只读异常条目，不影响其他任务。"],
+          failureCodes: ["task_data_invalid"],
+          remainingBudget: null,
+        });
+        continue;
+      }
+      const task = row.task;
+      const previousStatus = task.status;
+      try {
+        let remainingBudget: StartupTaskReconciliationEntry["remainingBudget"] = null;
+        const evidenceDirValid = isPathInsideOrEqual(task.evidenceDir, this.evidenceBaseDir);
+        const orchestrator = evidenceDirValid ? new V02COrchestrator(this.stateStore, task.evidenceDir) : null;
+        if (orchestrator !== null) {
+          try {
+            const usage = orchestrator.getUsage(task.taskId);
+            remainingBudget = { ...usage.remaining };
+          } catch {
+            remainingBudget = null;
+          }
+        }
+        if (task.status === "cancelled") {
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: task.status,
+            outcome: "cancelled",
+            blockers: [],
+            failureCodes: [],
+            remainingBudget,
+          });
+          continue;
+        }
+        if (task.status === "blocked" || task.status === "failed") {
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: task.status,
+            outcome: "terminal",
+            blockers: task.statusReason ? [task.statusReason] : [],
+            failureCodes: task.failureCode ? [task.failureCode] : [],
+            remainingBudget,
+          });
+          continue;
+        }
+        const lease = this.stateStore.getWorkspaceLease(task.workspaceKey);
+        const activeWriterAlive =
+          lease !== null &&
+          lease.status === "active" &&
+          (isPidAlive(lease.holderPid) || (lease.childPid !== null && isPidAlive(lease.childPid)));
+        if (activeWriterAlive) {
+          activeWriterCount += 1;
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: task.status,
+            outcome: "blocked_active_writer",
+            blockers: [`活跃写入者仍在持有工作区租约（pid=${String(lease.holderPid)}${lease.childPid !== null ? `, childPid=${String(lease.childPid)}` : ""}），启动核查禁止接管。`],
+            failureCodes: ["writer_lease_busy"],
+            remainingBudget,
+          });
+          continue;
+        }
+        const bindingState = this.bindingFromTask(task);
+        const configuration = this.readConfiguration(bindingState.binding);
+        const configBlockers: string[] = [];
+        const configFailureCodes: string[] = [];
+        if (!evidenceDirValid) {
+          configBlockers.push("任务证据目录超出受控运行目录边界，禁止续跑。");
+          configFailureCodes.push("evidence_path_invalid");
+        }
+        if (bindingState.state !== "valid") {
+          configBlockers.push("任务冻结配置绑定缺失或与创建记录不一致，已保留现场并禁止续跑。");
+          configFailureCodes.push("binding_integrity_failed");
+        }
+        if (!configuration.valid) {
+          configBlockers.push("冻结角色配置快照缺失或完整性校验失败，已保留现场并禁止续跑。");
+          configFailureCodes.push("configuration_snapshot_invalid");
+        }
+        const inspection = orchestrator !== null
+          ? orchestrator.inspectRecovery(task.taskId, { readOnly: false })
+          : null;
+        if (inspection?.failureCodes.includes("budget_ledger_mismatch")) remainingBudget = null;
+        if (configBlockers.length > 0) {
+          let currentTask = this.readTask(task.taskId) ?? task;
+          if (currentTask.status !== "needs_inspection" && canTransitionTask(currentTask.status, "needs_inspection")) {
+            const nowIso = new Date().toISOString();
+            const reason = `启动核查阻断：${configBlockers.join(" ")}`;
+            const failureCode = configFailureCodes[0] ?? "binding_integrity_failed";
+            currentTask = this.stateStore.runInTransaction(() => {
+              const latest = this.readTask(task.taskId) ?? currentTask;
+              if (latest.status === "needs_inspection" || !canTransitionTask(latest.status, "needs_inspection")) {
+                return latest;
+              }
+              const updated = this.stateStore.updateTask({
+                taskId: latest.taskId,
+                expectedStateVersion: latest.stateVersion,
+                status: "needs_inspection",
+                statusReason: reason,
+                failureCode,
+                updatedAt: nowIso,
+              });
+              this.stateStore.appendEvent({
+                taskId: updated.taskId,
+                requirementVersion: updated.currentRequirementVersion,
+                eventType: "task_status_changed",
+                processingResult: "applied",
+                payload: { from: latest.status, to: "needs_inspection", reason, failureCode },
+                createdAt: nowIso,
+              });
+              this.stateStore.appendEvent({
+                taskId: updated.taskId,
+                requirementVersion: updated.currentRequirementVersion,
+                eventType: "recovery_blocked",
+                processingResult: "applied",
+                rejectionReason: reason,
+                payload: {
+                  verdict: "needs_inspection",
+                  source: "startup_reconciliation",
+                  failureCodes: [...new Set([...configFailureCodes, ...(inspection?.failureCodes ?? [])])],
+                },
+                createdAt: nowIso,
+              });
+              return updated;
+            });
+          }
+          const newlyMarked = previousStatus !== "needs_inspection" && currentTask.status === "needs_inspection";
+          if (newlyMarked) markedNeedsInspectionCount += 1;
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: currentTask.status,
+            outcome: newlyMarked ? "marked_needs_inspection" : "already_needs_inspection",
+            blockers: [...new Set([...configBlockers, ...(inspection?.blockers ?? [])])],
+            failureCodes: [...new Set([...configFailureCodes, ...(inspection?.failureCodes ?? [])])],
+            remainingBudget,
+          });
+          continue;
+        }
+        if (inspection === null) {
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: task.status,
+            outcome: "already_needs_inspection",
+            blockers: ["无法初始化恢复核查器。"],
+            failureCodes: ["unknown_process_state"],
+            remainingBudget,
+          });
+          continue;
+        }
+        if (inspection.verdict === "blocked_active_writer") {
+          activeWriterCount += 1;
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: inspection.taskStatus,
+            outcome: "blocked_active_writer",
+            blockers: inspection.blockers,
+            failureCodes: inspection.failureCodes,
+            remainingBudget,
+          });
+        } else if (inspection.verdict === "needs_inspection") {
+          const newlyMarked = previousStatus !== "needs_inspection" && inspection.taskStatus === "needs_inspection";
+          if (newlyMarked) markedNeedsInspectionCount += 1;
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: inspection.taskStatus,
+            outcome: newlyMarked ? "marked_needs_inspection" : "already_needs_inspection",
+            blockers: inspection.blockers,
+            failureCodes: inspection.failureCodes,
+            remainingBudget,
+          });
+        } else if (inspection.verdict === "waiting_decision") {
+          waitingDecisionCount += 1;
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: inspection.taskStatus,
+            outcome: inspection.failureCodes.includes("decision_expired") ? "waiting_decision_expired" : "waiting_decision",
+            blockers: inspection.blockers,
+            failureCodes: inspection.failureCodes,
+            remainingBudget,
+          });
+        } else if (inspection.verdict === "resumable") {
+          resumableCount += 1;
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: inspection.taskStatus,
+            outcome: "clean_resumable",
+            blockers: [],
+            failureCodes: [],
+            remainingBudget,
+          });
+        } else if (inspection.verdict === "cancelled") {
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: inspection.taskStatus,
+            outcome: "cancelled",
+            blockers: [],
+            failureCodes: [],
+            remainingBudget,
+          });
+        } else {
+          entries.push({
+            taskId: task.taskId,
+            previousStatus,
+            status: inspection.taskStatus,
+            outcome: "terminal",
+            blockers: inspection.blockers,
+            failureCodes: inspection.failureCodes,
+            remainingBudget,
+          });
+        }
+      } catch (error: unknown) {
+        corruptRowCount += 1;
+        const safe = sanitizeThrownError(error);
+        entries.push({
+          taskId: task.taskId,
+          previousStatus,
+          status: "needs_inspection",
+          outcome: "corrupt_row",
+          blockers: [`启动核查隔离单条异常任务：${redactText(safe.message)}`],
+          failureCodes: ["task_data_invalid"],
+          remainingBudget: null,
+        });
+      }
+    }
+
+    const report: StartupReconciliationReport = {
+      checkedAt,
+      totalTasks: rows.length,
+      inspectedCount: entries.length,
+      corruptRowCount,
+      activeWriterCount,
+      resumableCount,
+      waitingDecisionCount,
+      markedNeedsInspectionCount,
+      entries,
+    };
+    this.startupReconciliation = report;
+    return report;
   }
 
   private pathIsolationIssues(
@@ -1476,13 +1783,22 @@ export class WorkbenchTaskService {
     } else {
       canResume = true;
     }
-    const recoveryNotice = viewOnlyAfterRestart
-      ? canResume
-        ? "服务重启或进程结束后不会自动续跑；安全检查通过，请确认后手动点击“安全恢复执行”。"
-        : "服务重启或进程结束后不会自动续跑状态不明的任务；当前只读取已持久化状态、快照和证据。"
-      : recoveryInspection !== null && recoveryInspection.verdict === "needs_inspection"
-        ? `恢复前安全检查未通过：${recoveryInspection.summary}`
-        : null;
+    const effectiveRecoveryVerdict =
+      (bindingState.state !== "valid" || !configuration.valid) &&
+      recoveryInspection?.verdict === "resumable"
+        ? "needs_inspection"
+        : (recoveryInspection?.verdict ?? null);
+    const recoveryNotice = canResume && task.status === "ready_for_delivery"
+      ? "终审已通过，汇总报告尚未落库。安全恢复只补齐报告，不再执行角色或扣减额度。"
+      : effectiveRecoveryVerdict === "blocked_active_writer"
+      ? "检测到活跃写入者仍在持有工作区租约，禁止接管或并发启动第二个写入者。"
+      : viewOnlyAfterRestart
+        ? canResume
+          ? "服务重启或进程结束后不会自动续跑；安全检查通过，请确认后手动点击“安全恢复执行”。"
+          : "服务重启或进程结束后不会自动续跑状态不明的任务；当前只读取已持久化状态、快照和证据。"
+        : effectiveRecoveryVerdict === "needs_inspection"
+          ? `恢复前安全检查未通过：${recoveryBlockers[0] ?? recoveryInspection?.summary ?? "存在待核查阻断项。"}`
+          : null;
     let result: WorkbenchTaskView["result"] = detail === null
       ? {
           available: false, integrityValid: false, simulated: true, fixtureStatus: null,
@@ -1620,7 +1936,7 @@ export class WorkbenchTaskService {
           failureCode: node.failureCode,
         })),
       },
-      usage,
+      usage: recoveryFailureCodes.includes("budget_ledger_mismatch") ? null : usage,
       result,
       evidence: {
         total: evidenceAudit !== null ? evidenceAudit.total : (detail?.evidences.length ?? 0),
@@ -1652,7 +1968,7 @@ export class WorkbenchTaskService {
         inFlight,
         viewOnlyAfterRestart,
         notice: recoveryNotice,
-        verdict: recoveryInspection?.verdict ?? null,
+        verdict: effectiveRecoveryVerdict,
         canResume,
         blockers: [...new Set(recoveryBlockers)],
         failureCodes: [...new Set(recoveryFailureCodes)],
@@ -1918,6 +2234,13 @@ export class WorkbenchTaskService {
     const startedAt = new Date().toISOString();
     const execution = Promise.resolve()
       .then(async () => {
+        const runHooks = this.testHooks !== undefined &&
+          (this.testHooks.onStageStarted !== undefined || this.testHooks.afterStageCommitted !== undefined)
+          ? {
+              ...(this.testHooks.onStageStarted !== undefined ? { onStageStarted: this.testHooks.onStageStarted } : {}),
+              ...(this.testHooks.afterStageCommitted !== undefined ? { afterStageCommitted: this.testHooks.afterStageCommitted } : {}),
+            }
+          : undefined;
         if (params.mode === "initial") {
           const limits = params.limits ?? DEFAULT_BUDGETS;
           await runV02CFourRoleTask({
@@ -1936,6 +2259,7 @@ export class WorkbenchTaskService {
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
               ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
               : {}),
+            ...(runHooks !== undefined ? { testHooks: runHooks } : {}),
           });
         } else {
           await resumeV02CFourRoleTask({
@@ -1948,6 +2272,7 @@ export class WorkbenchTaskService {
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
               ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
               : {}),
+            ...(runHooks !== undefined ? { testHooks: runHooks } : {}),
           });
         }
       })
@@ -1982,7 +2307,9 @@ export class WorkbenchTaskService {
           isPathInsideOrEqual(params.workspaceParent, managedWorkspaceRoot) &&
           comparableFilesystemPath(params.workspaceParent) !== comparableFilesystemPath(managedWorkspaceRoot)
         ) {
-          await rm(params.workspaceParent, { recursive: true, force: true }).catch(() => undefined);
+          // Stage-specific directories are owned by their creators. Never recursively
+          // remove another invocation's workspace or an unconfirmed writer's files.
+          await rmdir(params.workspaceParent).catch(() => undefined);
         }
         this.inFlight.delete(params.taskId);
       });
@@ -2475,6 +2802,27 @@ export class WorkbenchTaskService {
     }
     if (beforeView.binding.executionMode === V03C_EXECUTION_MODE) {
       await this.assertIsolatedProjectMatchesBinding(beforeView.binding, "恢复执行");
+      if (this.inFlight.has(taskId)) {
+        const refreshed = this.loadTask(taskId);
+        const refreshedView = this.viewTask(refreshed);
+        if (refreshed.status === "queued" || refreshed.status === "running") {
+          return {
+            started: false,
+            alreadyRunning: true,
+            idempotent: true,
+            verdict: "resumable",
+            nextReadyNodeIds: refreshedView.recovery.nextReadyNodeIds,
+            reason: "任务已在当前服务中运行，未重复启动或扣减额度。",
+            task: refreshedView,
+          };
+        }
+        throw new WorkbenchTaskError(
+          409,
+          "task_in_flight",
+          `任务当前正在收尾（${refreshed.status}），暂不能恢复执行。`,
+          { taskStatus: refreshed.status },
+        );
+      }
     }
     const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
     type ResumeTxResult =

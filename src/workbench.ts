@@ -11,7 +11,12 @@ import { RoleConfigStore } from "./roleConfigStore.js";
 import { RoleConfigError } from "./roleConfigTypes.js";
 import { SqliteStateStore } from "./stateStore.js";
 import { WorkbenchReviewService } from "./workbenchReviewService.js";
-import { WorkbenchTaskError, WorkbenchTaskService } from "./workbenchTaskService.js";
+import {
+  WorkbenchTaskError,
+  WorkbenchTaskService,
+  type StartupReconciliationReport,
+  type WorkbenchTaskServiceOptions,
+} from "./workbenchTaskService.js";
 
 export interface GitChangedEntry {
   readonly path: string;
@@ -976,6 +981,7 @@ interface ServerOptions {
   readonly evidenceBaseDir?: string;
   readonly webDistDir?: string;
   readonly quiet?: boolean;
+  readonly taskTestHooks?: WorkbenchTaskServiceOptions["testHooks"];
 }
 
 export interface WorkbenchServerHandle {
@@ -985,6 +991,7 @@ export interface WorkbenchServerHandle {
   readonly url: string;
   readonly store: WorkbenchStore;
   readonly tasks: WorkbenchTaskService;
+  readonly startupReconciliation: StartupReconciliationReport;
   close(): Promise<void>;
 }
 
@@ -1000,6 +1007,7 @@ const MIME: Readonly<Record<string, string>> = {
 };
 
 function sendJson(res: ServerResponse, status: number, payload: unknown, headers: Record<string, string | string[]> = {}): void {
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -1108,7 +1116,9 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     stateDbPath: dbPath,
     evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
     inspectProject: (projectPath) => service.inspect(projectPath),
+    ...(options.taskTestHooks !== undefined ? { testHooks: options.taskTestHooks } : {}),
   });
+  const startupReconciliation = taskService.reconcileOnStartup();
   const reviewService = new WorkbenchReviewService({ stateStore, taskService });
   const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
   const sessionToken = randomBytes(32).toString("base64url");
@@ -1442,6 +1452,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     url,
     store,
     tasks: taskService,
+    startupReconciliation,
     close: async () => {
       await new Promise<void>((resolve) => {
         let settled = false;

@@ -59,3 +59,7 @@ V03-B3 在现有 Vue 3 + TypeScript 本地工作台与回环 HTTP 服务上，�
 - `test/workbenchControlsService.test.ts`：覆盖 `human_ambiguity_review` → 人工裁决升级 R2 → 作废 R1 → 手动安全恢复重测重审至 `ready_for_delivery`、重复/冲突/跨任务/无效选项/过期/版本冲突裁决、硬性检查不可绕过、运行中与等待裁决取消、失联进程租约转入 `needs_inspection`、重启后只读与安全恢复、证据篡改与活跃写锁阻断。
 - `test/workbenchControlsApi.test.ts`：覆盖 401/403/405/400 安全拦截、端到端 HTTP 裁决与恢复、幂等重放、跨任务隔离、取消防复活及重启服务实例后的 HTTP 恢复流程。
 - `test/workbenchControlsBrowser.test.ts`：覆盖真实 Chrome 桌面（1440×980）与窄屏（390px）的裁决选项布局，以及键盘选择、页面停留至裁决过期、提交后 R2 恢复至离线可交付、二次确认取消、失联租约阻断与重启后刷新不自动续跑。
+
+## V04-A 后台续跑与重启核查延伸
+
+服务启动核查（`reconcileOnStartup`）、关页续跑、跨阶段持有租约、终审补报告、单行损坏隔离及四类 `SIGKILL` 重启回归详见 [V04-A 后台续跑与服务重启恢复说明](v04a-recovery.md)。

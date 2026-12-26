@@ -765,7 +765,12 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       sanitizedError: params.sanitizedError === undefined || params.sanitizedError === null ? null : redactText(params.sanitizedError),
       reportPath: reportRelPath,
     };
-    if (params.writeReport) {
+    const stillOwnsWorkspace = (): boolean => {
+      if (workspaceLeaseToken === null) return true;
+      const lease = store.getWorkspaceLease(effectiveWorkspaceKey);
+      return lease?.taskId === activeTaskId && lease.leaseToken === workspaceLeaseToken;
+    };
+    if (params.writeReport && stillOwnsWorkspace()) {
       const dir = path.join(reportEvidenceBaseDir, collabId);
       await mkdir(dir, { recursive: true });
       const abs = path.join(dir, "report.json");
@@ -788,22 +793,25 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         const sha = computeFileSha256Sync(abs);
         if (sha !== null) {
           try {
-            orchestrator.getBaseOrchestrator().recordTaskEvidence(activeTaskId, {
-              evidenceType: "collab_report",
-              filePath: reportRelPath,
-              contentSha256: sha,
-              summary: {
-                collabId,
-                workflowMode: "four_role_v02c",
-                simulated: source.simulated,
-                status: report.status,
-                deliveryEligible: report.deliveryEligible,
-                failureCode: report.failureCode,
-              },
+            store.runInTransaction(() => {
+              if (!stillOwnsWorkspace()) return;
+              orchestrator.getBaseOrchestrator().recordTaskEvidence(activeTaskId, {
+                evidenceType: "collab_report",
+                filePath: reportRelPath,
+                contentSha256: sha,
+                summary: {
+                  collabId,
+                  workflowMode: "four_role_v02c",
+                  simulated: source.simulated,
+                  status: report.status,
+                  deliveryEligible: report.deliveryEligible,
+                  failureCode: report.failureCode,
+                },
+              });
+              if (!previousReportWasAuthorizedSuccess) {
+                orchestrator.getBaseOrchestrator().setTaskCollabId(activeTaskId, collabId);
+              }
             });
-            if (!previousReportWasAuthorizedSuccess) {
-              orchestrator.getBaseOrchestrator().setTaskCollabId(activeTaskId, collabId);
-            }
           } catch {
             // Final report persistence is best-effort if task is already terminal or integrity is under inspection.
           }
@@ -1299,7 +1307,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           orchestratorDecision: cancelledRecovery
             ? `Task cancellation confirmed and preserved: ${recovery.summary}`
             : `Resume refused by recovery audit (${recovery.verdict}).`,
-          writeReport: true,
+          writeReport: recovery.verdict !== "blocked_active_writer",
         });
       }
       if (effectiveTempWorkspaceParent !== undefined) {
@@ -1347,7 +1355,6 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         existingLease.taskId === activeTaskId &&
         existingLease.status === "active";
       if (!validPreAcquired) {
-        workspaceLeaseToken = null;
         return await finalizeReport({
           status: "blocked",
           deliveryEligible: false,
@@ -1360,7 +1367,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               ? `Pre-acquired workspace lease for "${effectiveWorkspaceKey}" is no longer active for task ${activeTaskId} (status=${existingLease.status}, owner=${existingLease.taskId}).`
               : `Pre-acquired workspace lease for "${effectiveWorkspaceKey}" was released or missing before dispatch.`,
           orchestratorDecision: "Blocked because pre-acquired workspace single-writer lease was no longer valid before dispatch.",
-          writeReport: true,
+          writeReport: false,
         });
       }
     } else {
@@ -1376,7 +1383,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           failureCode: leaseRes.failureCode,
           stopReason: leaseRes.reason,
           orchestratorDecision: "Blocked by workspace single-writer lease before any role dispatch.",
-          writeReport: true,
+          writeReport: false,
         });
       }
       workspaceLeaseToken = leaseRes.lease.leaseToken;
@@ -1648,6 +1655,15 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         });
       }
       const { node, attempt } = startRes;
+      const stageHookInfo = {
+        taskId: activeTaskId,
+        nodeId: node.nodeId,
+        nodeKey: node.nodeKey,
+        nodeType: node.nodeType,
+        round: node.round,
+        requirementVersion: node.requirementVersion,
+        attemptId: attempt.attemptId,
+      } as const;
       const policy = orchestrator.getPolicy(activeTaskId);
       const usageSnapshot = orchestrator.getUsage(activeTaskId);
       const remainingBefore = Math.max(0, policy.maxTaskMs - usageSnapshot.elapsedExecutionMs);
@@ -1663,6 +1679,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       };
 
       try {
+        await options.testHooks?.onStageStarted?.(stageHookInfo);
         const realRoleDelayMs =
           node.nodeType === "verify"
             ? 0
@@ -2240,6 +2257,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             ...(disposition === "requirement_ambiguous" ? { decisionRequest: { issueKey: `ambiguity:req-v${String(node.requirementVersion)}:review`, question: "清除筛选后，旧本地存储中的 uncertain 是否还能恢复筛选？", description: "Reviewer 发现冻结验收单 AC-3 没有明确旧缓存恢复规则，不能由模型多数同意或人工口头批准绕过；需选择澄清后的需求版本，旧测试、审查和授权将全部失效。", options: buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: req.rawRequirement }), recommendedOption: "url_only" } } : {}),
           });
           if (action.kind === "approved") {
+            await options.testHooks?.afterStageCommitted?.(stageHookInfo);
             const taskBeforeAuthorization = store.getTask(activeTaskId);
             if (
               executionAbort.signal.aborted ||
@@ -2276,6 +2294,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           }
         }
         stagesExecuted += 1;
+        await options.testHooks?.afterStageCommitted?.(stageHookInfo);
         if (options.maxStagesToExecute !== undefined && stagesExecuted >= options.maxStagesToExecute) {
           const currentTask = store.getTask(activeTaskId);
           const remainingReady = currentTask !== null && currentTask.status !== "waiting_decision"

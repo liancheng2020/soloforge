@@ -28,6 +28,7 @@ export async function seedTaskInDb(requirement: string, params: {
   readonly faults?: V02CFaults;
   readonly maxStagesToExecute?: number;
   readonly executeInitial?: boolean;
+  readonly maxRoleStarts?: number;
 }): Promise<string> {
   const projectStore = new WorkbenchStore(params.db);
   const projectService = new ProjectService(projectStore);
@@ -45,7 +46,7 @@ export async function seedTaskInDb(requirement: string, params: {
   const taskEvidenceDir = path.join(params.evidenceDir, taskId);
   const workspaceKey = `v03b1-offline-${taskId}`;
   const workspaceParent = path.join(os.tmpdir(), "soloforge-v03b1-workspaces", taskId);
-  const limits: V02CLimits = { ...V02C_LIMIT_DEFAULTS };
+  const limits: V02CLimits = { ...V02C_LIMIT_DEFAULTS, maxRoleStarts: params.maxRoleStarts ?? V02C_LIMIT_DEFAULTS.maxRoleStarts };
   const faults: V02CFaults = params.faults ?? {};
   try {
     const project = projectStore.get(params.projectId)!;

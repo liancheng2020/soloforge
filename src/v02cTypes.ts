@@ -4,6 +4,7 @@ import type {
   CandidateAuthorizationResult,
   CandidateStatus,
   NodeRole,
+  NodeType,
   TaskDetailSnapshot,
   TaskRecord,
   TaskStatus,
@@ -287,6 +288,22 @@ export interface V02CRunOptions {
   readonly clock?: V02CClock;
   readonly signal?: AbortSignal;
   readonly preAcquiredWorkspaceLeaseToken?: string;
+  readonly testHooks?: V02CRunTestHooks;
+}
+
+export interface V02CStageHookInfo {
+  readonly taskId: string;
+  readonly nodeId: string;
+  readonly nodeKey: string;
+  readonly nodeType: NodeType;
+  readonly round: number;
+  readonly requirementVersion: number;
+  readonly attemptId: string;
+}
+
+export interface V02CRunTestHooks {
+  readonly onStageStarted?: (info: V02CStageHookInfo) => void | Promise<void>;
+  readonly afterStageCommitted?: (info: V02CStageHookInfo) => void | Promise<void>;
 }
 
 export interface V02CHardCheckResult {
