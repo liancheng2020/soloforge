@@ -10,6 +10,7 @@ import { rmdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { buildV02CConfigSnapshot, resumeV02CFourRoleTask, runV02CFourRoleTask } from "./v02cRunner.js";
+import { ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
 import { V02COrchestrator } from "./v02cOrchestrator.js";
 import { matchesWorkbenchExecutionProfile } from "./taskOrchestrator.js";
 import { resolveV02CLimits } from "./v02cPolicies.js";
@@ -1662,6 +1663,15 @@ export class WorkbenchTaskService {
     return configuration;
   }
 
+  // Polling follows the task's writer, even when another service owns the run.
+  // Local cancellation, scheduling and idempotency still use the local map.
+  private executionInFlight(task: TaskRecord): boolean {
+    if (this.inFlight.has(task.taskId)) return true;
+    const lease = this.stateStore.getWorkspaceLease(task.workspaceKey);
+    return lease?.taskId === task.taskId && lease.status === "active" && validLeaseTime(lease.expiresAt, Date.now()) &&
+      (isPidAlive(lease.holderPid) || (lease.childPid !== null && isPidAlive(lease.childPid)));
+  }
+
   private viewTask(task: TaskRecord): WorkbenchTaskView {
     const bindingState = this.bindingFromTask(task);
     const binding = bindingState.binding;
@@ -1703,7 +1713,7 @@ export class WorkbenchTaskService {
         },
       );
     }
-    const inFlight = this.inFlight.has(task.taskId);
+    const inFlight = this.executionInFlight(task);
     const viewOnlyAfterRestart = !inFlight && (task.status === "queued" || task.status === "running" || task.status === "cancelling");
     const decisions: readonly V02CDecisionRecord[] = this.stateStore.listV02CDecisions(task.taskId);
     const nowMs = Date.now();
@@ -1769,7 +1779,7 @@ export class WorkbenchTaskService {
     let canResume = false;
     let resumeDisabledReason: string | null = null;
     if (inFlight) {
-      resumeDisabledReason = "任务正在当前服务中运行，无需重复恢复。";
+      resumeDisabledReason = "任务正在执行或收尾，无需重复恢复。";
     } else if (bindingState.state !== "valid") {
       resumeDisabledReason = "任务冻结绑定缺失或完整性校验失败，禁止恢复执行。";
     } else if (!configuration.valid) {
@@ -2034,7 +2044,7 @@ export class WorkbenchTaskService {
         taskId, title: binding.title, status: task.status, updatedAt: task.updatedAt,
         stateVersion: task.stateVersion, projectName: binding.project.name, executionMode: binding.executionMode,
         bindingIntegrity: "valid", progress: taskProgress(this.stateStore.listNodes(taskId)),
-        recovery: { inFlight: this.inFlight.has(taskId) },
+        recovery: { inFlight: this.executionInFlight(task) },
         result: { fixtureDeliveryEligible: false, realDeliveryAuthorized: false, verification: "unchecked", diagnostic: null },
       };
     } catch (error) {
@@ -2196,10 +2206,7 @@ export class WorkbenchTaskService {
       const lease = this.stateStore.getWorkspaceLease(workspaceKey);
       const task = this.readTask(taskId);
       if (
-        lease !== null &&
-        lease.leaseToken === leaseToken &&
-        lease.taskId === taskId &&
-        lease.status === "active" &&
+        ownsWorkspaceLease(lease, taskId, leaseToken) &&
         task?.status !== "waiting_decision"
       ) {
         this.stateStore.releaseWorkspaceLease(workspaceKey, leaseToken);
@@ -2279,8 +2286,12 @@ export class WorkbenchTaskService {
       .catch((error: unknown) => {
         const safe = sanitizeThrownError(error);
         try {
-          const task = this.readTask(params.taskId);
-          if (task !== null && (task.status === "queued" || task.status === "running")) {
+          this.stateStore.runInTransaction(() => {
+            const task = this.readTask(params.taskId);
+            if (!task || (task.status !== "queued" && task.status !== "running")) return;
+            const lease = this.stateStore.getWorkspaceLease(task.workspaceKey);
+            const token = params.preAcquiredWorkspaceLeaseToken;
+            if (token ? !ownsWorkspaceLease(lease, task.taskId, token) : lease !== null) return;
             const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
             orchestrator.markStopped(
               params.taskId,
@@ -2288,7 +2299,7 @@ export class WorkbenchTaskService {
               `离线 Mock 编排器调用异常：${redactText(safe.message)}`,
               "workbench_task_runner_error",
             );
-          }
+          });
         } catch {
           // Preserve the original runner failure; the persisted lease still prevents unsafe dispatch.
         }

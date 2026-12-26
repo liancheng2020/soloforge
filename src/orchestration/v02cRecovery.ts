@@ -7,6 +7,7 @@ import {
   type EvidenceIntegrityCheck,
   type EvidenceType,
   type ExecutionAttemptRecord,
+  type ExecutionNodeRecord,
   type OrchestrationEventRecord,
   type WorkspaceLeaseRecord,
   type NodeType,
@@ -16,7 +17,7 @@ import {
 } from "../stateTypes.js";
 import { isRecord } from "../types.js";
 import { V02C_LIMIT_CEILINGS } from "../v02cPolicies.js";
-import { hasUnconfirmedExit } from "./taskPrimitives.js";
+import { computeBufferSha256, computeRequirementDigest, hasUnconfirmedExit, ownsWorkspaceLease, validLeaseTime } from "./taskPrimitives.js";
 import { checkEvidenceDiskIntegrity } from "./v02cEvidence.js";
 import type { V02COrchestrator } from "../v02cOrchestrator.js";
 
@@ -73,9 +74,17 @@ const REQUIRED_EVIDENCE: Record<NodeType, readonly EvidenceType[]> = {
   review: ["review_report"],
 };
 
+// Only immutable fields, read back after storage redaction. A legacy request
+// without this binding can be displayed but cannot authorize a new version.
+export function decisionRequestDigest(d: V02CDecisionRecord): string {
+  return computeBufferSha256(JSON.stringify([
+    d.taskId, d.decisionId, d.issueKey, d.nodeId, d.attemptId, d.candidateId, d.requirementVersion,
+    d.question, d.description, d.options, d.recommendedOption, d.evidenceRefs, d.createdAt, d.expiresAt,
+  ]));
+}
+
 export function validDecisionDeadline(decision: V02CDecisionRecord): boolean {
-  const ms = Date.parse(decision.expiresAt);
-  return Number.isFinite(ms) && new Date(ms).toISOString() === decision.expiresAt;
+  return validLeaseTime(decision.expiresAt);
 }
 
 function validWaitingState(
@@ -90,7 +99,7 @@ function validWaitingState(
   const decisions = store.listV02CDecisions(task.taskId);
   const pending = decisions.filter(d => d.status === "pending");
   const request = events.findLast(e => e.eventType === "decision_requested" && e.requirementVersion === task.currentRequirementVersion);
-  if (!request || pending.length > 1) return false;
+  if (!request || request.processingResult !== "applied" || pending.length > 1) return false;
   const todo = pending[0] ?? decisions.find(d => d.status === "expired" && d.decisionId === request.payload["decisionId"]);
   if (!todo || !validDecisionDeadline(todo) || request.requirementVersion !== todo.requirementVersion ||
       request.payload["decisionId"] !== todo.decisionId || request.payload["issueKey"] !== todo.issueKey ||
@@ -98,19 +107,23 @@ function validWaitingState(
   const expires = Date.parse(todo.expiresAt);
   if (expires <= now) return true; // Preserve the normal expired-decision response.
   const policy = store.getV02CTaskPolicy(task.taskId);
-  return todo.status === "pending" && policy !== null && expires === Date.parse(todo.createdAt) + policy.decisionTtlMs;
+  return todo.status === "pending" && policy !== null && expires === Date.parse(todo.createdAt) + policy.decisionTtlMs &&
+    request.payload["requestDigest"] === decisionRequestDigest(todo) &&
+    !events.some(e => e.seq > request.seq && e.processingResult === "applied" &&
+      e.payload["decisionId"] === todo.decisionId &&
+      (e.eventType === "decision_expired" || e.eventType === "decision_resolved"));
 }
 
-export function usageMatchesAttempts(
+function usageMatchesAttempts(
   usage: readonly V02CUsageLedgerEntry[],
   attempts: readonly ExecutionAttemptRecord[],
-  finished?: ReadonlyMap<string | null, OrchestrationEventRecord>,
+  finished: ReadonlyMap<string | null, OrchestrationEventRecord>,
 ): boolean {
   const charges = new Map(usage.map(row => [row.attemptId, row]));
   return usage.length === attempts.length && !attempts.some(attempt => {
     const row = charges.get(attempt.attemptId);
     const verifier = attempt.role === "verifier";
-    const elapsed = finished?.get(attempt.attemptId)?.payload["elapsedMs"];
+    const elapsed = finished.get(attempt.attemptId)?.payload["elapsedMs"];
     return !row || row.quotaKey !== `attempt:${attempt.attemptId}` ||
       row.nodeId !== attempt.nodeId || row.role !== attempt.role || row.logicalRound !== attempt.round ||
       row.units !== 1 || row.category !== (verifier ? "programmatic_verify" : "role_start") ||
@@ -127,6 +140,67 @@ export function repositoryWriterConflict(store: V02COrchestrator["store"], task:
   const identity = parseIsolatedProjectConfig(task.configSnapshot)?.repositoryIdentity.commonDir;
   if (!identity) return null;
   return store.findRepositoryOwner(identity, task.taskId);
+}
+
+function requirementMatchesHistory(
+  store: V02COrchestrator["store"], task: TaskRecord, events: readonly OrchestrationEventRecord[],
+): boolean {
+  const req = store.getRequirementVersion(task.taskId, task.currentRequirementVersion);
+  const origin = events.find(e => e.requirementVersion === task.currentRequirementVersion &&
+    e.processingResult === "applied" && (e.eventType === "requirement_created" || e.eventType === "requirement_superseded"));
+  const frozen = events.findLast(e => e.requirementVersion === task.currentRequirementVersion &&
+    e.processingResult === "applied" && e.eventType === "requirement_frozen");
+  const binding = task.configSnapshot["v03b1"];
+  const fixture = isRecord(binding) ? binding["fixture"] : null;
+  if (!req || !origin) return false;
+  const rawDigest = origin.payload["rawRequirementDigest"];
+  if (rawDigest !== undefined && rawDigest !== computeBufferSha256(req.rawRequirement)) return false;
+  if (req.version === 1 && isRecord(fixture) && fixture["rawRequirement"] !== req.rawRequirement) return false;
+  if (frozen && (req.status !== "frozen" || frozen.payload["sourceDesignId"] !== req.sourceDesignId)) return false;
+  if (req.status !== "frozen") return req.status === "draft" && !origin.payload["requirementDigest"];
+  return req.frozenRequirementSummary !== null &&
+    req.requirementDigest === computeRequirementDigest(req.frozenRequirementSummary, req.acceptanceCriteria) &&
+    req.requirementDigest === (frozen ?? origin).payload["requirementDigest"];
+}
+
+function attemptsMatchHistory(
+  task: TaskRecord, attempts: readonly ExecutionAttemptRecord[], nodes: readonly ExecutionNodeRecord[],
+  starts: ReadonlyMap<string | null, OrchestrationEventRecord>,
+  finished: ReadonlyMap<string | null, OrchestrationEventRecord>,
+): boolean {
+  // Reconcile in both directions. A completed attempt cannot become a fresh
+  // ready node. Only a transient verifier failure permits another attempt.
+  const current = attempts.filter(a => a.requirementVersion === task.currentRequirementVersion);
+  const nodeById = new Map(nodes.map(n => [n.nodeId, n]));
+  const counts = new Map<string, number>();
+  for (const a of current) counts.set(a.nodeId, (counts.get(a.nodeId) ?? 0) + 1);
+  if (nodes.some(n => n.latestAttemptNo !== (counts.get(n.nodeId) ?? 0))) return false;
+  for (const a of current) {
+    const node = nodeById.get(a.nodeId);
+    if (!node || a.role !== node.role || a.round !== node.round || a.attemptNo > node.latestAttemptNo) return false;
+    if (a.status === "running" || hasUnconfirmedExit(a)) continue; // handled separately below
+    const start = starts.get(a.attemptId);
+    const end = finished.get(a.attemptId);
+    if (!start || !end || start.seq >= end.seq || [start, end].some(e =>
+        e.attemptNo !== a.attemptNo || e.leaseToken !== a.leaseToken || e.nodeId !== a.nodeId ||
+        e.requirementVersion !== a.requirementVersion || e.round !== a.round || e.payload["nodeType"] !== node.nodeType) ||
+        a.leaseStatus !== "released" || !validLeaseTime(a.leaseExpiresAt) ||
+        end.payload["outcome"] !== a.status || end.payload["failureCode"] !== a.failureCode ||
+        end.payload["exitConfirmed"] !== a.exitConfirmed || end.payload["artifactSealed"] !== a.artifactSealed ||
+        (end.eventType === "attempt_completed") !== (a.status === "completed")) return false;
+    if (node.nodeType === "verify" && a.status === "failed" &&
+        (!a.artifactSealed || a.exitConfirmed !== true)) return false;
+    const retry = node.nodeType === "verify" && a.status === "failed" &&
+      (a.failureCode === "verifier_error" || a.failureCode === "clean_replay_failed");
+    if (a.attemptNo < node.latestAttemptNo || node.status === "ready") {
+      if (!retry) return false;
+      continue;
+    }
+    const completed = a.status === "completed" ||
+      (node.nodeType === "verify" && a.status === "failed" && a.failureCode === "assertion_failed");
+    if (node.activeAttemptId !== null || node.status !== (completed ? "completed" : a.status)) return false;
+  }
+  return true;
 }
 
 export function inspectWorkflowRecovery(
@@ -172,6 +246,8 @@ export function inspectWorkflowRecovery(
   const runningAttempts = runningAttemptRecords.map((att) => att.attemptId);
   const budgetAudit = auditBudgetPolicyIntegrity(workflow, task);
   const events = workflow.store.listEvents(taskId);
+  const starts = new Map(events.filter(e => e.processingResult === "applied" &&
+    (e.eventType === "attempt_started" || e.eventType === "safe_retry_scheduled")).map(e => [e.attemptId, e]));
   const finished = new Map(events.filter(e => e.processingResult === "applied" &&
     (e.eventType === "attempt_completed" || e.eventType === "attempt_failed")).map(e => [e.attemptId, e]));
   const usage = workflow.store.listV02CUsage(taskId);
@@ -181,6 +257,15 @@ export function inspectWorkflowRecovery(
   }
 
   const nodes = workflow.store.listNodes(taskId).filter(n => n.requirementVersion === task.currentRequirementVersion);
+  if (!requirementMatchesHistory(workflow.store, task, events)) {
+    blockers.push("Requirement does not match its original or frozen record.");
+    failureCodes.push("requirement_snapshot_mismatch");
+  }
+
+  if (!attemptsMatchHistory(task, attempts, nodes, starts, finished)) {
+    blockers.push("Node, attempt and committed execution events disagree.");
+    failureCodes.push("execution_history_mismatch");
+  }
   for (const node of nodes) {
     if (node.status !== "completed") continue;
     const attempt = attempts.find(a => a.nodeId === node.nodeId && a.attemptNo === node.latestAttemptNo &&
@@ -202,9 +287,7 @@ export function inspectWorkflowRecovery(
   const allowedLeaseOwnedByCaller =
     lease !== null &&
     options?.allowedLeaseToken !== undefined &&
-    lease.leaseToken === options.allowedLeaseToken &&
-    lease.taskId === taskId &&
-    lease.status === "active";
+    ownsWorkspaceLease(lease, taskId, options.allowedLeaseToken);
   const leaseActiveAlive =
     lease !== null &&
     !allowedLeaseOwnedByCaller &&
@@ -218,7 +301,10 @@ export function inspectWorkflowRecovery(
   // Keep the lease between stages. Only the transaction that sees a dead
   // owner and its sealed, committed attempt may retire that exact token.
   const checkpoint = attempts.find(a => a.attemptId === lease?.attemptId);
+  const dispatch = checkpoint && starts.get(checkpoint.attemptId);
   if (leaseActiveDead && lease && lease.taskId === taskId && lease.childPid === null &&
+      dispatch?.payload["workspaceLeaseDigest"] === computeBufferSha256(lease.leaseToken) &&
+      validLeaseTime(lease.expiresAt) &&
       checkpoint && checkpoint.holderPid === lease.holderPid && checkpoint.nodeId === lease.nodeId &&
       checkpoint.requirementVersion === task.currentRequirementVersion && checkpoint.leaseStatus === "released" &&
       checkpoint.exitConfirmed === true && checkpoint.artifactSealed && checkpoint.childPid === null &&

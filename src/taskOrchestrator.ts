@@ -169,6 +169,7 @@ export class TaskOrchestrator {
         payload: {
           version: 1,
           requirementDigest: reqDigest,
+          ...(workflowMode === "four_role_v02c" ? { rawRequirementDigest: computeBufferSha256(reqVersion.rawRequirement) } : {}),
         },
         createdAt: now,
       });
@@ -333,6 +334,10 @@ export class TaskOrchestrator {
         payload: {
           previousVersion: prevVersion,
           newVersion: nextVersion,
+          ...(task.workflowMode === "four_role_v02c" ? {
+            rawRequirementDigest: computeBufferSha256(reqRecord.rawRequirement),
+            requirementDigest: reqRecord.requirementDigest,
+          } : {}),
           reason: input.reason,
         },
         createdAt: now,

@@ -9,7 +9,7 @@ import {
   type EventProcessingResult,
   type NodeStatus,
 } from "../stateTypes.js";
-import { computeRequirementDigest, makeId } from "./taskPrimitives.js";
+import { computeRequirementDigest, makeId, ownsAttemptLease, validLeaseTime } from "./taskPrimitives.js";
 import type { SubmitCompletionInput, SubmitCompletionResult } from "./taskContracts.js";
 import { TaskEvidenceAudit } from "./evidenceAudit.js";
 import { validateCompletion } from "./completionValidation.js";
@@ -195,7 +195,7 @@ export class AttemptCompletion {
         if (
           input.leaseToken !== attempt.leaseToken ||
           attempt.leaseStatus !== "active" ||
-          Date.parse(attempt.leaseExpiresAt) <= nowMs
+          !validLeaseTime(attempt.leaseExpiresAt, nowMs)
         ) {
           return rejectAndLog(
             "rejected_lease_invalid",
@@ -213,12 +213,15 @@ export class AttemptCompletion {
 
         const workspaceLease = this.store.getWorkspaceLease(task.workspaceKey);
         if (
+          task.workflowMode === "four_role_v02c" ||
           input.workspaceLeaseToken != null ||
           (workspaceLease?.taskId === task.taskId && workspaceLease.attemptId === attempt.attemptId)
         ) {
           if (
             workspaceLease === null ||
             workspaceLease.status !== "active" ||
+            !validLeaseTime(workspaceLease.expiresAt, nowMs) ||
+            (task.workflowMode === "four_role_v02c" && !ownsAttemptLease(this.store, workspaceLease, attempt)) ||
             workspaceLease.holderPid !== process.pid ||
             workspaceLease.taskId !== task.taskId ||
             workspaceLease.attemptId !== attempt.attemptId ||

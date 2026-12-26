@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { getDisposableFixturePreview } from "../fixture.js";
 import { SqliteStateStore } from "../stateStore.js";
-import type { ExecutionAttemptRecord, TaskRecord } from "../stateTypes.js";
+import type { ExecutionAttemptRecord, TaskRecord, WorkspaceLeaseRecord } from "../stateTypes.js";
 import { isRecord, type NumberedAcceptanceCriterion } from "../types.js";
 
 export const DEFAULT_VERIFICATION_PLAN_VERSION = "v01-fixture-assertions-v1";
@@ -11,6 +11,33 @@ export const DEFAULT_ATTEMPT_LEASE_TTL_MS = 15 * 60 * 1_000;
 
 export function computeBufferSha256(content: Buffer | string): string {
   return createHash("sha256").update(content).digest("hex");
+}
+
+export function validLeaseTime(value: string, afterMs?: number): boolean {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && (afterMs === undefined || ms > afterMs) && new Date(ms).toISOString() === value;
+}
+
+export function ownsWorkspaceLease(
+  lease: WorkspaceLeaseRecord | null, taskId: string, token: string, nowMs = Date.now(),
+): boolean {
+  return lease !== null && lease.status === "active" && lease.taskId === taskId &&
+    lease.holderPid === process.pid && lease.leaseToken === token && validLeaseTime(lease.expiresAt, nowMs);
+}
+
+// The attempt token alone cannot identify the workspace generation.
+export function ownsAttemptLease(
+  store: SqliteStateStore, lease: WorkspaceLeaseRecord | null, attempt: ExecutionAttemptRecord,
+): boolean {
+  const now = Date.now();
+  if (!lease || !ownsWorkspaceLease(lease, attempt.taskId, lease.leaseToken, now) ||
+      lease.attemptId !== attempt.attemptId || lease.nodeId !== attempt.nodeId ||
+      attempt.holderPid !== lease.holderPid || attempt.leaseStatus !== "active" ||
+      !validLeaseTime(attempt.leaseExpiresAt, now)) return false;
+  const start = store.getAppliedEventByBusinessKey(attempt.taskId, `v02c:start:${attempt.attemptId}`);
+  return start?.leaseToken === attempt.leaseToken && start.attemptId === attempt.attemptId &&
+    start.nodeId === attempt.nodeId && start.requirementVersion === attempt.requirementVersion &&
+    start.payload["workspaceLeaseDigest"] === computeBufferSha256(lease.leaseToken);
 }
 
 export function hasUnconfirmedExit(attempt: ExecutionAttemptRecord): boolean {

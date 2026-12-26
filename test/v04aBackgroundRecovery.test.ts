@@ -353,8 +353,9 @@ async function waitForHttpTaskSettled(
     });
     assert.equal(res.status, 200);
     const task = record(record(res.json)["task"]);
-    const inFlight = record(task["recovery"])["inFlight"] === true;
-    if (!inFlight && typeof task["status"] === "string" && expectedStatuses.includes(task["status"])) {
+    const recovery = record(task["recovery"]);
+    if (!recovery["inFlight"] && recovery["verdict"] !== "blocked_active_writer" &&
+        typeof task["status"] === "string" && expectedStatuses.includes(task["status"])) {
       return task;
     }
     await new Promise((resolve) => setTimeout(resolve, 80));
@@ -787,6 +788,16 @@ describe("V04-A Background continuation and server restart recovery", () => {
     try {
       const { projectId } = await bootstrapProjectAndTemplate({ db, repoDir, name: "V04-A audit" });
       const cases = [
+        ["ready-again", "UPDATE execution_nodes SET status='ready' WHERE task_id=? AND node_type='design'", "execution_history_mismatch"],
+        ["attempt-cancelled", "UPDATE execution_attempts SET status='cancelled' WHERE task_id=?", "execution_history_mismatch"],
+        ["attempt-token", "UPDATE execution_attempts SET lease_token='changed' WHERE task_id=?", "execution_history_mismatch"],
+        ["event-version", "UPDATE events SET requirement_version=9 WHERE task_id=? AND event_type='attempt_completed'", "execution_history_mismatch"],
+        ["raw-requirement", "UPDATE requirement_versions SET raw_requirement='changed' WHERE task_id=?", "requirement_snapshot_mismatch"],
+        ["failed-verify", "UPDATE execution_attempts SET artifact_sealed=0 WHERE task_id=? AND role='verifier'", "execution_history_mismatch"],
+        ["option", "UPDATE v02c_decisions SET options_json=json_set(options_json,'$[0].requirementChange.rawRequirementSuffix','changed') WHERE task_id=?", "decision_state_invalid"],
+        ["shift", "UPDATE v02c_decisions SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ',created_at,'+1 day'), expires_at=strftime('%Y-%m-%dT%H:%M:%fZ',expires_at,'+1 day') WHERE task_id=?", "decision_state_invalid"],
+        ["rejected", "UPDATE events SET processing_result='rejected_stale' WHERE task_id=? AND event_type='decision_requested'", "decision_state_invalid"],
+        ["legacy-decision", "UPDATE events SET payload_json=json_remove(payload_json,'$.requestDigest') WHERE task_id=? AND event_type='decision_requested'", "decision_state_invalid"],
         ["design-missing", "DELETE FROM evidences WHERE task_id=? AND evidence_type='design_report'", "evidence_missing"],
         ["design-invalid", "UPDATE evidences SET valid=0 WHERE task_id=? AND evidence_type='design_report'", "evidence_missing"],
         ["quota-missing", "DELETE FROM v02c_usage_ledger WHERE task_id=?", "budget_ledger_mismatch"],
@@ -799,17 +810,18 @@ describe("V04-A Background continuation and server restart recovery", () => {
       for (const [key, sql, code] of cases) {
         const waiting = code === "decision_state_invalid";
         const id = await seedTaskInDb({
-          db, evidenceDir, projectId, key: "v04a-audit-" + key, title: key, maxStagesToExecute: 1,
-          scenario: waiting ? "human_ambiguity" : "normal", maxRoleStarts: 2,
+          db, evidenceDir, projectId, key: "v04a-audit-" + key, title: key,
+          scenario: waiting ? "human_ambiguity" : "normal",
+          ...(key === "failed-verify" ? { maxStagesToExecute: 4 } : { maxStagesToExecute: 1, maxRoleStarts: 2 }),
         });
         const decisionId = store.listV02CDecisions(id)[0]?.decisionId;
         store.runInTransactionWithConnection(raw => assert.equal(raw.prepare(sql).run(id).changes, 1));
-        fixtures.push({ id, key, decisionId, code, charges: store.listV02CUsage(id) });
+        fixtures.push({ id, key, decisionId, code, charges: store.listV02CUsage(id), attempts: store.listAttempts(id) });
       }
       const server = await startWorkbenchServer({ port: 0, dbPath: db, evidenceBaseDir: evidenceDir, webDistDir: WEB_DIST_DIR, quiet: true });
       try {
         const headers = { Cookie: await sessionCookie(server), Origin: server.url, "Content-Type": "application/json" };
-        for (const { id, key, code, decisionId, charges } of fixtures) {
+        for (const { id, key, code, decisionId, charges, attempts } of fixtures) {
           const entry = server.startupReconciliation.entries.find(e => e.taskId === id);
           assert.equal(entry?.outcome, "marked_needs_inspection", key);
           assert.ok(entry.failureCodes.includes(code), key);
@@ -825,7 +837,8 @@ describe("V04-A Background continuation and server restart recovery", () => {
             if (key === "no-todo") assert.equal(record(record(decide.json)["error"])["code"], "decision_cross_task");
           }
           assert.equal(store.getTask(id)?.currentRequirementVersion, 1);
-          assert.equal(store.listAttempts(id).length, 1);
+          assert.equal(attempts.length, key === "failed-verify" ? 4 : 1);
+          assert.deepEqual(store.listAttempts(id), attempts);
           assert.deepEqual(store.listV02CUsage(id), charges);
         }
       } finally { await server.close(); }
@@ -1065,6 +1078,56 @@ describe("V04-A Background continuation and server restart recovery", () => {
     }
   });
 
+  it("fences a developer that loses ownership before success, failure or cancellation", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-v04a-fence-"));
+    const db = path.join(tmp, "workbench.sqlite");
+    const evidenceDir = path.join(tmp, "evidence");
+    const store = new SqliteStateStore({ dbPath: db });
+    try {
+      const repoDir = await createSimpleRepo(path.join(tmp, "repo"), "v04a-fence");
+      const { projectId } = await bootstrapProjectAndTemplate({ db, repoDir, name: "V04-A fence" });
+      for (const mode of ["token", "replace", "invalid", "expired", "holder", "cancel", "failure"]) {
+        const id = await seedTaskInDb({ db, evidenceDir, projectId, key: "v04a-fence-" + mode,
+          title: mode, scenario: "normal", maxStagesToExecute: 2 });
+        const key = store.getTask(id)!.workspaceKey;
+        const snapshot = () => ({
+          task: store.getTask(id), lease: store.getWorkspaceLease(key), attempts: store.listAttempts(id),
+          events: store.listEvents(id), charges: store.listV02CUsage(id), nodes: store.listNodes(id),
+        });
+        let before: ReturnType<typeof snapshot> | undefined;
+        const server = await startWorkbenchServer({
+          port: 0, dbPath: db, evidenceBaseDir: evidenceDir, webDistDir: WEB_DIST_DIR, quiet: true,
+          taskTestHooks: { onStageStarted: info => {
+            if (info.taskId !== id || info.nodeType !== "develop") return;
+            const lease = store.getWorkspaceLease(key)!;
+            if (mode === "replace") {
+              assert.ok(store.releaseWorkspaceLease(key, lease.leaseToken));
+              assert.ok(store.acquireWorkspaceLease({ taskId: id, workspaceKey: key }).acquired);
+            } else {
+              store.runInTransactionWithConnection(raw => {
+                const sql = mode === "holder" ? "holder_pid=1" : mode === "invalid" ? "expires_at='invalid'" :
+                  mode === "expired" ? "expires_at='2020-01-01T00:00:00.000Z'" : "lease_token=?";
+                const query = raw.prepare("UPDATE workspace_leases SET " + sql + " WHERE task_id=?");
+                assert.equal((sql === "lease_token=?" ? query.run("replacement-" + mode, id) : query.run(id)).changes, 1);
+              });
+            }
+            if (mode === "cancel") new V02COrchestrator(store, path.join(evidenceDir, id)).cancelTask(id, "peer cancellation");
+            before = snapshot();
+            if (mode === "failure") throw new Error("injected failure after ownership change");
+          } },
+        });
+        try {
+          assert.equal((await server.tasks.resume(id, {})).started, true);
+          await server.tasks.waitForIdle();
+          assert.ok(before, mode);
+          assert.deepEqual(snapshot(), before, mode);
+          assert.equal(store.listCandidates(id).length, 0, mode);
+          assert.equal(store.listEvidences(id).some(e => e.evidenceType === "collab_report"), false, mode);
+        } finally { await server.close(); }
+      }
+    } finally { store.close(); await rm(tmp, { recursive: true, force: true }); }
+  });
+
   it("prevents duplicate dispatch/quota/candidates under concurrent resume and rejects stale/duplicate/late events", { timeout: 45_000 }, async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-v04a-conc-"));
     const db = path.join(tmp, "workbench.sqlite");
@@ -1137,7 +1200,11 @@ describe("V04-A Background continuation and server restart recovery", () => {
           assert.ok(peerOutcome.err instanceof WorkbenchTaskError && peerOutcome.err.code === "recovery_active_writer");
         }
 
+        await Promise.all([peerTaskService.waitForIdle(), server.tasks.waitForIdle()]);
         const done = await waitForHttpTaskSettled(server.url, cookie, concTaskId, ["ready_for_delivery"]);
+        assert.equal(record(done["recovery"])["verdict"], "already_terminal");
+        assert.equal(record(done["recovery"])["workspaceLease"], null);
+        assert.equal(peerStateStore.listEvidences(concTaskId).filter(e => e.evidenceType === "collab_report" && e.valid).length, 1);
         assert.equal(record(done["result"])["fixtureDeliveryEligible"], true);
         assert.equal(record(done["usage"])["roleStarts"], 5);
         assert.deepEqual(record(done["usage"])["roleStartsByRole"], { designer: 1, tester: 1, developer: 2, reviewer: 1, verifier: 0 });
@@ -1405,6 +1472,37 @@ describe("V04-A Background continuation and server restart recovery", () => {
         );
         assert.match(await page.locator(".task-detail").innerText(), /真实交付: false/);
         await takeShot(page, tmp, "desktop-reopened-completed.png");
+
+        // Another service owns the task. Hold it between approval and report registration.
+        const peerId = await seedTaskInDb({ db, evidenceDir, projectId, key: "v04a-peer-browser",
+          title: "跨实例收尾", scenario: "normal", maxStagesToExecute: 2 });
+        let releaseReport!: () => void;
+        const gate = new Promise<void>(resolve => { releaseReport = resolve; });
+        let notifyApproval!: () => void;
+        const approval = new Promise<void>(resolve => { notifyApproval = resolve; });
+        const owner = await startWorkbenchServer({
+          port: 0, dbPath: db, evidenceBaseDir: evidenceDir, webDistDir: WEB_DIST_DIR, quiet: true,
+          taskTestHooks: { afterStageCommitted: info => {
+            if (info.taskId !== peerId || info.nodeType !== "review") return undefined;
+            notifyApproval();
+            return gate;
+          } },
+        });
+        try {
+          assert.equal((await owner.tasks.resume(peerId, {})).started, true);
+          await Promise.race([approval, owner.tasks.waitForIdle().then(() => assert.fail("No approval checkpoint"))]);
+          const intermediate = server.tasks.get(peerId);
+          assert.equal(intermediate.status, "ready_for_delivery");
+          assert.equal(intermediate.recovery.inFlight, true);
+          assert.equal(intermediate.result.fixtureDeliveryEligible, false);
+          assert.equal(server.tasks.list().find(item => item.taskId === peerId)?.recovery.inFlight, true);
+          await page.goto(server.url + "/?task=" + peerId);
+          await page.locator(".task-detail").waitFor();
+          releaseReport();
+          await page.locator(".task-detail").getByText("✓ 离线可交付", { exact: true }).first().waitFor({ timeout: 10_000 });
+          assert.equal(server.tasks.get(peerId).recovery.inFlight, false);
+          assert.equal(server.tasks.get(peerId).usage?.roleStarts, 5);
+        } finally { releaseReport(); await owner.close(); }
 
         // Inspect SIGKILL crashed task -> needs_inspection & blockers & disabled resume on 1440px and 390px
         await page.goto(`${server.url}/?task=${encodeURIComponent(crashedTaskId)}`, { waitUntil: "domcontentloaded", timeout: 15_000 });

@@ -67,7 +67,8 @@ import type {
 import { isRecord, type BillingMode, type NumberedAcceptanceCriterion, type UsageDataSource } from "./types.js";
 import { resolveLatestTesterPlan, validateTesterPlanPair } from "./workbenchEvidenceValidator.js";
 import { readJsonRecordSync, evidenceDiskOk } from "./orchestration/v02cEvidence.js";
-import { inspectWorkflowRecovery, repositoryWriterConflict, usageMatchesAttempts, validDecisionDeadline } from "./orchestration/v02cRecovery.js";
+import { ownsAttemptLease, ownsWorkspaceLease } from "./orchestration/taskPrimitives.js";
+import { decisionRequestDigest, inspectWorkflowRecovery, repositoryWriterConflict, validDecisionDeadline } from "./orchestration/v02cRecovery.js";
 import { authorizeCurrentCandidate, persistedIndependenceFacts } from "./orchestration/v02cAuthorization.js";
 
 export interface V02CCreateTaskInput {
@@ -289,15 +290,25 @@ export class V02COrchestrator {
   readonly evidenceBaseDir: string;
   private readonly nowMs: () => number;
   private readonly base: TaskOrchestrator;
+  private readonly writerToken: () => string | null;
+
+  private assertWriter(taskId: string, token = this.writerToken()): void {
+    if (token === null) return;
+    const task = this.store.getTask(taskId);
+    if (!task || !ownsWorkspaceLease(this.store.getWorkspaceLease(task.workspaceKey), taskId, token)) {
+      throw new Error("Workspace lease expired or changed owner.");
+    }
+  }
 
   constructor(
     store: SqliteStateStore,
     evidenceBaseDir: string,
-    options?: { readonly now?: () => number },
+    options?: { readonly now?: () => number; readonly writerToken?: () => string | null },
   ) {
     this.store = store;
     this.evidenceBaseDir = path.resolve(evidenceBaseDir);
     this.nowMs = options?.now ?? (() => Date.now());
+    this.writerToken = options?.writerToken ?? (() => null);
     this.base = new TaskOrchestrator(store, this.evidenceBaseDir);
   }
 
@@ -472,6 +483,7 @@ export class V02COrchestrator {
       }
       const policy = this.getPolicy(task.taskId);
       // A manual decision requested after a stopped run also needs a durable reservation.
+      this.assertWriter(task.taskId);
       const reservation = this.store.getWorkspaceLease(task.workspaceKey);
       if (reservation && (reservation.taskId !== task.taskId || reservation.status === "blocked_unconfirmed_exit")) {
         return { ok: false, deduplicated: false, decision: null, failureCode: "writer_lease_busy", reason: "Cannot reserve this workspace." };
@@ -517,7 +529,7 @@ export class V02COrchestrator {
           createdAt: nowIso,
         });
       }
-      this.appendDecisionEvent(task, "decision_requested", decision);
+      this.appendDecisionEvent(task, "decision_requested", decision, { requestDigest: decisionRequestDigest(decision) });
       const lease = this.store.getWorkspaceLease(task.workspaceKey);
       if (lease !== null && lease.taskId === task.taskId && lease.status === "active") {
         this.store.updateWorkspaceLease({
@@ -774,6 +786,7 @@ export class V02COrchestrator {
   cancelTask(taskId: string, reason: string, workspaceLeaseToken?: string | null): CancelTaskResult {
     return this.store.runInTransaction<CancelTaskResult>(() => {
       const now = this.nowIso();
+      this.assertWriter(taskId, workspaceLeaseToken ?? this.writerToken());
       const taskBefore = this.store.getTask(taskId);
       if (taskBefore === null || taskBefore.status === "cancelled") {
         return this.base.cancelTask(taskId, reason, workspaceLeaseToken);
@@ -858,12 +871,7 @@ export class V02COrchestrator {
         }
       }
       const lease = this.store.getWorkspaceLease(task.workspaceKey);
-      if (
-        lease === null ||
-        lease.taskId !== task.taskId ||
-        lease.status !== "active" ||
-        lease.leaseToken !== input.workspaceLeaseToken
-      ) {
+      if (!ownsWorkspaceLease(lease, task.taskId, input.workspaceLeaseToken)) {
         return { started: false, failureCode: "writer_lease_busy", reason: `Workspace ${task.workspaceKey} is not held by task ${task.taskId} under the supplied token.`, quotaDenied: false };
       }
       if (node.nodeType === "develop") {
@@ -875,10 +883,11 @@ export class V02COrchestrator {
       const policy = this.getPolicy(task.taskId);
       const roleMaxLaunches = storedRoleLaunchLimits(task);
       const charges = this.store.listV02CUsage(task.taskId);
-      if (!usageMatchesAttempts(charges, this.store.listAttempts(task.taskId))) {
-        const reason = "Quota records no longer match the persisted attempts.";
-        this.markNeedsInspection(task.taskId, reason, "budget_ledger_mismatch");
-        return { started: false, failureCode: "budget_ledger_mismatch", reason, quotaDenied: false };
+      const inspection = this.inspectRecovery(task.taskId, { readOnly: true, allowedLeaseToken: input.workspaceLeaseToken });
+      if (!inspection.canResume) {
+        const failureCode = inspection.failureCodes[0] ?? "recovery_needs_inspection";
+        if (inspection.verdict === "needs_inspection") this.markNeedsInspection(task.taskId, inspection.summary, failureCode);
+        return { started: false, failureCode, reason: inspection.summary, quotaDenied: false };
       }
       const usage = summarizeV02CUsage(
         charges,
@@ -1003,6 +1012,7 @@ export class V02COrchestrator {
         attemptNo,
         leaseToken,
         candidateId: node.candidateId,
+        businessDedupKey: `v02c:start:${attemptId}`,
         eventType: safeRetry ? "safe_retry_scheduled" : "attempt_started",
         processingResult: "applied",
         payload: {
@@ -1011,6 +1021,7 @@ export class V02COrchestrator {
           role: node.role,
           executorKind: input.executorKind,
           executionMode: input.executionMode,
+          workspaceLeaseDigest: sha256(input.workspaceLeaseToken),
           quotaCategory: category,
           safeRetry,
           modelApiRequests: input.executionMode === "real_cli" ? null : 0,
@@ -1070,17 +1081,7 @@ export class V02COrchestrator {
     ) {
       throw new Error("Completion rejected: task, node, attempt requirement version or round mismatch.");
     }
-    if (Date.parse(attempt.leaseExpiresAt) <= Date.now()) {
-      throw new Error(`Completion rejected: attempt lease ${attempt.attemptId} is expired.`);
-    }
-    const workspaceLease = this.store.getWorkspaceLease(task.workspaceKey);
-    if (
-      workspaceLease === null ||
-      workspaceLease.status !== "active" ||
-      workspaceLease.taskId !== task.taskId ||
-      workspaceLease.attemptId !== attempt.attemptId ||
-      Date.parse(workspaceLease.expiresAt) <= Date.now()
-    ) {
+    if (!ownsAttemptLease(this.store, this.store.getWorkspaceLease(task.workspaceKey), attempt)) {
       throw new Error("Completion rejected: active workspace lease is not held by this attempt.");
     }
     return { task, node, attempt };
@@ -1174,7 +1175,10 @@ export class V02COrchestrator {
     if (attempt.nodeId !== node.nodeId || attempt.taskId !== task.taskId || attempt.status !== "running") {
       throw new Error(`Attempt ${input.attemptId} is not the active running attempt for ${node.nodeId}.`);
     }
-    if (node.activeAttemptId !== attempt.attemptId || attempt.leaseToken !== input.leaseToken) {
+    if (node.activeAttemptId !== attempt.attemptId || attempt.leaseToken !== input.leaseToken ||
+        node.latestAttemptNo !== attempt.attemptNo || node.requirementVersion !== task.currentRequirementVersion ||
+        attempt.requirementVersion !== task.currentRequirementVersion || node.round !== attempt.round ||
+        !ownsAttemptLease(this.store, this.store.getWorkspaceLease(task.workspaceKey), attempt)) {
       throw new Error(`Stale lease or active attempt mismatch while finishing ${input.attemptId}.`);
     }
     const nowMs = this.nowMs();
@@ -1360,7 +1364,10 @@ export class V02COrchestrator {
     reason: string,
     failureCode: string | null,
   ): TaskRecord {
-    return this.store.runInTransaction(() => this.setTaskStatus(taskId, target, reason, failureCode));
+    return this.store.runInTransaction(() => {
+      this.assertWriter(taskId);
+      return this.setTaskStatus(taskId, target, reason, failureCode);
+    });
   }
 
   private createNode(input: {

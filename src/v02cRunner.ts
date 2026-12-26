@@ -66,6 +66,7 @@ import {
   resolveV02CLimits,
   sortEvidenceByExecutionOrder,
 } from "./v02cPolicies.js";
+import { ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
 import { V02COrchestrator } from "./v02cOrchestrator.js";
 import { readV02CReport } from "./v02cReport.js";
 import {
@@ -564,7 +565,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
 
   if (options.resumeOnly !== true) await mkdir(evidenceBaseDir, { recursive: true });
   const store = new SqliteStateStore({ dbPath: stateDbPath });
-  let orchestrator = new V02COrchestrator(store, evidenceBaseDir, { now: () => clock.now() });
+  let workspaceLeaseToken: string | null = options.preAcquiredWorkspaceLeaseToken ?? null;
+  const runContext = { now: () => clock.now(), writerToken: () => workspaceLeaseToken };
+  let orchestrator = new V02COrchestrator(store, evidenceBaseDir, runContext);
   let activeTaskId = options.taskId ?? `task-v02c-${collabId.slice("v02c-".length)}`;
   let reportEvidenceBaseDir = evidenceBaseDir;
   let effectiveWorkspaceKey = options.workspaceKey ?? DEFAULT_WORKSPACE_KEY;
@@ -581,7 +584,6 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   let isolatedProjectConfig: V03CIsolatedProjectConfig | null = null;
   if (options.external) effectiveIndependencePolicy = options.independencePolicy ?? "strict_cross_model";
   let runtime: Awaited<ReturnType<typeof prepareRoles>> | undefined;
-  let workspaceLeaseToken: string | null = options.preAcquiredWorkspaceLeaseToken ?? null;
   let taskPersisted = false;
   let resumed = false;
   let unconfirmedExitOccurred = false;
@@ -768,7 +770,10 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
     const stillOwnsWorkspace = (): boolean => {
       if (workspaceLeaseToken === null) return true;
       const lease = store.getWorkspaceLease(effectiveWorkspaceKey);
-      return lease?.taskId === activeTaskId && lease.leaseToken === workspaceLeaseToken;
+      if (lease?.taskId !== activeTaskId || lease.leaseToken !== workspaceLeaseToken ||
+          lease.holderPid !== process.pid || !validLeaseTime(lease.expiresAt, Date.now())) return false;
+      // A rejected settlement must not silently become a task-level report.
+      return !store.listAttempts(activeTaskId).some(a => a.status === "running");
     };
     if (params.writeReport && stillOwnsWorkspace()) {
       const dir = path.join(reportEvidenceBaseDir, collabId);
@@ -905,7 +910,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       taskPersisted = true;
       activeTaskId = existing.taskId;
       reportEvidenceBaseDir = path.resolve(existing.evidenceDir);
-      orchestrator = new V02COrchestrator(store, reportEvidenceBaseDir, { now: () => clock.now() });
+      orchestrator = new V02COrchestrator(store, reportEvidenceBaseDir, runContext);
       if (existing.workflowMode !== "four_role_v02c") {
         return await finalizeReport({
           status: "blocked",
@@ -1349,11 +1354,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
 
     if (workspaceLeaseToken !== null) {
       const existingLease = store.getWorkspaceLease(effectiveWorkspaceKey);
-      const validPreAcquired =
-        existingLease !== null &&
-        existingLease.leaseToken === workspaceLeaseToken &&
-        existingLease.taskId === activeTaskId &&
-        existingLease.status === "active";
+      const validPreAcquired = ownsWorkspaceLease(existingLease, activeTaskId, workspaceLeaseToken);
       if (!validPreAcquired) {
         return await finalizeReport({
           status: "blocked",
@@ -1411,6 +1412,14 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       }
     };
 
+    const blockOwnedLease = (attemptId: string, reason: string): void => {
+      store.runInTransaction(() => {
+        const lease = store.getWorkspaceLease(effectiveWorkspaceKey);
+        if (lease && workspaceLeaseToken && ownsWorkspaceLease(lease, activeTaskId, workspaceLeaseToken) &&
+            lease.attemptId === attemptId) store.forceMarkWorkspaceLeaseBlocked(effectiveWorkspaceKey, reason);
+      });
+    };
+
     const abortStageForCancellation = async (
       node: ExecutionNodeRecord,
       attempt: ExecutionAttemptRecord,
@@ -1436,13 +1445,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           });
         } catch {
           unconfirmedExitOccurred = true;
-          const lease = store.getWorkspaceLease(effectiveWorkspaceKey);
-          if (lease !== null) {
-            store.forceMarkWorkspaceLeaseBlocked(
-              effectiveWorkspaceKey,
-              `Cancellation could not cleanly close attempt ${attempt.attemptId}; exit confirmation missing.`,
-            );
-          }
+          blockOwnedLease(attempt.attemptId, "Cancellation could not confirm attempt exit.");
           return await finalizeReport({
             status: "blocked",
             deliveryEligible: false,
@@ -1514,8 +1517,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       } catch (lifecycleError: unknown) {
         const lifecycleMessage = sanitizeThrownError(lifecycleError).message;
         try {
-          store.forceMarkWorkspaceLeaseBlocked(
-            effectiveWorkspaceKey,
+          blockOwnedLease(
+            params.attempt.attemptId,
             `Verifier exit unconfirmed and lifecycle close failed: ${lifecycleMessage}`,
           );
         } catch {
@@ -2367,10 +2370,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       const releaseWorkspaceKey = cur?.workspaceKey ?? effectiveWorkspaceKey;
       const lease = store.getWorkspaceLease(releaseWorkspaceKey);
       if (
-        lease !== null &&
-        lease.leaseToken === workspaceLeaseToken &&
-        lease.taskId === activeTaskId &&
-        lease.status === "active" &&
+        ownsWorkspaceLease(lease, activeTaskId, workspaceLeaseToken) &&
         cur?.status !== "waiting_decision"
       ) {
         try {
