@@ -628,7 +628,8 @@ describe("V03-B1 Workbench task service, SQLite and real V02-C orchestration", (
       assert.match(String(damaged.result.diagnostic?.message), /verification|验证|证据/);
       const listed = fixture.service.list().find((item) => item.taskId === created.task.taskId);
       assert.equal(listed?.result.fixtureDeliveryEligible, false);
-      assert.deepEqual(listed?.result.diagnostic, damaged.result.diagnostic);
+      assert.equal(listed?.result.verification, "unchecked");
+      assert.deepEqual(fixture.service.get(created.task.taskId).result.diagnostic, damaged.result.diagnostic);
     });
   });
 

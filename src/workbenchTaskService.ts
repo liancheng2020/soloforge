@@ -22,7 +22,7 @@ import {
 import { RoleConfigError, type ConfigurationSnapshotRecord, type RoleConfigurationResolution } from "./roleConfigTypes.js";
 import type { RoleConfigService } from "./roleConfigService.js";
 import { insertSnapshotRecord } from "./roleConfigStore.js";
-import type { SqliteStateStore } from "./stateStore.js";
+import { TaskRowError, type SqliteStateStore } from "./stateStore.js";
 import type {
   EvidenceRecord,
   ExecutionNodeRecord,
@@ -985,6 +985,33 @@ function isPathInsideOrEqual(targetPath: string, rootPath: string): boolean {
   return rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+function taskProgress(nodes: readonly ExecutionNodeRecord[]): Task.TaskListItem["progress"] {
+  const ordered = [...nodes].sort((left, right) =>
+    right.updatedAt.localeCompare(left.updatedAt) || right.nodeId.localeCompare(left.nodeId));
+  const active = ordered.find(node => node.status === "running") ?? ordered[0];
+  return {
+    totalNodes: nodes.length,
+    completedNodes: nodes.filter(node => node.status === "completed").length,
+    currentNode: active ? {
+      nodeId: active.nodeId, nodeKey: active.nodeKey, nodeType: active.nodeType,
+      role: active.role, round: active.round, status: active.status,
+    } : null,
+  };
+}
+
+function taskCursor(cursor: string | undefined): { createdAt: string; taskId: string } | null {
+  if (cursor === undefined) return null;
+  if (cursor.length <= 256 && /^[a-zA-Z0-9_-]+$/.test(cursor)) {
+    const decoded = Buffer.from(cursor, "base64url").toString("utf8");
+    const [createdAt, taskId, extra] = decoded.split("|");
+    if (createdAt && taskId && extra === undefined && Number.isFinite(Date.parse(createdAt)) &&
+        /^task-v03b1-[a-f0-9]{24}$/.test(taskId) && Buffer.from(decoded).toString("base64url") === cursor) {
+      return { createdAt, taskId };
+    }
+  }
+  throw new WorkbenchTaskError(400, "validation_error", "无效的任务分页游标。");
+}
+
 export class WorkbenchTaskService {
   private readonly store: WorkbenchStore;
   private readonly roleConfigService: RoleConfigService;
@@ -1278,12 +1305,7 @@ export class WorkbenchTaskService {
     };
   }
 
-  private viewTask(task: TaskRecord): WorkbenchTaskView {
-    const bindingState = this.bindingFromTask(task);
-    const binding = bindingState.binding;
-    let detail: TaskDetailSnapshot | null = null;
-    let usage: V02CUsageSummary | null = null;
-    let orchestrator: V02COrchestrator | null = null;
+  private readConfiguration(binding: StoredTaskBinding | null): WorkbenchTaskView["configuration"] {
     let configuration: WorkbenchTaskView["configuration"] = {
       valid: false,
       snapshotId: binding?.configuration.snapshotId ?? null,
@@ -1291,17 +1313,6 @@ export class WorkbenchTaskService {
       resolution: null,
       diagnostic: { code: "binding_invalid", message: "任务配置绑定缺失或已损坏，不能据此授权或执行。" },
     };
-    try {
-      orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
-      detail = orchestrator.getBaseOrchestrator().getTaskDetail(task.taskId);
-      usage = orchestrator.getUsage(task.taskId);
-    } catch (error: unknown) {
-      const safe = sanitizeThrownError(error);
-      configuration = {
-        ...configuration,
-        diagnostic: { code: "task_detail_unavailable", message: redactText(safe.message) },
-      };
-    }
     if (binding !== null) {
       try {
         const snapshot = this.roleConfigService.getSnapshot(binding.configuration.snapshotId);
@@ -1341,12 +1352,30 @@ export class WorkbenchTaskService {
         };
       }
     }
+    return configuration;
+  }
 
+  private viewTask(task: TaskRecord): WorkbenchTaskView {
+    const bindingState = this.bindingFromTask(task);
+    const binding = bindingState.binding;
+    let detail: TaskDetailSnapshot | null = null;
+    let usage: V02CUsageSummary | null = null;
+    let orchestrator: V02COrchestrator | null = null;
+    let configuration = this.readConfiguration(binding);
+    try {
+      orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+      detail = orchestrator.getBaseOrchestrator().getTaskDetail(task.taskId);
+      usage = orchestrator.getUsage(task.taskId);
+    } catch (error: unknown) {
+      const safe = sanitizeThrownError(error);
+      configuration = {
+        ...configuration,
+        diagnostic: { code: "task_detail_unavailable", message: redactText(safe.message) },
+      };
+    }
     const nodes: readonly ExecutionNodeRecord[] = detail?.nodes ?? [];
     const orderedNodes = [...nodes].sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.nodeId.localeCompare(right.nodeId));
-    const active = [...nodes].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.nodeId.localeCompare(left.nodeId)).find((node) => node.status === "running") ??
-      [...nodes].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.nodeId.localeCompare(left.nodeId))[0] ?? null;
-    const completed = nodes.filter((node) => node.status === "completed").length;
+    const progress = taskProgress(nodes);
     const evidenceIntegrity = detail?.evidenceIntegrity ?? [];
     const invalidEvidence = evidenceIntegrity.filter((item) => !item.valid);
     let evidenceAudit: TaskEvidenceAudit | null = null;
@@ -1412,7 +1441,9 @@ export class WorkbenchTaskService {
       activePendingDecisions.length > 0;
     let canCancel = false;
     let cancelDisabledReason: string | null = null;
-    if (
+    if (binding === null || !configuration.valid) {
+      cancelDisabledReason = "任务配置异常，仅允许查看。";
+    } else if (
       task.status === "queued" ||
       task.status === "running" ||
       task.status === "waiting_decision" ||
@@ -1577,16 +1608,7 @@ export class WorkbenchTaskService {
       binding,
       configuration,
       progress: {
-        totalNodes: nodes.length,
-        completedNodes: completed,
-        currentNode: active === null ? null : {
-          nodeId: active.nodeId,
-          nodeKey: active.nodeKey,
-          nodeType: active.nodeType,
-          role: active.role,
-          round: active.round,
-          status: active.status,
-        },
+        ...progress,
         nodes: orderedNodes.map((node) => ({
           nodeId: node.nodeId,
           nodeKey: node.nodeKey,
@@ -1653,9 +1675,17 @@ export class WorkbenchTaskService {
     };
   }
 
+  private readTask(taskId: string): TaskRecord | null {
+    try { return this.stateStore.getTask(taskId); }
+    catch (error) {
+      if (!(error instanceof TaskRowError)) throw error;
+      throw new WorkbenchTaskError(409, "task_data_invalid", "任务记录损坏，仅可查看列表诊断，原始记录已保留。");
+    }
+  }
+
   private loadTask(taskId: string): TaskRecord {
     if (!/^[A-Za-z0-9._-]{1,120}$/.test(taskId)) throw new WorkbenchTaskError(400, "validation_error", "taskId 无效。");
-    const task = this.stateStore.getTask(taskId);
+    const task = this.readTask(taskId);
     if (task === null || task.workflowMode !== "four_role_v02c" || task.configSnapshot["v03b1"] === undefined) {
       throw new WorkbenchTaskError(404, "task_not_found", "任务不存在。");
     }
@@ -1670,10 +1700,48 @@ export class WorkbenchTaskService {
     return this.viewTask(this.loadTask(taskId));
   }
 
-  list(): readonly WorkbenchTaskView[] {
-    return this.stateStore.listTasks()
-      .filter((task) => task.workflowMode === "four_role_v02c" && task.configSnapshot["v03b1"] !== undefined)
-      .map((task) => this.viewTask(task));
+  private listItem(taskId: string, task: TaskRecord | null): Task.TaskListItem {
+    const invalid: Task.TaskListItem = {
+      taskId, title: "任务配置损坏（只读）", status: "needs_inspection", updatedAt: task?.updatedAt ?? "",
+      stateVersion: task?.stateVersion ?? 0, projectName: null, executionMode: null,
+      bindingIntegrity: "invalid", progress: taskProgress([]), recovery: { inFlight: false },
+      result: {
+        fixtureDeliveryEligible: false, realDeliveryAuthorized: false, verification: "invalid",
+        diagnostic: { code: "task_data_invalid", message: "任务配置损坏，仅可查看诊断，原始记录已保留。" },
+      },
+    };
+    if (!task) return invalid;
+    try {
+      const { binding } = this.bindingFromTask(task);
+      if (!binding || !this.readConfiguration(binding).valid) return invalid;
+      return {
+        taskId, title: binding.title, status: task.status, updatedAt: task.updatedAt,
+        stateVersion: task.stateVersion, projectName: binding.project.name, executionMode: binding.executionMode,
+        bindingIntegrity: "valid", progress: taskProgress(this.stateStore.listNodes(taskId)),
+        recovery: { inFlight: this.inFlight.has(taskId) },
+        result: { fixtureDeliveryEligible: false, realDeliveryAuthorized: false, verification: "unchecked", diagnostic: null },
+      };
+    } catch (error) {
+      if (isRecord(error) && error["code"] === "ERR_SQLITE_ERROR") throw error;
+      return invalid;
+    }
+  }
+
+  listPage(limit = 20, cursor?: string): Task.TaskListPage {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      throw new WorkbenchTaskError(400, "validation_error", "limit 必须是 1 到 50 的整数。");
+    }
+    const rows = this.stateStore.listWorkbenchRows(limit + 1, taskCursor(cursor));
+    const last = rows[limit - 1];
+    return {
+      tasks: rows.slice(0, limit).map(row => this.listItem(row.taskId, row.task)),
+      nextCursor: rows.length > limit && last
+        ? Buffer.from(last.createdAt + "|" + last.taskId).toString("base64url") : null,
+    };
+  }
+
+  list(): readonly Task.TaskListItem[] {
+    return this.listPage().tasks;
   }
 
   private replayExistingTask(task: TaskRecord, keyHash: string, requestDigest: string): { readonly created: false; readonly task: WorkbenchTaskView } {
@@ -1694,7 +1762,7 @@ export class WorkbenchTaskService {
 
   findByIdempotencyKey(idempotencyKey: string): WorkbenchTaskView | null {
     const { taskId, keyHash } = this.taskIdForKey(idempotencyKey);
-    const task = this.stateStore.getTask(taskId);
+    const task = this.readTask(taskId);
     if (task === null) return null;
     const binding = this.bindingFromTask(task).binding;
     if (binding === null || binding.idempotency.keyHash !== keyHash) {
@@ -1810,7 +1878,7 @@ export class WorkbenchTaskService {
   private releasePreAcquiredLeaseIfActive(workspaceKey: string, leaseToken: string, taskId: string): void {
     try {
       const lease = this.stateStore.getWorkspaceLease(workspaceKey);
-      const task = this.stateStore.getTask(taskId);
+      const task = this.readTask(taskId);
       if (
         lease !== null &&
         lease.leaseToken === leaseToken &&
@@ -1886,7 +1954,7 @@ export class WorkbenchTaskService {
       .catch((error: unknown) => {
         const safe = sanitizeThrownError(error);
         try {
-          const task = this.stateStore.getTask(params.taskId);
+          const task = this.readTask(params.taskId);
           if (task !== null && (task.status === "queued" || task.status === "running")) {
             const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
             orchestrator.markStopped(
@@ -1930,7 +1998,7 @@ export class WorkbenchTaskService {
     const input = cleanTaskInput(raw, true);
     const { taskId, keyHash } = this.taskIdForKey(idempotencyKey);
     const requestDigest = taskRequestDigest(input);
-    const existing = this.stateStore.getTask(taskId);
+    const existing = this.readTask(taskId);
     if (existing !== null) {
       return this.replayExistingTask(existing, keyHash, requestDigest);
     }
@@ -1963,7 +2031,7 @@ export class WorkbenchTaskService {
     let outcome: { readonly kind: "created" | "existing"; readonly task: TaskRecord };
     try {
       outcome = this.stateStore.runInTransactionWithConnection((connection) => {
-        const existingNow = this.stateStore.getTask(taskId);
+        const existingNow = this.readTask(taskId);
         if (existingNow !== null) return { kind: "existing" as const, task: existingNow };
         const isolatedPathIssues = this.pathIsolationIssues(evaluation.project, taskId);
         if (isolatedPathIssues.length > 0) throw this.runtimePathOverlapError(isolatedPathIssues);
@@ -2002,7 +2070,7 @@ export class WorkbenchTaskService {
           evidenceDir: taskEvidenceDir,
           limits: input.budgets,
         });
-        const createdTask = this.stateStore.getTask(taskId);
+        const createdTask = this.readTask(taskId);
         if (createdTask === null) throw new Error(`Failed to reload committed task ${taskId}.`);
         return { kind: "created" as const, task: createdTask };
       });
@@ -2014,7 +2082,7 @@ export class WorkbenchTaskService {
         });
       }
       if (error instanceof WorkbenchTaskError) throw error;
-      const raced = this.stateStore.getTask(taskId);
+      const raced = this.readTask(taskId);
       if (raced !== null) {
         return this.replayExistingTask(raced, keyHash, requestDigest);
       }
@@ -2111,7 +2179,7 @@ export class WorkbenchTaskService {
           readonly error: WorkbenchTaskError;
         };
     const decideTx = this.stateStore.runInTransaction<DecideTxResult>(() => {
-      const latestTask = this.stateStore.getTask(taskId);
+      const latestTask = this.readTask(taskId);
       if (latestTask === null) {
         return {
           ok: false,
@@ -2178,7 +2246,7 @@ export class WorkbenchTaskService {
           error: new WorkbenchTaskError(statusCode, code, outcome.reason, {
             decisionId: normalizedDecisionId,
             failureCode: outcome.failureCode ?? null,
-            taskStatus: this.stateStore.getTask(taskId)?.status ?? latestTask.status,
+            taskStatus: this.readTask(taskId)?.status ?? latestTask.status,
           }),
         };
       }
@@ -2233,12 +2301,16 @@ export class WorkbenchTaskService {
       | { readonly kind: "error"; readonly error: WorkbenchTaskError }
       | { readonly kind: "outcome"; readonly outcome: ReturnType<V02COrchestrator["cancelTask"]> };
     const cancelTx = this.stateStore.runInTransaction<CancelTxResult>(() => {
-      const task = this.stateStore.getTask(taskId);
+      const task = this.readTask(taskId);
       if (task === null) {
         return {
           kind: "error",
           error: new WorkbenchTaskError(404, "task_not_found", `未找到任务：${taskId}`),
         };
+      }
+      const { binding } = this.bindingFromTask(task);
+      if (!binding || !this.readConfiguration(binding).valid) {
+        throw new WorkbenchTaskError(409, "task_data_invalid", "任务配置异常，仅允许查看。");
       }
       if (task.status === "cancelled") {
         return {
@@ -2416,7 +2488,7 @@ export class WorkbenchTaskService {
           readonly error: WorkbenchTaskError;
         };
     const resumeTx = this.stateStore.runInTransaction<ResumeTxResult>(() => {
-      const latestTask = this.stateStore.getTask(taskId);
+      const latestTask = this.readTask(taskId);
       if (latestTask === null) {
         return {
           ok: false,
@@ -2481,7 +2553,7 @@ export class WorkbenchTaskService {
               leaseRes.failureCode === "writer_lease_busy"
                 ? "blocked_active_writer"
                 : "needs_inspection",
-            taskStatus: this.stateStore.getTask(taskId)?.status ?? latestTask.status,
+            taskStatus: this.readTask(taskId)?.status ?? latestTask.status,
             blockers: [leaseRes.reason],
             failureCodes: [leaseRes.failureCode],
           }),

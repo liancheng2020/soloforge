@@ -1,3 +1,4 @@
+import { seedTaskInDb } from "./helpers/seedTask.js";
 import { launchBrowser } from "./helpers/browser.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -312,6 +313,149 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
     }
   });
 
+  it("V031-B pages through equal timestamps and presents malformed tasks read-only without losing selection", async t => {
+    const browser = await launchBrowser(t);
+    if (!browser) return;
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-page-"));
+    let server: WorkbenchServerHandle | undefined;
+    try {
+      const setup = await createSingleProjectBrowserSetup(tmp, "paging");
+      const taskId = await seedTaskInDb("分页回归", {
+        ...setup, key: "v031-page-valid", title: "正常任务", scenario: "normal", executeInitial: false,
+      });
+      const db = new DatabaseSync(setup.db);
+      try {
+        const insert = db.prepare(`INSERT INTO tasks (task_id, workflow_mode, workspace_key, baseline_ref,
+          status, config_snapshot_json, evidence_dir, created_at, updated_at)
+          VALUES (?, 'four_role_v02c', 'fixture', 'base', 'queued', ?, 'invalid', ?, ?)`);
+        for (let i = 1; i <= 21; i++) {
+          const at = "2022-01-01T00:00:00.000Z";
+          insert.run("task-v03b1-" + String(i).padStart(24, "0"), "{sensitive-marker", at, at);
+        }
+      } finally { db.close(); }
+      server = await startWorkbenchServer({ port: 0, dbPath: setup.db, evidenceBaseDir: setup.evidenceDir,
+        webDistDir: path.join(REPO_ROOT, "web", "dist"), quiet: true });
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+      page.setDefaultTimeout(12_000);
+      const errors: string[] = [];
+      page.on("pageerror", e => errors.push(e.message));
+      await page.goto(server.url);
+      const detailId = page.locator(".task-detail .task-id");
+      assert.equal((await detailId.innerText()).trim(), taskId);
+      const rows = page.locator(".task-item");
+      const firstIds = await rows.locator("code").allTextContents();
+      assert.equal(firstIds.length, 20);
+      assert.equal(await page.locator(".task-item:disabled").count(), 19);
+      assert.doesNotMatch(await page.locator(".task-list").innerText(), /sensitive-marker|离线通过/);
+      await page.getByRole("button", { name: "下一页" }).click();
+      await page.getByText(/第 2 页 · 2 条/).waitFor();
+      assert.equal(new Set([...firstIds, ...await rows.locator("code").allTextContents()]).size, 22);
+      assert.equal((await detailId.innerText()).trim(), taskId);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.getByRole("button", { name: "上一页" }).click();
+      await page.getByText(/第 1 页 · 20 条/).waitFor();
+      assert.deepEqual(await rows.locator("code").allTextContents(), firstIds);
+      await page.route("**/api/tasks", route => route.fulfill({ json: { tasks: [{}] } }));
+      await page.getByRole("button", { name: "刷新任务" }).click();
+      await page.getByRole("alert").filter({ hasText: "任务响应不完整" }).waitFor();
+      assert.equal(await detailId.count(), 0);
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await server?.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("V031-B rejects contradictory cancellation, incomplete budgets and unbound creation responses", async t => {
+    const browser = await launchBrowser(t);
+    if (!browser) return;
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-response-"));
+    let server: WorkbenchServerHandle | undefined;
+    try {
+      const setup = await createSingleProjectBrowserSetup(tmp, "response");
+      const taskId = await seedTaskInDb("取消响应", {
+        ...setup, key: "v031-cancel-response", title: "未取消", scenario: "normal", executeInitial: false,
+      });
+      server = await startWorkbenchServer({ port: 0, dbPath: setup.db, evidenceBaseDir: setup.evidenceDir,
+        webDistDir: path.join(REPO_ROOT, "web", "dist"), quiet: true });
+      const page = await browser.newPage();
+      page.setDefaultTimeout(10_000);
+      const errors: string[] = [];
+      page.on("pageerror", error => errors.push(error.message));
+      page.on("console", msg => {
+        if (msg.type() === "error" && !msg.text().includes("Failed to load resource")) errors.push(msg.text());
+      });
+      await page.goto(server.url + "/?task=" + taskId);
+      const { task } = await (await page.request.get(server.url + "/api/tasks/" + taskId)).json();
+      await page.route("**/api/tasks/*/cancel", route => route.fulfill({ json: {
+        task, cancellation: { task, reason: "尚未退出", cancelled: false, alreadyCancelled: false,
+          cancellationRequested: true, cancellationState: "cancelled", activeHolderPid: 123, preservedEvidenceCount: 0 },
+      } }));
+      await page.getByTestId("open-cancel-confirm-btn").click();
+      await page.getByTestId("confirm-cancel-btn").click();
+      const feedback = await page.getByTestId("control-action-feedback").innerText();
+      assert.match(feedback, /任务响应不完整/);
+      assert.doesNotMatch(feedback, /任务取消已确认/);
+
+      await page.getByRole("button", { name: "＋ 新建离线任务" }).click();
+      await page.locator("#task-title").fill("残缺响应");
+      await page.locator("#task-requirement").fill("只能恢复原任务");
+      const check = page.getByRole("button", { name: "检查项目、配置与预算" });
+      await page.route("**/api/tasks/preview", async route => {
+        const response = await route.fetch();
+        const data = await response.json();
+        delete data.preview.budgets.accounting;
+        await route.fulfill({ response, json: data });
+      }, { times: 1 });
+      await check.click();
+      await page.locator(".task-create-panel").getByRole("alert").filter({ hasText: /任务响应不完整/ }).waitFor();
+      assert.equal(await page.locator(".preview-panel").count(), 0);
+      await check.click();
+      await page.locator(".confirm-check input").check();
+
+      let posts = 0;
+      let original = "";
+      await page.route("**/api/tasks", async route => {
+        if (route.request().method() !== "POST") return route.continue();
+        posts++;
+        const response = await route.fetch();
+        const data = await response.json();
+        original = data.task.taskId;
+        delete data.task.binding.configuration.snapshotHash;
+        await route.fulfill({ response, json: data });
+      });
+      const lookup = "**/api/tasks?idempotencyKey=*";
+      const missing = ["requirement", "snapshotId", "idempotency"];
+      await page.route(lookup, async route => {
+        const response = await route.fetch();
+        const data = await response.json();
+        const key = missing.shift();
+        if (key === "snapshotId") delete data.task.binding.configuration.snapshotId;
+        else if (key) delete data.task.binding[key];
+        await route.fulfill({ response, json: data });
+      });
+      const start = page.getByRole("button", { name: "确认并启动离线 Mock 演练" });
+      const pending = () => page.evaluate(() => localStorage.getItem("soloforge:v03b1:pending-submissions:v1"));
+      for (let i = 0; i < 3; i++) {
+        const resolved = page.waitForResponse(lookup);
+        await start.click();
+        await resolved;
+        await page.locator(".task-create-panel").getByRole("alert").filter({ hasText: /任务响应不完整/ }).waitFor();
+        assert.match(await pending() ?? "", /"phase":"unknown"/);
+      }
+      await start.click();
+      await page.waitForFunction(id => document.querySelector(".task-detail .task-id")?.textContent?.trim() === id, original);
+      assert.equal(posts, 1);
+      assert.equal(await pending(), "[]");
+      assert.deepEqual(errors, []);
+    } finally {
+      await browser.close();
+      await server?.close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("V031 retains the original key when another tab recovers a lost create response", async (t) => {
     const browser = await launchBrowser(t);
     if (!browser) return;
@@ -347,6 +491,17 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await other.goto(server.url);
       const original = await other.locator(".task-detail .task-id").innerText();
       await other.waitForFunction(() => localStorage.getItem("soloforge:v03b1:pending-submissions:v1") === "[]");
+      await page.unroute(lookup);
+      await page.route(lookup, async route => {
+        const response = await route.fetch();
+        const data = await response.json();
+        data.task.taskId = "task-v03b1-000000000000000000000000";
+        data.task.binding.taskId = data.task.taskId;
+        await route.fulfill({ response, json: data });
+      });
+      await start.click();
+      await page.getByRole("alert").filter({ hasText: /任务响应不完整/ }).waitFor();
+      assert.equal(posts, 1);
       await page.unroute(lookup);
       await page.route(lookup, (route) => route.fulfill({ status: 200, json: { task: {} } }));
       await start.click();

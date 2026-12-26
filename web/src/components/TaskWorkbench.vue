@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { ApiRequestError, apiRequest, confirmedTask } from "../workbenchApi";
+import { ApiRequestError, apiRequest } from "../workbenchApi";
 import type { ConfigurationBundle } from "../configurationTypes";
-import type { TaskView } from "../taskTypes";
+import type { TaskListItem, TaskListPage, TaskView } from "../taskTypes";
 import { loadPendingSubmissions, removePendingSubmission } from "../taskSubmissions";
 import TaskCreatePanel from "./TaskCreatePanel.vue";
 import TaskDetailPanel from "./TaskDetailPanel.vue";
@@ -13,7 +13,11 @@ const props = defineProps<{
 }>();
 
 const bundle = ref<ConfigurationBundle | null>(null);
-const tasks = ref<TaskView[]>([]);
+const tasks = ref<TaskListItem[]>([]);
+const selectedTask = ref<TaskView | null>(null);
+const cursors = ref<(string | null)[]>([null]);
+const nextCursor = ref<string | null>(null);
+const pageNumber = computed(() => cursors.value.length);
 const selectedTaskId = ref<string | null>(null);
 const loading = ref(true);
 const refreshing = ref(false);
@@ -32,15 +36,24 @@ let pollInFlight = false;
 let pollFailures = 0;
 let disposed = false;
 
-const selectedTask = computed(() => tasks.value.find((item) => item.taskId === selectedTaskId.value) ?? null);
-const hasActiveTasks = computed(() => tasks.value.some((item) => item.recovery.inFlight));
+const hasActiveTasks = computed(() => selectedTask.value?.recovery.inFlight || tasks.value.some((item) => item.recovery.inFlight));
 const createPanelKey = computed(() => `${String(showCreate.value)}:${props.projects.map((item) => item.id).join("|")}`);
 
 function upsertTask(task: TaskView): void {
-  const index = tasks.value.findIndex((item) => item.taskId === task.taskId);
-  if (index === -1) tasks.value = [task, ...tasks.value];
-  else tasks.value = tasks.value.map((item) => item.taskId === task.taskId ? task : item);
+  selectedTask.value = task;
+  const item: TaskListItem = {
+    taskId: task.taskId, title: task.title, status: task.status, updatedAt: task.updatedAt, stateVersion: task.stateVersion,
+    projectName: task.binding?.project.name ?? null, executionMode: task.executionMode,
+    bindingIntegrity: task.bindingIntegrity, progress: task.progress, recovery: { inFlight: task.recovery.inFlight },
+    result: {
+      fixtureDeliveryEligible: false, realDeliveryAuthorized: false,
+      verification: task.bindingIntegrity === "valid" && task.configuration.valid ? "unchecked" : "invalid",
+      diagnostic: task.result.diagnostic,
+    },
+  };
+  tasks.value = tasks.value.map(row => row.taskId === task.taskId ? item : row);
 }
+
 function replaceUrlTask(taskId: string | null): void {
   const url = new URL(window.location.href);
   const previous = url.searchParams.get("task");
@@ -65,23 +78,51 @@ function isAbortError(e: unknown): boolean {
   return e instanceof DOMException && e.name === "AbortError";
 }
 
-async function loadTasks(refreshReview = false): Promise<void> {
+async function loadTasks(refreshReview = false, target = cursors.value): Promise<void> {
   const sequence = ++listSequence;
   if (listAbort !== null) listAbort.abort();
   const controller = new AbortController();
   listAbort = controller;
   try {
-    const data = await apiRequest<{ tasks: TaskView[] }>("/api/tasks", { signal: controller.signal });
+    const cursor = target.at(-1);
+    const url = cursor ? "/api/tasks?cursor=" + encodeURIComponent(cursor) : "/api/tasks";
+    const data = await apiRequest<TaskListPage>(url, { signal: controller.signal });
     if (disposed || sequence !== listSequence) return;
     tasks.value = data.tasks;
-    // Publish the refreshed task and nonce in one Vue update.
-    if (refreshReview) refreshNonce.value += 1;
-    if (selectedTaskId.value !== null && !data.tasks.some((item) => item.taskId === selectedTaskId.value)) {
-      selectedTaskId.value = null;
+    cursors.value = target;
+    nextCursor.value = data.nextCursor;
+    const id = selectedTaskId.value;
+    if (!id) return;
+    const row = data.tasks.find(item => item.taskId === id);
+    if (row?.result.verification === "invalid") {
+      selectedTask.value = null;
+      error.value = row.result.diagnostic?.message ?? "任务记录损坏，仅可查看。";
+      return;
     }
+    if (!refreshReview && !selectedTask.value?.recovery.inFlight &&
+        !row?.recovery.inFlight && (!row || row.stateVersion === selectedTask.value?.stateVersion)) return;
+    const detail = await apiRequest<{ task: TaskView }>("/api/tasks/" + encodeURIComponent(id), { signal: controller.signal });
+    if (disposed || sequence !== listSequence || id !== selectedTaskId.value) return;
+    upsertTask(detail.task);
+    if (refreshReview) refreshNonce.value += 1;
   } catch (e) {
     if (disposed || sequence !== listSequence || isAbortError(e)) return;
+    if (!selectedTask.value?.recovery.inFlight) selectedTask.value = null;
     throw e;
+  }
+}
+async function changePage(forward: boolean): Promise<void> {
+  if (refreshing.value || (forward ? !nextCursor.value : pageNumber.value === 1)) return;
+  refreshing.value = true;
+  error.value = null;
+  const target = forward ? [...cursors.value, nextCursor.value] : cursors.value.slice(0, -1);
+  try {
+    await loadTasks(false, target);
+  } catch (e) {
+    fail(e, "翻页失败。");
+  } finally {
+    refreshing.value = false;
+    schedulePoll();
   }
 }
 function schedulePoll(): void {
@@ -99,7 +140,7 @@ function schedulePoll(): void {
     pollInFlight = true;
     void loadTasks()
       .then(() => { pollFailures = 0; })
-      .catch(() => { pollFailures += 1; })
+      .catch(e => { pollFailures += 1; fail(e, "任务状态刷新失败。"); })
       .finally(() => {
         pollInFlight = false;
         schedulePoll();
@@ -156,8 +197,8 @@ async function selectTask(taskId: string, updateUrl = true): Promise<void> {
 function onTaskUpdated(updated: TaskView): void {
   listSequence += 1;
   listAbort?.abort();
-  upsertTask(updated);
   if (selectedTaskId.value === updated.taskId) {
+    upsertTask(updated);
     refreshNonce.value += 1;
   }
   schedulePoll();
@@ -198,7 +239,15 @@ function closeCreate(): void {
   if (showCreate.value) showCreate.value = false;
 }
 function onCreated(task: TaskView): void {
+  selectSequence += 1;
+  selectAbort?.abort();
   upsertTask(task);
+  listSequence += 1;
+  listAbort?.abort();
+  cursors.value = [null];
+  // The first serial poll refreshes the page. A second immediate request would
+  // overlap slow responses and defeat the backoff for transient failures.
+  if (!task.recovery.inFlight) void loadTasks().catch(e => fail(e, "刷新列表失败。"));
   selectedTaskId.value = task.taskId;
   lookupInput.value = task.taskId;
   showCreate.value = false;
@@ -214,7 +263,7 @@ async function recoverPendingSubmissions(): Promise<TaskView | null> {
     try {
       const data = await apiRequest<{ task: TaskView }>(`/api/tasks?idempotencyKey=${encodeURIComponent(pending.key)}`);
       if (disposed) return null;
-      const task = confirmedTask(data);
+      const task = data.task;
       upsertTask(task);
       selectedTaskId.value = task.taskId;
       lookupInput.value = task.taskId;
@@ -245,10 +294,9 @@ onMounted(async () => {
     if (recovered !== null) {
       schedulePoll();
     } else if (fromUrl !== null && fromUrl.trim().length > 0) await selectTask(fromUrl, false);
-    else if (tasks.value[0] !== undefined) {
-      selectedTaskId.value = tasks.value[0].taskId;
-      lookupInput.value = tasks.value[0].taskId;
-      replaceUrlTask(tasks.value[0].taskId);
+    else {
+      const first = tasks.value.find(row => row.result.verification !== "invalid");
+      if (first) await selectTask(first.taskId);
     }
   } catch (e) {
     fail(e, "读取任务工作台失败。");
@@ -265,9 +313,6 @@ onBeforeUnmount(() => {
   pollTimer = undefined;
 });
 
-function projectName(task: TaskView): string {
-  return task.binding?.project.name ?? "项目绑定异常";
-}
 function statusLabel(status: string): string {
   const labels: Readonly<Record<string, string>> = {
     queued: "已排队", running: "执行中", ready_for_delivery: "离线演练完成", completed: "已完成",
@@ -275,23 +320,25 @@ function statusLabel(status: string): string {
   };
   return labels[status] ?? status;
 }
-function historicalConclusionInvalid(task: TaskView): boolean {
-  return (task.status === "ready_for_delivery" || task.status === "completed") &&
-    !task.result.fixtureDeliveryEligible && task.result.diagnostic !== null;
+function historicalConclusionInvalid(task: TaskListItem): boolean {
+  const detail = selectedTask.value;
+  return detail?.taskId === task.taskId && (detail.status === "ready_for_delivery" || detail.status === "completed") &&
+    !detail.result.fixtureDeliveryEligible && detail.result.diagnostic !== null;
 }
-function taskStatusLabel(task: TaskView): string {
+function taskStatusLabel(task: TaskListItem): string {
+  if (task.result.verification === "invalid") return "记录异常 · 只读";
   if (historicalConclusionInvalid(task)) return "当前结论无效";
   if (conflictedTaskIds.value[task.taskId] === true) return "状态冲突待核验";
-  if (task.result.fixtureDeliveryEligible) return "离线通过";
+  if (task.status === "ready_for_delivery" || task.status === "completed") return "已结束 · 详见核验";
   return statusLabel(task.status);
 }
-function taskStatusClass(task: TaskView): string {
+function taskStatusClass(task: TaskListItem): string {
   if (historicalConclusionInvalid(task) || conflictedTaskIds.value[task.taskId] === true) return "bad";
-  if (task.result.fixtureDeliveryEligible) return "ok";
+  if (task.result.verification === "invalid") return "bad";
   if (task.status === "failed" || task.status === "blocked" || task.status === "needs_inspection") return "bad";
   return "pending";
 }
-function nodeText(task: TaskView): string {
+function nodeText(task: TaskListItem): string {
   const node = task.progress.currentNode;
   return node === null ? "等待派发" : `${node.nodeType} · 第 ${String(node.round)} 轮 · ${node.status}`;
 }
@@ -320,10 +367,27 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
         <span>页面刷新会从 URL 中的任务 ID 与 SQLite 恢复；服务重启后只读查看，不自动续跑。</span>
       </div>
 
-      <div v-if="tasks.length === 0 && !showCreate" class="panel empty task-empty"><div class="empty-icon">▷</div><h3>尚未创建离线任务</h3><p>选择已登记项目、填写任务意图、确认四角色配置和预算后，可以启动一条真正经过 V02-C 编排器的离线 Mock 演练。</p><button type="button" class="primary" :disabled="projects.length === 0" @click="openCreate">新建第一个离线任务</button></div>
+      <div v-if="tasks.length === 0 && !selectedTask && !showCreate" class="panel empty task-empty"><div class="empty-icon">▷</div><h3>尚未创建离线任务</h3><p>选择已登记项目、填写任务意图、确认四角色配置和预算后，可以启动一条真正经过 V02-C 编排器的离线 Mock 演练。</p><button type="button" class="primary" :disabled="projects.length === 0" @click="openCreate">新建第一个离线任务</button></div>
 
-      <div v-else-if="tasks.length > 0" class="task-layout">
-        <aside class="task-list" aria-label="任务列表"><div class="list-caption"><span>最近任务</span><span>{{ tasks.length }} 条</span></div><button v-for="task in tasks" :key="task.taskId" type="button" class="task-item" :class="{ selected: task.taskId === selectedTaskId }" @click="selectTask(task.taskId)"><span class="task-item-top"><strong>{{ task.title }}</strong><span class="status-tag" :class="taskStatusClass(task)">{{ taskStatusLabel(task) }}</span></span><code>{{ task.taskId }}</code><span class="task-item-meta">{{ projectName(task) }} · {{ task.executionMode === 'isolated_project_practice' ? '隔离项目演练' : '固定样例' }}</span><span class="task-item-meta">{{ nodeText(task) }} · {{ task.progress.completedNodes }}/{{ task.progress.totalNodes }}</span><small>{{ dateText(task.updatedAt) }}</small></button></aside>
+      <div v-else-if="tasks.length > 0 || selectedTask" class="task-layout">
+        <aside class="task-list" aria-label="任务列表">
+          <div class="list-caption"><span>最近任务</span><span>第 {{ pageNumber }} 页 · {{ tasks.length }} 条</span></div>
+          <nav v-if="nextCursor || pageNumber > 1" class="pager" aria-label="任务分页">
+            <button type="button" :disabled="refreshing || pageNumber === 1" @click="changePage(false)">上一页</button>
+            <button type="button" :disabled="refreshing || !nextCursor" @click="changePage(true)">下一页</button>
+          </nav>
+          <button v-for="task in tasks" :key="task.taskId" type="button" class="task-item"
+            :class="{ selected: task.taskId === selectedTaskId }" :disabled="task.result.verification === 'invalid'" @click="selectTask(task.taskId)">
+            <span class="task-item-top"><strong>{{ task.title }}</strong><span class="status-tag" :class="taskStatusClass(task)">{{ taskStatusLabel(task) }}</span></span>
+            <code>{{ task.taskId }}</code>
+            <span v-if="task.result.verification === 'invalid'" class="task-item-meta">{{ task.result.diagnostic?.message }}</span>
+            <template v-else>
+              <span class="task-item-meta">{{ task.projectName }} · {{ task.executionMode === 'isolated_project_practice' ? '隔离项目演练' : '固定样例' }}</span>
+              <span class="task-item-meta">{{ nodeText(task) }} · {{ task.progress.completedNodes }}/{{ task.progress.totalNodes }}</span>
+            </template>
+            <small v-if="task.updatedAt">{{ dateText(task.updatedAt) }}</small>
+          </button>
+        </aside>
         <TaskDetailPanel
           v-if="selectedTask"
           :task="selectedTask"
@@ -339,5 +403,6 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
 </template>
 
 <style scoped>
+.pager{display:flex;gap:8px;grid-column:1/-1}.pager button{flex:1}.task-item:disabled{opacity:1;cursor:default}
 .task-workbench{display:grid;gap:14px;margin-top:16px;min-width:0}.task-head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px}.task-head h2{margin:0 0 4px;font-size:18px}.task-head p{margin:0;color:var(--muted);font-size:12px;line-height:1.5;max-width:760px}.head-actions{display:flex;gap:8px;flex-wrap:wrap}.head-actions .primary,.task-empty .primary{background:var(--accent);border-color:var(--accent);color:#fff}.inline-banner{display:flex;align-items:center;gap:8px;padding:10px 12px;border-radius:7px;font-size:12px;overflow-wrap:anywhere}.inline-banner.error{background:#fff0ef;color:#8e1c14;border:1px solid #efc0ba}.inline-banner.ok{background:#eaf7ef;color:#075e3a;border:1px solid #b9e1c9}.inline-banner button{margin-left:auto;border:0;background:transparent;padding:0 5px;color:inherit}.inline-banner strong+span{min-width:0}.lookup-row{display:flex;justify-content:space-between;align-items:flex-end;gap:14px;font-size:11px;color:var(--muted)}.lookup-row>span{max-width:520px;line-height:1.45}.lookup-form{display:flex;align-items:flex-end;gap:7px;min-width:0;flex-wrap:wrap}.lookup-form label{display:block;width:100%;font-weight:650;color:#3d4c63;font-size:11px}.lookup-form input{width:290px;max-width:100%;padding:7px 9px;border:1px solid #cbd3df;border-radius:6px}.task-layout{display:grid;grid-template-columns:300px minmax(0,1fr);gap:14px;align-items:start}.task-list{display:grid;gap:7px;min-width:0}.list-caption{display:flex;justify-content:space-between;padding:0 3px;font-size:11px;color:var(--muted);font-weight:650}.task-item{text-align:left;padding:10px;display:grid;gap:4px;min-width:0}.task-item.selected{border-color:#6f98d9;background:#eff5fd}.task-item-top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}.task-item-top strong{min-width:0;overflow-wrap:anywhere;font-size:12px}.task-item code{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#4f5f77;font-size:10px}.task-item-meta{color:var(--muted);font-size:11px;overflow-wrap:anywhere}.task-item small{color:#7a879b;font-size:10px}.status-tag{font-size:10px;padding:2px 6px;border-radius:999px;font-weight:650;white-space:nowrap;flex:none}.status-tag.ok{background:#e8f6ee;color:#16794f}.status-tag.bad{background:#fff0ef;color:#b42318}.status-tag.pending{background:#fff1d8;color:#7c4d0d}.task-empty{margin-top:0}.create-wrap{min-width:0}@media(max-width:980px){.task-layout{grid-template-columns:250px minmax(0,1fr)}.lookup-row{align-items:flex-start;flex-direction:column}.task-head{align-items:flex-start;flex-direction:column}}@media(max-width:700px){.task-layout{grid-template-columns:minmax(0,1fr)}.task-list{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}.lookup-form{width:100%}.lookup-form input{width:100%;flex:1 1 180px}.inline-banner strong+span{display:block}.lookup-row>span{max-width:none}}
 </style>

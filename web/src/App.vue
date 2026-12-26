@@ -117,9 +117,7 @@ function replaceProjects(data: { projects: Project[]; currentProjectId: string |
 async function loadProjects() {
   loading.value = true; clearMessages();
   try {
-    const bootstrap = await fetch("/api/session/bootstrap", { credentials: "same-origin" });
-    if (!bootstrap.ok) throw new ApiError("无法建立本机工作台会话。", bootstrap.status, null);
-    await bootstrap.text();
+    await api("/api/session/bootstrap");
     const data = await api<{ projects: Project[]; currentProjectId: string | null }>("/api/projects");
     replaceProjects(data, false);
   } catch (e) { fail(e); } finally { loading.value = false; }

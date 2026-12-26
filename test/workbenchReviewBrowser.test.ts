@@ -136,7 +136,8 @@ async function setupBrowserDb(tmp: string): Promise<{
       listProjects: () => pStore.list().map((item) => ({ id: item.id, name: item.name })),
     });
     const sStore = new SqliteStateStore({ dbPath: db });
-    const keyHash = sha256(options.key);
+    // Workspace cleanup is keyed by task ID, even across independent test runners.
+    const keyHash = sha256(tmp + ":" + options.key);
     const taskId = `task-v03b1-${keyHash.slice(0, 24)}`;
     const taskEvidenceDir = path.join(evidenceDir, taskId);
     const workspaceKey = `v03b1-offline-${taskId}`;
@@ -576,18 +577,18 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
 
       // Capture healthy deliverable payloads deterministically from initial load
       const listResPromise = page.waitForResponse(
-        (res) => new URL(res.url()).pathname === "/api/tasks" && res.status() === 200,
+        (res) => new URL(res.url()).pathname === `/api/tasks/${taskId}` && res.status() === 200,
       );
       const reviewResPromise = page.waitForResponse(
         (res) => new URL(res.url()).pathname === `/api/tasks/${taskId}/review` && res.status() === 200,
       );
       await page.goto(`${server.url}/?task=${encodeURIComponent(taskId)}&tab=delivery`, { waitUntil: "domcontentloaded", timeout: 15_000 });
-      const [initialListRes, initialReviewRes] = await Promise.all([listResPromise, reviewResPromise]);
-      const staleDeliverableListBody = await initialListRes.text();
+      const [initialDetailRes, initialReviewRes] = await Promise.all([listResPromise, reviewResPromise]);
+      const staleDeliverableDetailBody = await initialDetailRes.text();
       const staleDeliverableReviewBody = await initialReviewRes.text();
       await page.locator('[data-testid="review-delivery-summary"]').waitFor({ timeout: 15_000 });
       await page.waitForFunction(() => document.querySelector(".task-detail")?.textContent?.includes("✓ 离线可交付"));
-      assert.ok(staleDeliverableListBody.length > 0, "should capture initial deliverable /api/tasks payload");
+      assert.ok(staleDeliverableDetailBody.length > 0, "should capture initial deliverable /api/tasks/:id payload");
       assert.ok(staleDeliverableReviewBody.length > 0, "should capture initial deliverable /review payload");
 
       // A failed refresh and a delayed retry must not revive cached positive conclusions.
@@ -624,6 +625,25 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       await page.locator('[data-testid="review-delivery-summary"]').waitFor();
       assert.match(await page.locator(".task-detail").innerText(), /✓ 离线可交付/);
 
+      for (const fault of ["count", "digest", "denied", "missing"]) {
+        const incomplete = JSON.parse(staleDeliverableReviewBody);
+        const bundle = incomplete.review;
+        const final = bundle.candidates.find((item: unknown) =>
+          item && typeof item === "object" && "isCurrentFinal" in item && item.isCurrentFinal);
+        assert.ok(final);
+        if (fault === "count") delete bundle.evidenceIntegrity.criticalInvalidCount;
+        if (fault === "digest") delete final.candidateDigest;
+        if (fault === "denied") final.threeWayGate.orchestratorAuthorization.authorized = false;
+        if (fault === "missing") bundle.candidates = [];
+        await page.route(reviewRoute, route => route.fulfill({ json: incomplete }), { times: 1 });
+        await page.getByRole("button", { name: "刷新任务", exact: true }).click();
+        await retry.waitFor();
+        await assertNoApproval();
+        await retry.click();
+        await page.locator('[data-testid="review-delivery-summary"]').waitFor();
+        assert.match(await page.locator(".task-detail").innerText(), /✓ 离线可交付/);
+      }
+
       // Corrupt final candidate review_report on disk so server now treats task as non-deliverable
       const stateStore = new SqliteStateStore({ dbPath: setup.db });
       const finalRevEv = stateStore.listEvidences(taskId).filter((e) => e.evidenceType === "review_report").at(-1)!;
@@ -632,15 +652,15 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       const origRev = await readFile(finalRevAbs, "utf8");
       await writeFile(finalRevAbs, `${origRev}\n`, "utf8");
 
-      // Direction 1 (Forward conflict): /api/tasks returns stale DELIVERABLE first, /review returns real NON-DELIVERABLE second
-      let serveStaleListOnce = true;
-      await page.route("**/api/tasks", async (route) => {
-        if (serveStaleListOnce && new URL(route.request().url()).pathname === "/api/tasks") {
-          serveStaleListOnce = false;
+      // Direction 1 (Forward conflict): /api/tasks/:id returns stale DELIVERABLE first, /review returns real NON-DELIVERABLE second
+      let serveStaleDetailOnce = true;
+      await page.route(`**/api/tasks/${taskId}`, async (route) => {
+        if (serveStaleDetailOnce && new URL(route.request().url()).pathname === `/api/tasks/${taskId}`) {
+          serveStaleDetailOnce = false;
           await route.fulfill({
             status: 200,
             contentType: "application/json",
-            body: staleDeliverableListBody,
+            body: staleDeliverableDetailBody,
           });
           return;
         }
@@ -659,7 +679,7 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       assert.doesNotMatch(listForwardConflict, /离线通过/, "task list item must not keep showing passing during forward conflict");
 
       // Click retry -> coordinated refresh updates BOTH /api/tasks/:id and /review and recovers cleanly
-      await page.unroute("**/api/tasks");
+      await page.unroute(`**/api/tasks/${taskId}`);
       let syncedTaskDetail = false;
       let syncedReview = false;
       const trackRetry = (res: { url(): string; status(): number }): void => {
@@ -677,7 +697,7 @@ describe("V03-B2 candidate review & acceptance evidence visualization in real Ch
       assert.match(await page.locator(".task-detail").innerText(), /✕ 离线不可交付/);
       assert.match(await page.locator(".task-list .task-item.selected").innerText(), /当前结论无效/);
 
-      // Direction 2 (Reverse conflict): /api/tasks returns real NON-DELIVERABLE, /review returns stale DELIVERABLE
+      // Direction 2 (Reverse conflict): /api/tasks/:id returns real NON-DELIVERABLE, /review returns stale DELIVERABLE
       let serveStaleReviewOnce = true;
       let refreshRequests = 0;
       await page.route(`**/api/tasks/${taskId}/review`, async (route) => {

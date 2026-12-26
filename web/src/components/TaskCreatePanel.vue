@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { V02C_LIMIT_DEFAULTS as limits } from "../../../shared/contracts/budget";
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
-import { ApiRequestError, apiRequest, confirmedTask } from "../workbenchApi";
+import { ApiRequestError, apiRequest } from "../workbenchApi";
 import {
   ROLE_LABELS,
   ROLE_ORDER,
@@ -291,7 +291,7 @@ type RecoveryResult =
 async function recoverByKey(key: string): Promise<RecoveryResult> {
   try {
     const found = await apiRequest<{ task: TaskView }>(`/api/tasks?idempotencyKey=${encodeURIComponent(key)}`);
-    return { kind: "found", task: confirmedTask(found) };
+    return { kind: "found", task: found.task };
   } catch (e) {
     if (e instanceof ApiRequestError && e.status === 404 && e.code === "task_not_found") return { kind: "absent" };
     return { kind: "unavailable", message: e instanceof Error ? e.message : "幂等查询失败。" };
@@ -346,7 +346,7 @@ async function startTask(): Promise<void> {
         expectedPreviewDigest: currentPreview.previewDigest,
       }),
     });
-    const task = confirmedTask(result);
+    const task = result.task;
     forgetPending(fingerprint, key);
     emit("created", task);
   } catch (e) {
@@ -415,7 +415,7 @@ const selectedProjectName = computed(() => props.projects.find((item) => item.id
     <div class="panel-title"><div><p class="eyebrow">新建任务</p><h2 id="task-create-title">{{ form.executionMode === 'isolated_project_practice' ? '创建隔离项目演练' : '创建离线 Mock 演练' }}</h2></div><button type="button" aria-label="关闭新建任务" :disabled="submitting" @click="emit('cancel')">×</button></div>
     <p class="lead">{{ form.executionMode === 'isolated_project_practice' ? '任务绑定已登记项目基线 HEAD、允许路径、四角色冻结配置与预算；在无远端受控临时副本上运行离线角色替身与受控本地验证，不修改登记仓库、不执行目标仓库脚本、不调用真实模型。' : '任务绑定已登记项目档案、四角色冻结配置、预算和基线；执行只使用临时虚构 deliveryFilter 副本，不启动真实 CLI、不调用模型、不修改登记仓库。' }}</p>
 
-    <div v-if="error" class="inline-banner error" role="alert"><strong>任务未启动</strong><span>{{ error }}</span></div>
+    <div v-if="error" class="inline-banner error" role="alert"><strong>任务检查或提交异常</strong><span>{{ error }}</span></div>
     <div v-if="staleNotice" class="inline-banner warn" role="alert"><strong>预览已过期</strong><span>{{ staleNotice }} 请重新检查并确认。</span></div>
     <div v-if="recoveredNotice" class="inline-banner ok" role="status"><strong>已找回原任务</strong><span>{{ recoveredNotice }}</span></div>
     <div v-if="pendingNotice" class="inline-banner warn" role="status"><strong>未确认提交已保留</strong><span>{{ pendingNotice }}</span></div>

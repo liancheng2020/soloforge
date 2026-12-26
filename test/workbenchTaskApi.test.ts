@@ -229,7 +229,9 @@ describe("V03-B1 task HTTP API, concurrency idempotency and restart recovery", (
       const invalidListed = (record(invalidList.json)["tasks"] as Record<string, unknown>[]).find((item) => item["taskId"] === taskId);
       assert.ok(invalidListed !== undefined);
       assert.equal(record(invalidListed["result"])["fixtureDeliveryEligible"], false);
-      assert.deepEqual(record(invalidListed["result"])["diagnostic"], record(invalidTask["result"])["diagnostic"]);
+      assert.equal(record(invalidListed["result"])["verification"], "unchecked");
+      const rechecked = await jsonRequest(`${server.url}/api/tasks/${taskId}`, { headers: { Cookie: cookie } });
+      assert.deepEqual(record(record(record(rechecked.json)["task"])["result"])["diagnostic"], record(invalidTask["result"])["diagnostic"]);
       assert.equal(git(repo, "rev-parse", "HEAD"), headBefore);
       assert.equal(await readFile(path.join(repo, "package.json"), "utf8"), packageBefore);
       assert.equal(git(repo, "status", "--porcelain"), "");

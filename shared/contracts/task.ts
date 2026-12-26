@@ -95,6 +95,7 @@ export interface TaskBinding {
     limits: TaskBudgets["limits"];
     roleMaxLaunches: Record<AgentRole, number>;
   };
+  idempotency: { keyHash: string; requestDigest: string };
   authorization: {
     offlineFixtureExecution: boolean;
     isolatedProjectPractice?: true;
@@ -103,6 +104,31 @@ export interface TaskBinding {
     repositoryScriptExecution?: false;
     realDelivery: false;
   };
+}
+
+// A list entry never authorizes delivery or an action. Fetch the detail first.
+export interface TaskListItem {
+  taskId: string;
+  title: string;
+  status: string;
+  updatedAt: string;
+  stateVersion: number;
+  projectName: string | null;
+  executionMode: TaskExecutionMode | null;
+  bindingIntegrity: TaskView["bindingIntegrity"];
+  progress: Omit<TaskView["progress"], "nodes">;
+  recovery: { inFlight: boolean };
+  result: {
+    fixtureDeliveryEligible: false;
+    realDeliveryAuthorized: false;
+    verification: "unchecked" | "invalid";
+    diagnostic: TaskView["result"]["diagnostic"];
+  };
+}
+
+export interface TaskListPage {
+  tasks: TaskListItem[];
+  nextCursor: string | null;
 }
 
 export interface TaskView {

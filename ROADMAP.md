@@ -2,7 +2,7 @@
 
 **v0.3 本地工作台已通过[离线验收](docs/v03c-isolated-practice.md#v03-acceptance)。** v0.1.0 已完成 [M0 受监督验收](docs/v0.1-acceptance.md)。[V02-A](docs/v02a-acceptance.md)、V02-B 和 V02-C 已通过离线验收，[真实四角色独立会话诊断](docs/v02-diagnostic.md)通过，严格跨模型验收仍受模型身份证据阻塞。[DESIGN.md](DESIGN.md) 的 v0.2 是设计稿修订号。
 
-> 当前工作为 [v0.3.1 工程治理](docs/v031-governance.md)。V031-A、C、D 已通过开发自检。下一项为 V031-B，完成后进行 V031-E 独立复验。
+> [v0.3.1 工程治理](docs/v031-governance.md)已通过 V031-E 独立离线复验，待用户确认收尾。尚未启动 v0.4。
 
 ## 如何使用路线图
 

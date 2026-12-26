@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -471,6 +472,50 @@ function replayPatchOnFreshClone(sourceRepoDir: string, baselineHead: string, pa
 }
 
 describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
+  it("V031-B lists ten isolated waiting tasks within 200ms and isolates damaged rows", async () => {
+    const fx = await createFixture();
+    try {
+      const req = { projectId: fx.projectId, title: "列表基准", requirement: FEEDRELAY_REQUIREMENT, executionMode: V03C_EXECUTION_MODE };
+      const preview = await fx.taskService.preview(req);
+      const body = makeCreatePayload(preview, req);
+      const ids: string[] = [];
+      for (let i = 0; i < 10; i++) {
+        const { task } = await fx.taskService.create(body, "v031-list-item-" + i);
+        ids.push(task.taskId);
+        await fx.taskService.waitForTask(task.taskId);
+        assert.equal(fx.stateStore.getTask(task.taskId)?.status, "waiting_decision");
+      }
+      const times = Array.from({ length: 3 }, () => {
+        const start = performance.now();
+        const rows = fx.taskService.list();
+        const elapsed = performance.now() - start;
+        assert.equal(rows.length, 10);
+        return elapsed;
+      }).sort((a, b) => a - b);
+      console.log("V031-B list ms (sorted)", times);
+      assert.ok(times[1]! <= 200);
+      const db = new DatabaseSync(fx.db);
+      try {
+        const id = ids[4]!;
+        const damaged = "{broken-json-sensitive-marker";
+        db.prepare("UPDATE tasks SET config_snapshot_json=? WHERE task_id=?").run(damaged, id);
+        const result = fx.taskService.list();
+        assert.equal(result.length, 10);
+        assert.equal(result.find(row => row.taskId === id)?.bindingIntegrity, "invalid");
+        assert.ok(!JSON.stringify(result).includes(damaged));
+        assert.equal(fx.taskService.get(ids[0]!).controls.canDecide, true);
+        const corrupt = (e: unknown) => e instanceof WorkbenchTaskError && e.statusCode === 409 && e.code === "task_data_invalid";
+        assert.throws(() => fx.taskService.get(id), corrupt);
+        assert.throws(() => fx.taskService.findByIdempotencyKey("v031-list-item-4"), corrupt);
+        await assert.rejects(fx.taskService.create(body, "v031-list-item-4"), corrupt);
+        await assert.rejects(fx.taskService.resume(id, {}), corrupt);
+        await assert.rejects(fx.taskService.cancel(id, { reason: "拒绝损坏记录" }), corrupt);
+        await assert.rejects(fx.taskService.decide(id, "decision-id", { option: "url_only" }), corrupt);
+        assert.equal(db.prepare("SELECT config_snapshot_json FROM tasks WHERE task_id=?").get(id)?.["config_snapshot_json"], damaged);
+      } finally { db.close(); }
+    } finally { await fx.close(); }
+  });
+
   it("V031 parses complete positive targets and rejects conflicting goals and simulated decisions", () => {
     assert.equal(parseOriginal(FEEDRELAY_REQUIREMENT).kind, "ambiguous");
     assert.equal(parseOriginal("Filter delivery records to show only unknown results.").kind, "ambiguous");

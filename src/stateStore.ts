@@ -1123,6 +1123,10 @@ function isSqliteBusyError(err: unknown): boolean {
   return false;
 }
 
+export class TaskRowError extends Error {
+  constructor() { super("Stored task row is invalid."); }
+}
+
 export class SqliteStateStore {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
@@ -1408,7 +1412,26 @@ export class SqliteStateStore {
     const row = this.db.prepare("SELECT * FROM tasks WHERE task_id = ?").get(taskId) as
       | SqlRow
       | undefined;
-    return row !== undefined ? parseTaskRow(row) : null;
+    if (row === undefined) return null;
+    try { return parseTaskRow(row); } catch { throw new TaskRowError(); }
+  }
+
+  // Workbench-created tasks have a dedicated ID namespace. Do not parse JSON
+  // in the WHERE clause: even a corrupt snapshot must have a visible row.
+  listWorkbenchRows(limit: number, cursor: { createdAt: string; taskId: string } | null) {
+    this.ensureOpen();
+    const rows = this.db.prepare(`
+      SELECT * FROM tasks
+      WHERE workflow_mode='four_role_v02c' AND task_id GLOB 'task-v03b1-*'
+      ${cursor ? "AND (created_at, task_id) < (?, ?)" : ""}
+      ORDER BY created_at DESC, task_id DESC LIMIT ?
+    `).all(...(cursor ? [cursor.createdAt, cursor.taskId] : []), limit);
+    return rows.map(row => {
+      const taskId = asString(row, "task_id");
+      const createdAt = asString(row, "created_at");
+      try { return { taskId, createdAt, task: parseTaskRow(row) }; }
+      catch { return { taskId, createdAt, task: null }; }
+    });
   }
 
   getTaskByCollabId(collabId: string): TaskRecord | null {

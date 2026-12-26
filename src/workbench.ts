@@ -1235,13 +1235,19 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
           }
           if (url.pathname === "/api/tasks" && method === "GET") {
             const idempotencyKey = url.searchParams.get("idempotencyKey");
+            rejectDisallowedQueryParams(url, new Set(idempotencyKey === null ? ["limit", "cursor"] : ["idempotencyKey"]));
+            for (const key of url.searchParams.keys()) {
+              if (url.searchParams.getAll(key).length !== 1) throw new WorkbenchTaskError(400, "validation_error", "不允许重复参数。");
+            }
             if (idempotencyKey !== null) {
               const task = taskService.findByIdempotencyKey(idempotencyKey);
               if (task === null) throw new WorkbenchTaskError(404, "task_not_found", "未找到该幂等键对应的任务。");
               sendJson(res, 200, { task });
               return;
             }
-            sendJson(res, 200, { tasks: taskService.list() });
+            const limit = url.searchParams.get("limit");
+            if (limit !== null && !/^[1-9][0-9]?$/.test(limit)) throw new WorkbenchTaskError(400, "validation_error", "无效的分页大小。");
+            sendJson(res, 200, taskService.listPage(limit === null ? undefined : Number(limit), url.searchParams.get("cursor") ?? undefined));
             return;
           }
           if (url.pathname === "/api/tasks" && method === "POST") {

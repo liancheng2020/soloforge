@@ -1,3 +1,4 @@
+import { validWorkbenchResponse } from "../web/src/workbenchResponses.js";
 import { record, sessionCookie, jsonRequest } from "./helpers/http.js";
 import { connectionFactory, git } from "./helpers/workbenchFixture.js";
 import { seedTaskInDb as seedTask } from "./helpers/seedTask.js";
@@ -107,6 +108,24 @@ describe("V03-B2 review HTTP API security, isolation and compatibility", () => {
       assert.equal(listRes.status, 200);
       const tasks = record(listRes.json)["tasks"] as Record<string, unknown>[];
       assert.equal(tasks.length, 2);
+      assert.equal(record(listRes.json)["nextCursor"], null);
+      const page = async (query: string) => jsonRequest(`${server.url}/api/tasks?${query}`, { headers: getHeaders });
+      const firstPage = record((await page("limit=1")).json);
+      const cursor = firstPage["nextCursor"];
+      assert.ok(typeof cursor === "string");
+      const secondPage = record((await page("limit=1&cursor=" + cursor)).json);
+      assert.equal(secondPage["nextCursor"], null);
+      assert.deepEqual([firstPage, secondPage].flatMap(p => p["tasks"]), tasks);
+      for (const row of tasks) {
+        assert.equal(row["binding"], undefined);
+        assert.equal(row["configuration"], undefined);
+        assert.equal(row["controls"], undefined);
+        assert.equal(record(row["result"])["fixtureDeliveryEligible"], false);
+        assert.equal(record(row["result"])["verification"], "unchecked");
+      }
+      for (const query of ["limit=0", "limit=51", "limit=1&limit=1", "cursor=", "cursor=bad", "limit=1.5", "x=1", "idempotencyKey=some-key&limit=1"]) {
+        assert.equal((await page(query)).status, 400, query);
+      }
       assert.equal(tasks[0]!["candidates"], undefined);
       assert.equal(tasks[0]!["timeline"], undefined);
       assert.equal(tasks[0]!["deliverySummary"], undefined);
@@ -131,6 +150,25 @@ describe("V03-B2 review HTTP API security, isolation and compatibility", () => {
       const deliverySummary = record(review["deliverySummary"]);
       assert.equal(deliverySummary["fixtureDeliveryEligible"], true);
       assert.equal(deliverySummary["realDeliveryAuthorized"], false);
+
+      const reviewPath = "/api/tasks/" + taskNormalId + "/review";
+      const accepts = (rows: unknown[]) => validWorkbenchResponse(reviewPath, "GET", { review: { ...review, candidates: rows } });
+      assert.ok(accepts(candidates));
+      const final = candidates[1]!;
+      const gate = record(final["threeWayGate"]);
+      const authorization = record(gate["orchestratorAuthorization"]);
+      const withAuth = (patch: Record<string, unknown>) => ({ ...final, threeWayGate: {
+        ...gate, orchestratorAuthorization: { ...authorization, ...patch },
+      } });
+      assert.equal(accepts([...candidates, final]), false);
+      for (const broken of [
+        withAuth({ candidateId: candAId }), withAuth({ candidateDigest: "0".repeat(64) }),
+        withAuth({ matchedEvidenceIds: [] }), withAuth({ verificationPlanVersion: "stale" }),
+        { ...final, requirementVersion: 42 }, { ...final, diffSha256: null }, { ...final, diffSummary: { files: [] } },
+        { ...final, hardChecks: [] }, { ...final, criteriaEvidence: [] }, { ...final, sealedAt: null },
+        { ...final, historicalHardChecks: null }, { ...final, criteriaEvidence: [{}] }, { ...final, reviews: [{}] },
+        { ...final, reworkTransition: { failedCriteria: [] } },
+      ]) assert.equal(accepts([candidates[0], broken]), false);
 
       // 6. Hard-check fail task is never delivery eligible
       const hardRes = await jsonRequest(`${server.url}/api/tasks/${taskHardFailId}/review`, { headers: getHeaders });
