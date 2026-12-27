@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   claimNextDecisionNotification,
+  commitDecisionNotificationDeliveryOutcome,
   computeNotificationPayloadSha256,
   DecisionNotificationSenderWorker,
   getDecisionNotification,
@@ -16,6 +17,7 @@ import {
   inspectDecisionNotifications,
   listDecisionNotifications,
   LocalMockNotificationAdapter,
+  recoverInterruptedDecisionNotifications,
   updateDecisionNotificationStatus,
   type DecisionNotificationAdapter,
   type DecisionNotificationAttemptAudit,
@@ -23,6 +25,7 @@ import {
   type DecisionNotificationRecord,
   type NormalizedDeliveryOutcome,
 } from "../src/notifications/index.js";
+import { notificationAttemptBinding } from "../src/notifications/decisionOutbox.js";
 import { SqliteStateStore } from "../src/stateStore.js";
 import { TaskOrchestrator } from "../src/taskOrchestrator.js";
 import { V02B_FROZEN_ACCEPTANCE_CRITERIA } from "../src/v02bFixture.js";
@@ -2810,6 +2813,151 @@ describe("V04-B2-2 async notification sender worker & local mock adapter", () =>
       } finally {
         release();
         await Promise.allSettled([pending, closed]);
+      }
+    });
+  });
+});
+
+describe("V04-B2-3-1 in-flight delivery writeback integrity", () => {
+  for (const mode of ["sent", "failed"] as const) {
+    for (const elapsed of [4_999, 5_000]) {
+      it(`checks the active attempt on ${mode} at ${elapsed}ms without overwriting damaged evidence`, async () => {
+        const cases = ["zero", "increment", "limit", "body", "missing", "corrupt", "rebound", "healthy"] as const;
+        await withPendingNotifications(cases, async (store, now) => {
+          const peer = new SqliteStateStore({ dbPath: store.dbPath });
+          let time = now();
+          const read = (id: string) => peer.withReadConnection(db =>
+            db.prepare("SELECT * FROM decision_notifications WHERE notification_id=?").get(id),
+          );
+          const snapshots = new Map<string, ReturnType<typeof read>>();
+          const adapter = new LocalMockNotificationAdapter({
+            defaultBehavior: mode === "failed" ? { mode, retryable: true } : { mode },
+          });
+          try {
+            const worker = new DecisionNotificationSenderWorker({
+              store, adapter, now: () => time, leaseDurationMs: 5_000, retryDelayMs: 60_000,
+              hooks: {
+                afterAdapterSend: n => {
+                  time += elapsed;
+                  peer.runInTransactionWithConnection(db => {
+                    const set = (sql: string) => db.prepare(
+                      "UPDATE decision_notifications SET " + sql + " WHERE notification_id=?",
+                    ).run(n.notificationId);
+                    switch (n.taskId) {
+                      case "zero": set("attempt_count=0"); break;
+                      case "increment": set("attempt_count=attempt_count+1"); break;
+                      case "limit": set("max_attempts=max_attempts+1"); break;
+                      case "missing": set("attempt_binding=NULL"); break;
+                      case "corrupt": set("attempt_binding=zeroblob(32)"); break;
+                      case "rebound": {
+                        // Internally consistent database row, but not the one handed to the adapter.
+                        const binding = notificationAttemptBinding({ ...n, attemptCount: 2 });
+                        db.prepare("UPDATE decision_notifications SET attempt_count=2, attempt_binding=? WHERE notification_id=?")
+                          .run(binding, n.notificationId);
+                        break;
+                      }
+                      case "body": {
+                        const json = JSON.stringify({ ...n.payload, summary: "发送期间变更" });
+                        db.prepare("UPDATE decision_notifications SET payload_json=?,payload_sha256=? WHERE notification_id=?")
+                          .run(json, computeNotificationPayloadSha256(json), n.notificationId);
+                        break;
+                      }
+                    }
+                  });
+                  const scan = recoverInterruptedDecisionNotifications(peer, {
+                    notificationId: n.notificationId, now: () => time,
+                  });
+                  assert.equal(scan.scannedCount, 1);
+                  snapshots.set(n.taskId, read(n.notificationId));
+                },
+              },
+            });
+            const result = await worker.runOnce({ maxBatchSize: cases.length });
+            assert.equal(result.claimedCount, cases.length);
+            assert.equal(result.rejectedWritebackCount, elapsed === 5_000 ? cases.length : cases.length - 1);
+            for (const row of listDecisionNotifications(peer)) {
+              const audit = result.attempts.find(a => a.notificationId === row.notificationId)!;
+              if (row.taskId === "healthy" && elapsed < 5_000) {
+                assert.equal(audit.writebackCommitted, true);
+                assert.equal(row.status, mode === "sent" ? "sent" : "retry_scheduled");
+                continue;
+              }
+              assert.equal(audit.writebackCommitted, false, row.taskId);
+              assert.equal(audit.realDeliveryVerified, false);
+              assert.equal(audit.writebackRejectedReason, elapsed < 5_000
+                ? "attempt_binding_mismatch" : row.status === "needs_inspection" ? "status_changed" : "lease_expired");
+              assert.deepEqual(read(row.notificationId), snapshots.get(row.taskId), row.taskId);
+            }
+            assert.equal((await worker.runOnce()).claimedCount, 0);
+            assert.equal(adapter.recordedRequests.length, cases.length);
+          } finally {
+            peer.close();
+          }
+        });
+      });
+    }
+  }
+
+  it("checks the stored binding even on direct commits without a Worker snapshot", async () => {
+    await withPendingNotifications(["valid", "missing", "changed"], async (store, now) => {
+      for (const id of ["valid", "missing", "changed"]) {
+        const { claimed: row } = claimNextDecisionNotification(store, { now, workerId: "direct" });
+        assert.ok(row?.leaseOwner && row.leaseExpiresAt);
+        assert.equal(row.taskId, id);
+        if (id !== "valid") {
+          store.runInTransactionWithConnection(db => {
+            const sql = id === "missing" ? "attempt_binding=NULL" : "attempt_count=2";
+            db.prepare("UPDATE decision_notifications SET " + sql + " WHERE notification_id=?").run(row.notificationId);
+          });
+        }
+        const result = commitDecisionNotificationDeliveryOutcome(store, {
+          notificationId: row.notificationId, leaseOwner: row.leaseOwner, now,
+          expectedChannel: row.channel, expectedLeaseExpiresAt: row.leaseExpiresAt,
+          outcome: { kind: "sent", deliverySource: "mock", realDeliveryVerified: false, externalMessageId: "mock:direct" },
+        });
+        assert.equal(result.committed, id === "valid");
+        assert.equal(result.rejectedReason, id === "valid" ? null : "attempt_binding_mismatch");
+        assert.equal(getDecisionNotification(store, row.notificationId)?.status, id === "valid" ? "sent" : "sending");
+      }
+    });
+  });
+
+  it("never schedules a fourth call if attempt three is rolled back to two during delivery", async () => {
+    await withPendingNotifications(["last-attempt"], async (store, now) => {
+      const peer = new SqliteStateStore({ dbPath: store.dbPath });
+      let time = now();
+      const adapter = new LocalMockNotificationAdapter({
+        defaultBehavior: { mode: "failed", retryable: true, errorCode: "busy" },
+      });
+      try {
+        const worker = new DecisionNotificationSenderWorker({
+          store, adapter, now: () => time, leaseDurationMs: 5_000, retryDelayMs: 10_000,
+          hooks: {
+            afterAdapterSend: n => {
+              if (n.attemptCount !== 3) return;
+              assert.equal(n.maxAttempts, 3);
+              time += 4_999;
+              peer.runInTransactionWithConnection(db => {
+                db.exec("UPDATE decision_notifications SET attempt_count=2 WHERE status='sending'");
+              });
+              const scan = recoverInterruptedDecisionNotifications(peer, { now: () => time });
+              assert.equal(scan.isolated[0]?.isolationCode, "attempt_binding_mismatch");
+            },
+          },
+        });
+        for (let i = 0; i < 2; i++) {
+          assert.equal((await worker.runOnce()).retryScheduledCount, 1);
+          time += 10_000;
+        }
+        const third = await worker.runOnce();
+        time += 10_000;
+        await worker.runOnce();
+        assert.deepEqual(adapter.recordedRequests.map(r => r.attemptNumber), [1, 2, 3]);
+        assert.equal(third.rejectedWritebackCount, 1);
+        assert.equal(third.retryScheduledCount, 0);
+        assert.equal(listDecisionNotifications(peer)[0]?.nextAttemptAt, null);
+      } finally {
+        peer.close();
       }
     });
   });

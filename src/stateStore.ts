@@ -1179,6 +1179,7 @@ export class SqliteStateStore {
   private readonly busyTimeoutMs: number;
   private readonly extraSecrets: readonly string[];
   private transactionDepth = 0;
+  private readonly afterCommitStack: Array<Array<() => void>> = [];
   private closed = false;
 
   constructor(options: StateStoreOptions) {
@@ -1355,6 +1356,32 @@ export class SqliteStateStore {
   }
 
   /**
+   * Returns true after this store connection has been closed.
+   */
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  /**
+   * Registers a best-effort callback to run strictly AFTER the outermost SQLite transaction commits.
+   * If the enclosing savepoint or transaction rolls back, the callback is discarded and never runs.
+   */
+  registerAfterCommit(callback: () => void): void {
+    if (this.transactionDepth === 0) {
+      try {
+        callback();
+      } catch {
+        // Post-commit hooks must never break callers after durability is already established.
+      }
+      return;
+    }
+    const currentFrame = this.afterCommitStack[this.afterCommitStack.length - 1];
+    if (currentFrame !== undefined) {
+      currentFrame.push(callback);
+    }
+  }
+
+  /**
    * Exposes this store's open SQLite connection for modular read-only queries
    * (works for both readOnly and read-write stores). Callers must not retain the connection.
    */
@@ -1390,6 +1417,8 @@ export class SqliteStateStore {
       this.db.exec(`SAVEPOINT ${savepointName}`);
     }
     this.transactionDepth += 1;
+    this.afterCommitStack.push([]);
+    let committedCallbacks: readonly (() => void)[] | null = null;
     try {
       const result = fn(this.db);
       if (options?.faultInjectBeforeCommit !== undefined) {
@@ -1397,11 +1426,18 @@ export class SqliteStateStore {
       }
       if (depth === 0) {
         this.db.exec("COMMIT");
+        committedCallbacks = this.afterCommitStack.pop() ?? [];
       } else {
         this.db.exec(`RELEASE SAVEPOINT ${savepointName}`);
+        const popped = this.afterCommitStack.pop();
+        const parent = this.afterCommitStack[this.afterCommitStack.length - 1];
+        if (popped !== undefined && parent !== undefined) {
+          parent.push(...popped);
+        }
       }
       return result;
     } catch (err: unknown) {
+      this.afterCommitStack.pop();
       if (depth === 0) {
         try {
           this.db.exec("ROLLBACK");
@@ -1419,6 +1455,15 @@ export class SqliteStateStore {
       throw err;
     } finally {
       this.transactionDepth -= 1;
+      if (committedCallbacks !== null) {
+        for (const callback of committedCallbacks) {
+          try {
+            callback();
+          } catch {
+            // Post-commit listeners must never fail an already-committed transaction.
+          }
+        }
+      }
     }
   }
 

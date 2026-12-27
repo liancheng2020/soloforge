@@ -15,6 +15,7 @@ import { RoleConfigService, type ProjectConfigurationContext } from "../src/role
 import { RoleConfigStore } from "../src/roleConfigStore.js";
 import type { ConnectionView, RoleConfig } from "../src/roleConfigTypes.js";
 import { SqliteStateStore } from "../src/stateStore.js";
+import { isTaskStatus, RECOVERY_VERDICTS } from "../src/stateTypes.js";
 import { V02COrchestrator } from "../src/v02cOrchestrator.js";
 import { V02C_LIMIT_DEFAULTS } from "../src/v02cTypes.js";
 import { ProjectService, WorkbenchStore, startWorkbenchServer } from "../src/workbench.js";
@@ -345,8 +346,10 @@ async function waitForHttpTaskSettled(
   taskId: string,
   expectedStatuses: readonly string[],
   timeoutMs = 25_000,
+  pollMs = 80,
 ): Promise<Record<string, unknown>> {
   const deadline = Date.now() + timeoutMs;
+  let lastState = "no response";
   while (Date.now() < deadline) {
     const res = await jsonRequest(`${baseUrl}/api/tasks/${encodeURIComponent(taskId)}`, {
       headers: { Cookie: cookie },
@@ -358,9 +361,15 @@ async function waitForHttpTaskSettled(
         typeof task["status"] === "string" && expectedStatuses.includes(task["status"])) {
       return task;
     }
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    const verdict = RECOVERY_VERDICTS.find(value => value === recovery["verdict"]);
+    lastState = JSON.stringify({
+      status: isTaskStatus(task["status"]) ? task["status"] : null,
+      inFlight: typeof recovery["inFlight"] === "boolean" ? recovery["inFlight"] : null,
+      verdict: verdict ?? null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
   }
-  throw new Error(`Timed out waiting for task ${taskId} in [${expectedStatuses.join(", ")}]`);
+  throw new Error(`Timed out waiting for task ${taskId} in [${expectedStatuses.join(", ")}], last state ${lastState}`);
 }
 
 async function previewAndCreateViaHttp(params: {
@@ -1061,7 +1070,8 @@ describe("V04-A Background continuation and server restart recovery", () => {
           body: "{}",
         });
         assert.equal(isoResume.status, 200);
-        const isoDone = await waitForHttpTaskSettled(isoWorker3.url, isoCookie3, isoTaskId, ["ready_for_delivery"], 45_000);
+        // Each isolated detail read synchronously rechecks Git. Leave time for the resumed task to run.
+        const isoDone = await waitForHttpTaskSettled(isoWorker3.url, isoCookie3, isoTaskId, ["ready_for_delivery"], 45_000, 800);
         assert.equal(isoDone["currentRequirementVersion"], 2);
         assert.equal(record(isoDone["result"])["fixtureDeliveryEligible"], true);
         assert.equal(record(isoDone["result"])["realDeliveryAuthorized"], false);

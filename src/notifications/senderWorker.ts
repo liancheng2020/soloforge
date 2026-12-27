@@ -1,3 +1,4 @@
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import type { SqliteStateStore } from "../stateStore.js";
 import { isRecord } from "../types.js";
@@ -5,8 +6,12 @@ import {
   claimNextDecisionNotification,
   commitDecisionNotificationDeliveryOutcome,
   checkNotificationBeforeDispatch,
+  computeNextNotificationScheduleWakeMs,
+  notificationAttemptBinding,
+  subscribeDecisionNotificationCommits,
 } from "./decisionOutbox.js";
 import { buildDecisionNotificationDeliveryRequest } from "./localMockAdapter.js";
+import { recoverInterruptedDecisionNotifications } from "./recovery.js";
 import {
   isSafeNotificationMetadataToken,
   isValidNotificationExternalMessageId,
@@ -35,15 +40,18 @@ import {
   type NormalizedDeliveryOutcome,
   type NotificationDeliverySource,
   type PreSendVerificationResult,
+  type RecoverDecisionNotificationsResult,
   type SkippedIneligibleNotificationRecord,
 } from "./types.js";
 
 const DEFAULT_LEASE_DURATION_MS = 30_000;
 const DEFAULT_SEND_TIMEOUT_MS = 10_000;
 const DEFAULT_RETRY_DELAY_MS = 5_000;
+const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 const DEFAULT_POLL_INTERVAL_MS = 250;
 const DEFAULT_MAX_BATCH_SIZE = 16;
 const DEFAULT_STOP_TIMEOUT_MS = 5_000;
+const MAX_SCHEDULE_TIMER_MS = 2_147_000_000;
 
 type WorkerSanitizeOptions = Omit<NotificationSanitizeOptions, "maxLength">;
 
@@ -211,18 +219,26 @@ export class DecisionNotificationSenderWorker {
   private readonly leaseDurationMs: number;
   private readonly sendTimeoutMs: number;
   private readonly retryDelayMs: number;
+  private readonly retryBackoffFactor: number;
+  private readonly maxRetryDelayMs: number;
   private readonly pollIntervalMs: number;
   private readonly maxBatchSize: number;
+  private readonly recoverBeforeClaim: boolean;
   private readonly now: (() => number) | undefined;
   private readonly onError: ((error: unknown) => void) | undefined;
+  private readonly onRecovery: ((result: RecoverDecisionNotificationsResult) => void) | undefined;
+  private readonly onCycleComplete: ((result: DecisionNotificationWorkerCycleResult) => void) | undefined;
   private readonly hooks: DecisionNotificationWorkerHooks | undefined;
 
   private running = false;
   private stopping = false;
+  private wakeRequested = false;
   private activeStopCount = 0;
   private readonly stopDeadlines = new Map<() => void, number>();
   private loopPromise: Promise<void> | null = null;
   private activeCyclePromise: Promise<void> | null = null;
+  private unsubscribeCommits: (() => void) | null = null;
+  private versionTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private wakePollResolve: (() => void) | null = null;
   private abortActiveAttempt: ((reason: "timeout" | "stop") => void) | null = null;
@@ -288,11 +304,31 @@ export class DecisionNotificationSenderWorker {
 
     this.leaseDurationMs = Math.max(50, Math.floor(options.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS));
     this.sendTimeoutMs = Math.max(20, Math.floor(options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS));
-    this.retryDelayMs = Math.max(0, Math.floor(options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS));
-    this.pollIntervalMs = Math.max(10, Math.floor(options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS));
-    this.maxBatchSize = Math.max(1, Math.floor(options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE));
+    const baseDelay = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+    if (!Number.isFinite(baseDelay) || baseDelay < 0) throw new Error("Invalid notification retryDelayMs.");
+    const rawBackoffFactor = options.retryBackoffFactor ?? 1;
+    if (!Number.isFinite(rawBackoffFactor) || rawBackoffFactor < 1) {
+      throw new Error(`Invalid notification retryBackoffFactor: ${String(rawBackoffFactor)}.`);
+    }
+    this.retryBackoffFactor = rawBackoffFactor;
+    const rawMaxRetryDelayMs = options.maxRetryDelayMs ?? Math.max(baseDelay, DEFAULT_MAX_RETRY_DELAY_MS);
+    if (!Number.isFinite(rawMaxRetryDelayMs) || rawMaxRetryDelayMs < 0) {
+      throw new Error(`Invalid notification maxRetryDelayMs: ${String(rawMaxRetryDelayMs)}.`);
+    }
+    this.maxRetryDelayMs = Math.floor(rawMaxRetryDelayMs);
+    this.retryDelayMs = Math.min(Math.floor(baseDelay), this.maxRetryDelayMs);
+    const interval = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    const batch = options.maxBatchSize ?? DEFAULT_MAX_BATCH_SIZE;
+    if (!Number.isFinite(interval) || interval <= 0 || !Number.isSafeInteger(batch) || batch < 1) {
+      throw new Error("Invalid notification poll interval or batch size.");
+    }
+    this.pollIntervalMs = Math.min(MAX_SCHEDULE_TIMER_MS, Math.max(10, Math.floor(interval)));
+    this.maxBatchSize = batch;
+    this.recoverBeforeClaim = options.recoverBeforeClaim === true;
     this.now = options.now;
     this.onError = options.onError;
+    this.onRecovery = options.onRecovery;
+    this.onCycleComplete = options.onCycleComplete;
     this.hooks = options.hooks;
   }
 
@@ -306,6 +342,29 @@ export class DecisionNotificationSenderWorker {
 
   get hasInFlightCycle(): boolean {
     return this.activeCyclePromise !== null;
+  }
+
+  get hasPendingTimer(): boolean {
+    return this.pollTimer !== null || this.versionTimer !== null;
+  }
+
+  get isIdleWaiting(): boolean {
+    return this.running && this.activeCyclePromise === null && this.wakePollResolve !== null;
+  }
+
+  private computeRetryDelayMs(attemptCount: number): number {
+    if (this.retryDelayMs <= 0) {
+      return 0;
+    }
+    if (this.retryBackoffFactor <= 1) {
+      return this.retryDelayMs;
+    }
+    const exponent = Math.max(0, attemptCount - 1);
+    const scaled = Math.floor(this.retryDelayMs * Math.pow(this.retryBackoffFactor, exponent));
+    if (!Number.isFinite(scaled) || scaled > this.maxRetryDelayMs) {
+      return this.maxRetryDelayMs;
+    }
+    return Math.max(this.retryDelayMs, scaled);
   }
 
   // A blocked event loop can run promise continuations before overdue
@@ -322,8 +381,39 @@ export class DecisionNotificationSenderWorker {
     }
   }
 
+  // data_version changes only for commits made through another SQLite connection.
+  // Sample before the first scan, including while waiting for a distant lease/retry.
+  private watchOtherConnections(): void {
+    if (this.store.dbPath === ":memory:") return;
+    const readVersion = () => this.store.withReadConnection(db =>
+      db.prepare("PRAGMA data_version").get()?.["data_version"]);
+    let version = readVersion();
+    this.versionTimer = setInterval(() => {
+      if (this.stopping || this.store.isClosed()) {
+        this.wakeSleepWaiter();
+        return;
+      }
+      try {
+        const current = readVersion();
+        if (current === version) return;
+        version = current;
+        this.wake();
+      } catch (err: unknown) {
+        this.onError?.(err);
+      }
+    }, this.pollIntervalMs);
+    this.versionTimer.unref();
+  }
+
+  private stopWatchingCommits(): void {
+    this.unsubscribeCommits?.();
+    this.unsubscribeCommits = null;
+    if (this.versionTimer !== null) clearInterval(this.versionTimer);
+    this.versionTimer = null;
+  }
+
   /**
-   * Starts the background polling loop. Idempotent if already running.
+   * Starts the background scheduling loop. Idempotent if already running.
    * Rejects if the worker is currently stopping.
    */
   start(): void {
@@ -333,11 +423,21 @@ export class DecisionNotificationSenderWorker {
     if (this.running) {
       return;
     }
+    // Same-connection commits never advance PRAGMA data_version.
+    this.unsubscribeCommits = subscribeDecisionNotificationCommits(this.store, () => this.wake());
+    try {
+      this.watchOtherConnections();
+    } catch (error) {
+      this.stopWatchingCommits();
+      throw error;
+    }
     this.running = true;
     const loop = completionSignal();
     this.loopPromise = loop.done;
     void this.runBackgroundLoop().finally(() => {
+      this.stopWatchingCommits();
       this.running = false;
+      this.wakeRequested = false;
       this.clearPollTimer();
       this.loopPromise = null;
       loop.finish();
@@ -345,16 +445,24 @@ export class DecisionNotificationSenderWorker {
     });
   }
 
-  /**
-   * Wakes an idle background loop immediately so newly committed notifications can be picked up
-   * without waiting for the full poll interval.
-   */
-  wake(): void {
+  private wakeSleepWaiter(): void {
     if (this.wakePollResolve !== null) {
       const resolve = this.wakePollResolve;
       this.clearPollTimer();
       resolve();
     }
+  }
+
+  /**
+   * Wakes an idle or in-flight background loop so newly committed notifications or schedule changes
+   * are checked without missing wakes or re-entering an active cycle. Coalesces repeated calls.
+   */
+  wake(): void {
+    if (this.stopping || this.activeStopCount > 0) {
+      return;
+    }
+    this.wakeRequested = true;
+    this.wakeSleepWaiter();
   }
 
   /**
@@ -370,7 +478,9 @@ export class DecisionNotificationSenderWorker {
 
     this.activeStopCount += 1;
     this.stopping = true;
-    this.wake();
+    this.stopWatchingCommits();
+    this.wakeRequested = false;
+    this.wakeSleepWaiter();
 
     if (options?.abortInFlight === true && this.abortActiveAttempt !== null) {
       this.abortActiveAttempt("stop");
@@ -439,6 +549,39 @@ export class DecisionNotificationSenderWorker {
   }
 
   /**
+   * Waits up to timeoutMs for any still-unwinding background loop or aborted attempt writeback
+   * to settle cleanly before closing SQLite.
+   */
+  async waitForDrain(timeoutMs = 1_000): Promise<boolean> {
+    if (this.loopPromise === null && this.activeCyclePromise === null) {
+      return true;
+    }
+    const clamped = Math.max(0, Math.floor(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const allSettled = (async (): Promise<boolean> => {
+        while (this.loopPromise !== null || this.activeCyclePromise !== null) {
+          const pending: Promise<unknown>[] = [];
+          if (this.loopPromise !== null) pending.push(this.loopPromise);
+          if (this.activeCyclePromise !== null) pending.push(this.activeCyclePromise);
+          await Promise.allSettled(pending);
+        }
+        return true;
+      })();
+      return await Promise.race([
+        allSettled,
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), clamped);
+        }),
+      ]);
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
    * Consumes up to maxBatchSize eligible notifications in a single cycle.
    * Rejects immediately if stopping, if another cycle is active, or if holding a SQLite transaction.
    */
@@ -453,34 +596,131 @@ export class DecisionNotificationSenderWorker {
       throw new Error("DecisionNotificationSenderWorker already has an active cycle in progress.");
     }
     const limit = Math.max(1, Math.floor(options?.maxBatchSize ?? this.maxBatchSize));
-    return await this.runCycleInternal(limit);
+    try {
+      return (await this.runCycleInternal(limit)).cycle;
+    } finally {
+      // A manual cycle can replace a distant retry without enqueueing a new row.
+      if (this.isIdleWaiting) this.wake();
+    }
   }
 
-  private async runCycleInternal(maxBatchSize: number): Promise<DecisionNotificationWorkerCycleResult> {
-    const cycle = completionSignal();
-    this.activeCyclePromise = cycle.done;
+  private async runCycleInternal(maxBatchSize: number): Promise<{
+    readonly cycle: DecisionNotificationWorkerCycleResult;
+    readonly recovery: RecoverDecisionNotificationsResult | null;
+  }> {
+    const cycleSignal = completionSignal();
+    this.activeCyclePromise = cycleSignal.done;
     try {
-      return await this.executeCycle(maxBatchSize);
+      let recovery: RecoverDecisionNotificationsResult | null = null;
+      if (this.recoverBeforeClaim && !this.stopping && !this.store.isClosed()) {
+        recovery = recoverInterruptedDecisionNotifications(this.store, {
+          channels: this.channels,
+          ...(this.now !== undefined ? { now: this.now } : {}),
+        });
+        if (this.onRecovery !== undefined) {
+          try {
+            this.onRecovery(recovery);
+          } catch (err: unknown) {
+            this.onError?.(err);
+          }
+        }
+      }
+      const cycle = await this.executeCycle(maxBatchSize);
+      if (this.onCycleComplete !== undefined) {
+        try {
+          this.onCycleComplete(cycle);
+        } catch (err: unknown) {
+          this.onError?.(err);
+        }
+      }
+      return { cycle, recovery };
     } finally {
       this.activeCyclePromise = null;
-      cycle.finish();
+      cycleSignal.finish();
       this.maybeClearStopping();
     }
   }
 
   private async runBackgroundLoop(): Promise<void> {
     while (!this.stopping) {
+      if (this.activeCyclePromise !== null) {
+        await this.activeCyclePromise;
+        continue;
+      }
+      if (this.store.isClosed()) {
+        break;
+      }
+      this.wakeRequested = false;
+      let lastCycle: DecisionNotificationWorkerCycleResult | null = null;
+      let lastRecovery: RecoverDecisionNotificationsResult | null = null;
+      let hadError = false;
+      let deferredForTransaction = false;
       try {
-        if (this.activeCyclePromise === null && !this.store.isInTransaction()) {
-          await this.runCycleInternal(this.maxBatchSize);
+        if (this.store.isInTransaction()) {
+          deferredForTransaction = true;
+        } else {
+          const pass = await this.runCycleInternal(this.maxBatchSize);
+          lastCycle = pass.cycle;
+          lastRecovery = pass.recovery;
+        }
+      } catch (err: unknown) {
+        hadError = true;
+        this.onError?.(err);
+      }
+      if (this.stopping || this.store.isClosed()) {
+        break;
+      }
+      if (this.wakeRequested || (lastCycle !== null && lastCycle.claimedCount >= this.maxBatchSize)) {
+        // A synchronous mock can finish every send in microtasks. Give HTTP,
+        // shutdown signals and timers a turn before taking another batch.
+        await yieldToEventLoop();
+        continue;
+      }
+      if (hadError || deferredForTransaction) {
+        await this.waitForNextScheduleOrWake(this.pollIntervalMs);
+        continue;
+      }
+      const skipIds = new Set<string>();
+      if (lastCycle !== null) {
+        for (const item of lastCycle.skippedCorrupted) {
+          if (item.notificationId !== null) {
+            skipIds.add(item.notificationId);
+          }
+        }
+        for (const item of lastCycle.skippedIneligible) {
+          skipIds.add(item.notificationId);
+        }
+      }
+      if (lastRecovery !== null) {
+        for (const item of lastRecovery.isolated) {
+          if (item.notificationId !== null) {
+            skipIds.add(item.notificationId);
+          }
+        }
+      }
+      let nextDelayMs: number | null = null;
+      try {
+        const nextWake = computeNextNotificationScheduleWakeMs(this.store, {
+          channels: this.channels,
+          includeSendingLeases: this.recoverBeforeClaim,
+          skipNotificationIds: skipIds,
+          ...(this.now !== undefined ? { now: this.now } : {}),
+        });
+        if (nextWake.nextWakeAtMs !== null) {
+          const rawDelta = nextWake.nextWakeAtMs - nextWake.nowMs;
+          nextDelayMs = rawDelta <= 0 ? 1 : Math.min(MAX_SCHEDULE_TIMER_MS, rawDelta + 1);
         }
       } catch (err: unknown) {
         this.onError?.(err);
+        nextDelayMs = this.pollIntervalMs;
       }
-      if (this.stopping) {
+      if (this.stopping || this.store.isClosed()) {
         break;
       }
-      await this.sleepForPollInterval();
+      if (this.wakeRequested) {
+        continue;
+      }
+      await this.waitForNextScheduleOrWake(nextDelayMs);
     }
   }
 
@@ -492,17 +732,20 @@ export class DecisionNotificationSenderWorker {
     this.wakePollResolve = null;
   }
 
-  private sleepForPollInterval(): Promise<void> {
-    if (this.stopping) {
+  private waitForNextScheduleOrWake(delayMs: number | null): Promise<void> {
+    if (this.stopping || this.wakeRequested) {
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
       this.wakePollResolve = resolve;
-      this.pollTimer = setTimeout(() => {
-        this.pollTimer = null;
-        this.wakePollResolve = null;
-        resolve();
-      }, this.pollIntervalMs);
+      if (delayMs !== null) {
+        const clampedDelay = Math.max(1, Math.min(MAX_SCHEDULE_TIMER_MS, Math.floor(delayMs)));
+        this.pollTimer = setTimeout(() => {
+          this.pollTimer = null;
+          this.wakePollResolve = null;
+          resolve();
+        }, clampedDelay);
+      }
     });
   }
 
@@ -636,14 +879,19 @@ export class DecisionNotificationSenderWorker {
       notificationId: claimed.notificationId,
       leaseOwner,
       expectedChannel: claimed.channel,
+      expectedAttemptBinding: notificationAttemptBinding(claimed).toString("hex"),
       expectedLeaseExpiresAt: claimed.leaseExpiresAt,
       ...(this.now !== undefined ? { now: this.now } : {}),
     };
     let interrupted = false;
-    this.abortActiveAttempt = () => { interrupted = true; };
+    const interruption = completionSignal();
+    this.abortActiveAttempt = reason => {
+      interrupted = true;
+      if (reason === "timeout") interruption.finish();
+    };
     try {
       if (this.hooks?.afterClaim !== undefined) {
-        await this.hooks.afterClaim(claimed);
+        await Promise.race([this.hooks.afterClaim(claimed), interruption.done]);
         this.checkStopDeadlines();
       }
       if (!interrupted && this.hooks?.beforeAdapterSend !== undefined) {
@@ -653,7 +901,7 @@ export class DecisionNotificationSenderWorker {
         }
         this.checkStopDeadlines();
         if (!interrupted) {
-          await this.hooks.beforeAdapterSend(checked.notification);
+          await Promise.race([this.hooks.beforeAdapterSend(checked.notification), interruption.done]);
           this.checkStopDeadlines();
         }
       }
@@ -661,8 +909,28 @@ export class DecisionNotificationSenderWorker {
       // A cancelled hook may itself reject while unwinding. No adapter has
       // run, so release only our still-valid claim and propagate the error.
       this.checkStopDeadlines();
-      if (interrupted) checkNotificationBeforeDispatch(this.store, binding, previousSchedule);
+      if (interrupted && !this.store.isClosed()) {
+        checkNotificationBeforeDispatch(this.store, binding, previousSchedule);
+      }
       throw error;
+    }
+
+    if (this.store.isClosed()) {
+      return {
+        notificationId: claimed.notificationId,
+        decisionId: claimed.decisionId,
+        dedupKey: claimed.dedupKey,
+        leaseOwner,
+        attemptNumber: claimed.attemptCount,
+        adapterInvoked: false,
+        deliverySource: this.adapter.deliverySource,
+        realDeliveryVerified: false,
+        preSendOutcome: "lease_lost",
+        finalStatus: null,
+        writebackCommitted: false,
+        writebackRejectedReason: null,
+        errorCode: "store_closed",
+      };
     }
 
     // No await between this transaction and the synchronous call to send.
@@ -711,6 +979,23 @@ export class DecisionNotificationSenderWorker {
     // its timer a turn. Keep cancellation live until the actual handoff.
     this.checkStopDeadlines();
     if (interrupted) {
+      if (this.store.isClosed()) {
+        return {
+          notificationId: claimed.notificationId,
+          decisionId: claimed.decisionId,
+          dedupKey: claimed.dedupKey,
+          leaseOwner,
+          attemptNumber: claimed.attemptCount,
+          adapterInvoked: false,
+          deliverySource: this.adapter.deliverySource,
+          realDeliveryVerified: false,
+          preSendOutcome: "lease_lost",
+          finalStatus: null,
+          writebackCommitted: false,
+          writebackRejectedReason: null,
+          errorCode: "store_closed",
+        };
+      }
       const released = checkNotificationBeforeDispatch(this.store, binding, previousSchedule);
       if (released.eligible) throw new Error("Interrupted notification claim was not released.");
       return this.buildIneligibleAttemptAudit(claimed, leaseOwner, released);
@@ -719,16 +1004,35 @@ export class DecisionNotificationSenderWorker {
     const normalizedOutcome = await this.invokeAdapterWithTimeout(deliveryRequest, {
       leaseOwner,
       leaseExpiresAt: binding.expectedLeaseExpiresAt,
-    });
+    }, interruption);
 
     if (this.hooks?.afterAdapterSend !== undefined) {
-      await this.hooks.afterAdapterSend(verified, normalizedOutcome);
+      this.abortActiveAttempt = interruption.finish;
+      await Promise.race([this.hooks.afterAdapterSend(verified, normalizedOutcome), interruption.done]);
+    }
+
+    if (this.store.isClosed()) {
+      return {
+        notificationId: verified.notificationId,
+        decisionId: verified.decisionId,
+        dedupKey: verified.dedupKey,
+        leaseOwner,
+        attemptNumber: verified.attemptCount,
+        adapterInvoked: true,
+        deliverySource: normalizedOutcome.deliverySource,
+        realDeliveryVerified: false,
+        preSendOutcome: "ready",
+        finalStatus: null,
+        writebackCommitted: false,
+        writebackRejectedReason: null,
+        errorCode: "store_closed",
+      };
     }
 
     const commit = commitDecisionNotificationDeliveryOutcome(this.store, {
       ...binding,
       outcome: normalizedOutcome,
-      retryDelayMs: this.retryDelayMs,
+      retryDelayMs: this.computeRetryDelayMs(verified.attemptCount),
     });
 
     return {
@@ -755,6 +1059,7 @@ export class DecisionNotificationSenderWorker {
   private async invokeAdapterWithTimeout(
     request: DecisionNotificationDeliveryRequest,
     lease: { readonly leaseOwner: string; readonly leaseExpiresAt: string },
+    interruption: ReturnType<typeof completionSignal>,
   ): Promise<NormalizedDeliveryOutcome> {
     const abortController = new AbortController();
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -762,6 +1067,9 @@ export class DecisionNotificationSenderWorker {
     const abortAttempt = (reason: "timeout" | "stop"): void => {
       if (abortController.signal.aborted) return;
       timedOut = reason === "timeout";
+      // A signal alone cannot settle a non-cooperative adapter. End the wait
+      // independently and keep any late response out of the writeback path.
+      interruption.finish();
       abortController.abort();
     };
     this.abortActiveAttempt = abortAttempt;
@@ -774,19 +1082,12 @@ export class DecisionNotificationSenderWorker {
 
     const deadline = performance.now() + this.sendTimeoutMs;
     try {
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(() => {
-          // An abort listener may synchronously resolve sendPromise. Settle the
-          // timeout first so that reply cannot confirm or reschedule delivery.
-          reject(new Error("Notification adapter send timed out"));
-          abortAttempt("timeout");
-        }, this.sendTimeoutMs);
-      });
+      timeoutHandle = setTimeout(() => abortAttempt("timeout"), this.sendTimeoutMs);
 
       // A synchronous adapter or microtask can keep the timer from firing.
       // Promise.race observes late rejections even after a timeout wins.
       const sendPromise = this.adapter.send(request, context);
-      const rawResult = await Promise.race([sendPromise, timeoutPromise]);
+      const rawResult = await Promise.race([sendPromise, interruption.done]);
       this.checkStopDeadlines();
       if (performance.now() >= deadline) abortAttempt("timeout");
       // stop() can also abort an in-flight request. Its listener's response

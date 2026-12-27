@@ -2,6 +2,7 @@ import {
   isCanonicalLeaseExpiry,
   isSafeNotificationMetadataToken,
   notificationExceptionSummary,
+  notificationIdempotencyKey,
   isValidNotificationExternalMessageId,
   parseDecisionNotificationPayload,
   SAFE_DEDUP_KEY_PATTERN,
@@ -44,7 +45,7 @@ export function buildDecisionNotificationDeliveryRequest(
   if (!isSafeNotificationMetadataToken(notification.dedupKey, SAFE_DEDUP_KEY_PATTERN, sanitizeOptions)) {
     throw new Error("Refusing to build delivery request: unsafe dedupKey.");
   }
-  const idempotencyKey = `${notification.dedupKey}:${notification.payloadSha256.slice(0, 16)}`;
+  const idempotencyKey = notificationIdempotencyKey(notification);
   if (!isSafeNotificationMetadataToken(idempotencyKey, SAFE_IDEMPOTENCY_KEY_PATTERN, sanitizeOptions)) {
     throw new Error("Refusing to build delivery request: unsafe idempotencyKey.");
   }
@@ -156,6 +157,8 @@ export interface LocalMockRecordedAttempt {
 }
 
 export interface LocalMockNotificationAdapterOptions {
+  /** Disable in-memory request and result history for long-running services. */
+  readonly recordHistory?: boolean;
   readonly adapterId?: string;
   readonly supportedChannels?: readonly DecisionNotificationChannel[];
   readonly defaultBehavior?: LocalMockAdapterBehavior;
@@ -258,6 +261,7 @@ export class LocalMockNotificationAdapter implements DecisionNotificationAdapter
   private readonly behaviorQueue: LocalMockAdapterBehavior[];
   private readonly auditOptions: AdapterSanitizeOptions;
   private readonly onSendStart: LocalMockNotificationAdapterOptions["onSendStart"];
+  private readonly recordHistory: boolean;
   private sequence = 0;
   private readonly requests: DecisionNotificationDeliveryRequest[] = [];
   private readonly attempts: LocalMockRecordedAttempt[] = [];
@@ -287,6 +291,7 @@ export class LocalMockNotificationAdapter implements DecisionNotificationAdapter
     }
     this.defaultBehavior = options?.defaultBehavior ?? { mode: "sent" };
     this.behaviorQueue = options?.behaviors !== undefined ? [...options.behaviors] : [];
+    this.recordHistory = options?.recordHistory ?? true;
     this.onSendStart = options?.onSendStart;
   }
 
@@ -310,7 +315,7 @@ export class LocalMockNotificationAdapter implements DecisionNotificationAdapter
     if (!isCanonicalLeaseExpiry(leaseExpiresAt)) throw new Error("Invalid mock lease expiration.");
     this.sequence += 1;
     const seq = this.sequence;
-    this.requests.push(request);
+    if (this.recordHistory) this.requests.push(request);
     const auditLeaseOwner =
       sanitizeNotificationMetadataIdForAudit(
         context.leaseOwner,
@@ -327,7 +332,7 @@ export class LocalMockNotificationAdapter implements DecisionNotificationAdapter
         errorCode: "unsupported_channel",
         errorSummary: "本地模拟通知适配器不支持当前通知渠道。",
       };
-      this.attempts.push({
+      if (this.recordHistory) this.attempts.push({
         sequence: seq,
         request,
         leaseOwner: auditLeaseOwner,
@@ -364,7 +369,7 @@ export class LocalMockNotificationAdapter implements DecisionNotificationAdapter
       }
       const result = await this.executeBehavior(behavior, seq, request, context);
       signal.throwIfAborted();
-      this.attempts.push({
+      if (this.recordHistory) this.attempts.push({
         sequence: seq,
         request,
         leaseOwner: auditLeaseOwner,
@@ -375,7 +380,7 @@ export class LocalMockNotificationAdapter implements DecisionNotificationAdapter
       });
       return result;
     } catch (err: unknown) {
-      this.attempts.push({
+      if (this.recordHistory) this.attempts.push({
         sequence: seq,
         request,
         leaseOwner: auditLeaseOwner,

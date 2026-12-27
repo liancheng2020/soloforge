@@ -254,6 +254,8 @@ export interface ClaimDecisionNotificationResult {
   /** Restore this schedule only if the worker stops before invoking the adapter. */
   readonly previousSchedule?: {
     readonly status: UnsentDecisionNotificationStatus;
+    /** Original verified plan, retained only until handoff or cancellation. */
+    readonly retryBinding: Uint8Array | null;
     readonly nextAttemptAt: string | null;
     readonly lastAttemptAt: string | null;
     readonly attemptCount: number;
@@ -267,6 +269,8 @@ export interface ClaimDecisionNotificationResult {
 }
 
 interface NotificationLeaseBinding {
+  /** Worker snapshot taken before hooks. Persistent binding checks always apply. */
+  readonly expectedAttemptBinding?: string;
   readonly expectedLeaseExpiresAt: string;
   readonly expectedChannel: DecisionNotificationChannel;
 }
@@ -406,6 +410,7 @@ export interface CommitDeliveryOutcomeInput extends NotificationLeaseBinding {
 export type CommitDeliveryOutcomeRejectionReason =
   | "row_missing_or_corrupted"
   | "status_changed"
+  | "attempt_binding_mismatch"
   | "lease_mismatch"
   | "lease_expired";
 
@@ -462,12 +467,33 @@ export interface DecisionNotificationWorkerOptions {
   readonly leaseDurationMs?: number;
   readonly sendTimeoutMs?: number;
   readonly retryDelayMs?: number;
+  /** Optional exponential backoff multiplier per attempt (defaults to 1 for flat retryDelayMs). */
+  readonly retryBackoffFactor?: number;
+  /** Optional maximum backoff cap in milliseconds (defaults to max(retryDelayMs, 60_000) when backoff > 1). */
+  readonly maxRetryDelayMs?: number;
   readonly pollIntervalMs?: number;
   readonly maxBatchSize?: number;
+  /** When true, runs recoverInterruptedDecisionNotifications before claiming and schedules checks for active sending lease expiries. */
+  readonly recoverBeforeClaim?: boolean;
   /** Trusted database clock. Send deadlines use monotonic elapsed time. */
   readonly now?: () => number;
   readonly onError?: (error: unknown) => void;
+  readonly onRecovery?: (result: RecoverDecisionNotificationsResult) => void;
+  readonly onCycleComplete?: (result: DecisionNotificationWorkerCycleResult) => void;
   readonly hooks?: DecisionNotificationWorkerHooks;
+}
+
+export interface NextNotificationScheduleWakeInput {
+  readonly channels: readonly DecisionNotificationChannel[];
+  readonly includeSendingLeases?: boolean;
+  readonly skipNotificationIds?: ReadonlySet<string>;
+  /** Trusted clock evaluated when computing the next scheduled wake time (defaults to Date.now). */
+  readonly now?: () => number;
+}
+
+export interface NextNotificationScheduleWakeResult {
+  readonly nowMs: number;
+  readonly nextWakeAtMs: number | null;
 }
 
 export interface DecisionNotificationWorkerStopOptions {
@@ -481,4 +507,85 @@ export interface DecisionNotificationWorkerStopResult {
   readonly waitedForInFlight: boolean;
   readonly abortedInFlight: boolean;
   readonly timedOut: boolean;
+}
+
+export const NOTIFICATION_RECOVERY_ISOLATION_CODES = [
+  "row_corrupted",
+  "lease_missing",
+  "lease_incomplete",
+  "lease_window_invalid",
+  "lease_unverifiable",
+  "original_deadline_invalid",
+  "clock_before_created_at",
+  "sending_state_inconsistent",
+  "attempt_binding_mismatch",
+  "recovery_write_conflict",
+  "unsafe_recovery_diagnostic",
+] as const;
+export type NotificationRecoveryIsolationCode =
+  (typeof NOTIFICATION_RECOVERY_ISOLATION_CODES)[number];
+
+export interface RecoverDecisionNotificationsInput {
+  readonly taskId?: string;
+  readonly decisionId?: string;
+  readonly notificationId?: string;
+  readonly channels?: readonly DecisionNotificationChannel[];
+  /** Trusted clock evaluated AFTER acquiring the SQLite write lock (defaults to Date.now). */
+  readonly now?: () => number;
+}
+
+export interface RecoveredDecisionNotificationEntry {
+  readonly notificationId: string;
+  readonly taskId: string;
+  readonly decisionId: string;
+  readonly dedupKey: string;
+  readonly idempotencyKey: string | null;
+  /** Legacy attempts have no independent record of the original request. */
+  readonly channel: DecisionNotificationChannel | null;
+  readonly attemptCount: number;
+  readonly maxAttempts: number;
+  readonly previousLeaseOwner: string;
+  readonly previousLeaseExpiresAt: string;
+  readonly originalDecisionExpiresAt: string | null;
+  readonly decisionDeadlineExpired: boolean | null;
+  readonly originalDeadlineMismatch: boolean;
+  readonly status: "needs_inspection";
+  readonly lastErrorCode: string;
+  readonly lastErrorSummary: string | null;
+  readonly recoveredAt: string;
+}
+
+export interface ActiveSendingNotificationEntry {
+  readonly notificationId: string;
+  readonly taskId: string;
+  readonly decisionId: string;
+  readonly dedupKey: string;
+  /** Legacy attempts have no independent record of the original request. */
+  readonly channel: DecisionNotificationChannel | null;
+  readonly attemptCount: number;
+  readonly leaseOwner: string;
+  readonly leaseExpiresAt: string;
+  readonly remainingLeaseMs: number;
+  readonly decisionDeadlineExpired: boolean | null;
+}
+
+export interface IsolatedSendingNotificationDiagnostic {
+  readonly notificationId: string | null;
+  readonly taskId: string | null;
+  readonly decisionId: string | null;
+  readonly status: string | null;
+  readonly isolationCode: NotificationRecoveryIsolationCode;
+  readonly corruptionCode: DecisionNotificationCorruptionCode | null;
+  readonly reason: string;
+}
+
+export interface RecoverDecisionNotificationsResult {
+  readonly recoveredAt: string;
+  readonly scannedCount: number;
+  readonly recoveredCount: number;
+  readonly activeCount: number;
+  readonly isolatedCount: number;
+  readonly recovered: readonly RecoveredDecisionNotificationEntry[];
+  readonly active: readonly ActiveSendingNotificationEntry[];
+  readonly isolated: readonly IsolatedSendingNotificationDiagnostic[];
 }

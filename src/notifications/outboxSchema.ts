@@ -66,6 +66,11 @@ export function applyDecisionNotificationOutboxMigration(db: DatabaseSync): void
     CREATE INDEX IF NOT EXISTS idx_decision_notifications_task_req_status
       ON decision_notifications(task_id, requirement_version, status);
   `);
+  // A missing binding means the attempt predates this migration. Never infer
+  // dispatch facts from an old, mutable outbox row during upgrade.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('decision_notifications') WHERE name='attempt_binding'").get()) {
+    db.exec("ALTER TABLE decision_notifications ADD COLUMN attempt_binding BLOB");
+  }
 }
 
 export function hasDecisionNotificationsTable(db: DatabaseSync): boolean {

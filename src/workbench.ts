@@ -8,6 +8,16 @@ import { executeProcess } from "./processExecutor.js";
 import { redactText, sanitizeThrownError } from "./redaction.js";
 import { RoleConfigService } from "./roleConfigService.js";
 import { RoleConfigStore } from "./roleConfigStore.js";
+import {
+  DecisionNotificationSenderWorker,
+  LocalMockNotificationAdapter,
+  recoverInterruptedDecisionNotifications,
+  type DecisionNotificationAdapter,
+  type DecisionNotificationChannel,
+  type DecisionNotificationWorkerCycleResult,
+  type DecisionNotificationWorkerHooks,
+  type RecoverDecisionNotificationsResult,
+} from "./notifications/index.js";
 import { RoleConfigError } from "./roleConfigTypes.js";
 import { SqliteStateStore } from "./stateStore.js";
 import { WorkbenchReviewService } from "./workbenchReviewService.js";
@@ -974,7 +984,51 @@ export class ProjectService {
   }
 }
 
-interface ServerOptions {
+export interface WorkbenchNotificationOptions {
+  /**
+   * Local mock notification adapter for offline background scheduling.
+   * Real outbound / Feishu adapters are not allowed in V04-B2-3-2.
+   */
+  readonly adapter?: DecisionNotificationAdapter;
+  readonly workerId?: string;
+  readonly channels?: readonly DecisionNotificationChannel[];
+  readonly leaseDurationMs?: number;
+  readonly sendTimeoutMs?: number;
+  /** Base retry delay for definitively retryable failures (default: 5_000 ms). */
+  readonly retryDelayMs?: number;
+  /** Exponential backoff factor per attempt (default: 2). */
+  readonly retryBackoffFactor?: number;
+  /** Upper bound for retry backoff delay (default: 60_000 ms). */
+  readonly maxRetryDelayMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly maxBatchSize?: number;
+  /** Graceful drain budget for in-flight notification sends during close() (default: 3_000 ms). */
+  readonly stopTimeoutMs?: number;
+  /** Post-abort drain budget so an aborted attempt commits needs_inspection before SQLite closes (default: 1_000 ms). */
+  readonly abortDrainTimeoutMs?: number;
+  /** Trusted clock evaluated for startup recovery, scheduling, and writebacks. */
+  readonly now?: () => number;
+  readonly onError?: (error: unknown) => void;
+  readonly onRecovery?: (result: RecoverDecisionNotificationsResult) => void;
+  readonly onCycleComplete?: (result: DecisionNotificationWorkerCycleResult) => void;
+  readonly hooks?: DecisionNotificationWorkerHooks;
+  /** Optional hook run after HTTP bind & notification recovery, right before starting the worker (for startup failure tests). */
+  readonly beforeWorkerStart?: () => void;
+}
+
+export interface WorkbenchNotificationHandle {
+  readonly workerId: string;
+  readonly channels: readonly DecisionNotificationChannel[];
+  readonly adapter: DecisionNotificationAdapter;
+  readonly worker: DecisionNotificationSenderWorker;
+  readonly startupRecovery: RecoverDecisionNotificationsResult;
+  readonly isRunning: boolean;
+  readonly hasPendingTimer: boolean;
+  readonly isIdleWaiting: boolean;
+  wake(): void;
+}
+
+export interface ServerOptions {
   readonly host?: string;
   readonly port?: number;
   readonly dbPath?: string;
@@ -982,6 +1036,7 @@ interface ServerOptions {
   readonly webDistDir?: string;
   readonly quiet?: boolean;
   readonly taskTestHooks?: WorkbenchTaskServiceOptions["testHooks"];
+  readonly notifications?: WorkbenchNotificationOptions;
 }
 
 export interface WorkbenchServerHandle {
@@ -992,6 +1047,8 @@ export interface WorkbenchServerHandle {
   readonly store: WorkbenchStore;
   readonly tasks: WorkbenchTaskService;
   readonly startupReconciliation: StartupReconciliationReport;
+  readonly notificationStartupRecovery: RecoverDecisionNotificationsResult;
+  readonly notifications: WorkbenchNotificationHandle;
   close(): Promise<void>;
 }
 
@@ -1091,41 +1148,165 @@ function rejectDisallowedQueryParams(url: URL, allowed: ReadonlySet<string>): vo
   }
 }
 
+const DEFAULT_WORKBENCH_NOTIFICATION_RETRY_DELAY_MS = 5_000;
+const DEFAULT_WORKBENCH_NOTIFICATION_RETRY_BACKOFF_FACTOR = 2;
+const DEFAULT_WORKBENCH_NOTIFICATION_MAX_RETRY_DELAY_MS = 60_000;
+const DEFAULT_WORKBENCH_NOTIFICATION_STOP_TIMEOUT_MS = 3_000;
+const DEFAULT_WORKBENCH_NOTIFICATION_ABORT_DRAIN_TIMEOUT_MS = 1_000;
+
+function closeSafely(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // Best-effort cleanup during error unwind or idempotent shutdown.
+  }
+}
+
+function parseNonNegativeTimeoutMs(value: number | undefined, fallback: number, label: string): number {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw new WorkbenchError(400, "invalid_notification_config", `通知配置 ${label} 必须为非负有限数字。`);
+  }
+  return Math.floor(value);
+}
+
+async function closeHttpServerGracefully(server: http.Server): Promise<void> {
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(forceTimer);
+      resolve();
+    };
+    const forceTimer = setTimeout(() => {
+      server.closeAllConnections();
+      finish();
+    }, 500);
+    forceTimer.unref();
+    server.close(() => finish());
+    server.closeIdleConnections();
+  });
+}
+
 export async function startWorkbenchServer(options: ServerOptions = {}): Promise<WorkbenchServerHandle> {
   const host = options.host ?? "127.0.0.1";
   if (!["127.0.0.1", "::1", "localhost"].includes(host)) {
     throw new WorkbenchError(400, "non_loopback_host", "工作台只允许监听回环地址。");
   }
   const requestedPort = options.port ?? 4317;
+  const notificationOptions = options.notifications;
+  const notificationStopTimeoutMs = parseNonNegativeTimeoutMs(
+    notificationOptions?.stopTimeoutMs,
+    DEFAULT_WORKBENCH_NOTIFICATION_STOP_TIMEOUT_MS,
+    "stopTimeoutMs",
+  );
+  const notificationAbortDrainTimeoutMs = parseNonNegativeTimeoutMs(
+    notificationOptions?.abortDrainTimeoutMs,
+    DEFAULT_WORKBENCH_NOTIFICATION_ABORT_DRAIN_TIMEOUT_MS,
+    "abortDrainTimeoutMs",
+  );
+  const notificationAdapter: DecisionNotificationAdapter =
+    notificationOptions?.adapter ?? new LocalMockNotificationAdapter({ recordHistory: false });
+  if (notificationAdapter.deliverySource !== "mock") {
+    throw new WorkbenchError(
+      400,
+      "notification_mock_adapter_required",
+      "当前仅允许接入本地模拟通知适配器（deliverySource 必须为 mock）。",
+    );
+  }
+
+  const stopNotifications = async (worker: DecisionNotificationSenderWorker): Promise<void> => {
+    const result = await worker.stop({ timeoutMs: notificationStopTimeoutMs });
+    if (!result.stopped && !(await worker.waitForDrain(notificationAbortDrainTimeoutMs))) {
+      throw new WorkbenchError(503, "notification_drain_timeout", "通知发送未完成停止与写回。");
+    }
+  };
+
   const dbPath = path.resolve(options.dbPath ?? path.join(process.cwd(), ".soloforge", "workbench.sqlite"));
-  const store = new WorkbenchStore(dbPath);
-  const service = new ProjectService(store);
-  const roleConfigStore = new RoleConfigStore(dbPath);
-  const roleConfigService = new RoleConfigService(roleConfigStore, {
-    getProject: (id) => {
-      const project = store.get(id);
-      return project === null ? null : { id: project.id, name: project.name, hardLimits: project.hardLimits };
-    },
-    listProjects: () => store.list().map((project) => ({ id: project.id, name: project.name })),
-  });
-  const stateStore = new SqliteStateStore({ dbPath });
-  const taskService = new WorkbenchTaskService({
-    store,
-    roleConfigService,
-    stateStore,
-    stateDbPath: dbPath,
-    evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
-    inspectProject: (projectPath) => service.inspect(projectPath),
-    ...(options.taskTestHooks !== undefined ? { testHooks: options.taskTestHooks } : {}),
-  });
-  const startupReconciliation = taskService.reconcileOnStartup();
-  const reviewService = new WorkbenchReviewService({ stateStore, taskService });
-  const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
-  const sessionToken = randomBytes(32).toString("base64url");
-  const cookieName = "soloforge_session";
-  let actualPort = requestedPort;
-  const startedAt = Date.now();
-  const server = http.createServer((req, res) => {
+  let storeToClose: WorkbenchStore | null = null;
+  let roleConfigStoreToClose: RoleConfigStore | null = null;
+  let stateStoreToClose: SqliteStateStore | null = null;
+  let taskServiceToClose: WorkbenchTaskService | null = null;
+  let notificationWorkerToClose: DecisionNotificationSenderWorker | null = null;
+  let serverToClose: http.Server | null = null;
+  let listening = false;
+  let closing = false;
+
+  try {
+    const store = new WorkbenchStore(dbPath);
+    storeToClose = store;
+    const service = new ProjectService(store);
+    const roleConfigStore = new RoleConfigStore(dbPath);
+    roleConfigStoreToClose = roleConfigStore;
+    const roleConfigService = new RoleConfigService(roleConfigStore, {
+      getProject: (id) => {
+        const project = store.get(id);
+        return project === null ? null : { id: project.id, name: project.name, hardLimits: project.hardLimits };
+      },
+      listProjects: () => store.list().map((project) => ({ id: project.id, name: project.name })),
+    });
+    const stateStore = new SqliteStateStore({ dbPath });
+    stateStoreToClose = stateStore;
+    const taskService = new WorkbenchTaskService({
+      store,
+      roleConfigService,
+      stateStore,
+      stateDbPath: dbPath,
+      evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
+      inspectProject: (projectPath) => service.inspect(projectPath),
+      ...(options.taskTestHooks !== undefined ? { testHooks: options.taskTestHooks } : {}),
+    });
+    taskServiceToClose = taskService;
+    const handleNotificationError = (error: unknown): void => {
+      if (notificationOptions?.onError !== undefined) {
+        notificationOptions.onError(error);
+        return;
+      }
+      if (!options.quiet) {
+        const safe = sanitizeThrownError(error);
+        process.stderr.write(`[workbench:notifications] ${redactText(safe.message)}\n`);
+      }
+    };
+    const notificationWorker = new DecisionNotificationSenderWorker({
+      store: stateStore,
+      adapter: notificationAdapter,
+      retryDelayMs: notificationOptions?.retryDelayMs ?? DEFAULT_WORKBENCH_NOTIFICATION_RETRY_DELAY_MS,
+      retryBackoffFactor:
+        notificationOptions?.retryBackoffFactor ?? DEFAULT_WORKBENCH_NOTIFICATION_RETRY_BACKOFF_FACTOR,
+      maxRetryDelayMs:
+        notificationOptions?.maxRetryDelayMs ?? DEFAULT_WORKBENCH_NOTIFICATION_MAX_RETRY_DELAY_MS,
+      recoverBeforeClaim: true,
+      onError: handleNotificationError,
+      ...(notificationOptions?.workerId !== undefined ? { workerId: notificationOptions.workerId } : {}),
+      ...(notificationOptions?.channels !== undefined ? { channels: notificationOptions.channels } : {}),
+      ...(notificationOptions?.leaseDurationMs !== undefined
+        ? { leaseDurationMs: notificationOptions.leaseDurationMs }
+        : {}),
+      ...(notificationOptions?.sendTimeoutMs !== undefined
+        ? { sendTimeoutMs: notificationOptions.sendTimeoutMs }
+        : {}),
+      ...(notificationOptions?.pollIntervalMs !== undefined
+        ? { pollIntervalMs: notificationOptions.pollIntervalMs }
+        : {}),
+      ...(notificationOptions?.maxBatchSize !== undefined ? { maxBatchSize: notificationOptions.maxBatchSize } : {}),
+      ...(notificationOptions?.now !== undefined ? { now: notificationOptions.now } : {}),
+      ...(notificationOptions?.onRecovery !== undefined ? { onRecovery: notificationOptions.onRecovery } : {}),
+      ...(notificationOptions?.onCycleComplete !== undefined
+        ? { onCycleComplete: notificationOptions.onCycleComplete }
+        : {}),
+      ...(notificationOptions?.hooks !== undefined ? { hooks: notificationOptions.hooks } : {}),
+    });
+    notificationWorkerToClose = notificationWorker;
+    const reviewService = new WorkbenchReviewService({ stateStore, taskService });
+    const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
+    const sessionToken = randomBytes(32).toString("base64url");
+    const cookieName = "soloforge_session";
+    let actualPort = requestedPort;
+    const startedAt = Date.now();
+    const server = http.createServer((req, res) => {
     void (async () => {
       try {
         const rawHost = req.headers.host ?? "";
@@ -1429,51 +1610,122 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       }
     })();
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", (error: NodeJS.ErrnoException) => {
-      stateStore.close();
-      roleConfigStore.close();
-      store.close();
-      reject(error.code === "EADDRINUSE" ? new WorkbenchError(409, "port_in_use", `端口 ${String(requestedPort)} 已被占用，请使用 --port 指定其他端口。`) : error);
-    });
-    server.listen(requestedPort, host, () => {
-      const address = server.address();
-      if (address !== null && typeof address !== "string") actualPort = address.port;
-      resolve();
-    });
-  });
-  const displayHost = host === "::1" ? "[::1]" : host;
-  const url = `http://${displayHost}:${String(actualPort)}`;
-  if (!options.quiet) process.stdout.write(`SoloForge workbench listening on ${url} (loopback only)\n`);
-  return {
-    server,
-    host,
-    port: actualPort,
-    url,
-    store,
-    tasks: taskService,
-    startupReconciliation,
-    close: async () => {
-      await new Promise<void>((resolve) => {
-        let settled = false;
-        const finish = (): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(forceTimer);
-          resolve();
-        };
-        const forceTimer = setTimeout(() => {
-          server.closeAllConnections();
-          finish();
-        }, 500);
-        forceTimer.unref();
-        server.close(() => finish());
-        server.closeIdleConnections();
+    serverToClose = server;
+    await new Promise<void>((resolve, reject) => {
+      const onListenError = (error: NodeJS.ErrnoException): void => {
+        reject(
+          error.code === "EADDRINUSE"
+            ? new WorkbenchError(409, "port_in_use", `端口 ${String(requestedPort)} 已被占用，请使用 --port 指定其他端口。`)
+            : error,
+        );
+      };
+      server.once("error", onListenError);
+      server.listen(requestedPort, host, () => {
+        server.off("error", onListenError);
+        const address = server.address();
+        if (address !== null && typeof address !== "string") actualPort = address.port;
+        listening = true;
+        resolve();
       });
-      await taskService.close();
-      stateStore.close();
-      roleConfigStore.close();
-      store.close();
-    },
-  };
+    });
+
+    const startupReconciliation = taskService.reconcileOnStartup();
+    const notificationStartupRecovery = recoverInterruptedDecisionNotifications(stateStore, {
+      channels: notificationWorker.channels,
+      ...(notificationOptions?.now !== undefined ? { now: notificationOptions.now } : {}),
+    });
+    notificationOptions?.beforeWorkerStart?.();
+    notificationWorker.start();
+
+    const displayHost = host === "::1" ? "[::1]" : host;
+    const url = `http://${displayHost}:${String(actualPort)}`;
+    if (!options.quiet) process.stdout.write(`SoloForge workbench listening on ${url} (loopback only)\n`);
+
+    const notificationsHandle: WorkbenchNotificationHandle = {
+      workerId: notificationWorker.workerId,
+      channels: notificationWorker.channels,
+      adapter: notificationAdapter,
+      worker: notificationWorker,
+      startupRecovery: notificationStartupRecovery,
+      get isRunning(): boolean {
+        return notificationWorker.isRunning;
+      },
+      get hasPendingTimer(): boolean {
+        return notificationWorker.hasPendingTimer;
+      },
+      get isIdleWaiting(): boolean {
+        return notificationWorker.isIdleWaiting;
+      },
+      wake: (): void => {
+        if (!closing) {
+          notificationWorker.wake();
+        }
+      },
+    };
+
+    let closePromise: Promise<void> | null = null;
+    const close = (): Promise<void> => {
+      if (closePromise !== null) {
+        return closePromise;
+      }
+      closing = true;
+      closePromise = (async () => {
+        const stopWorkerPromise = stopNotifications(notificationWorker);
+        try {
+          const results = await Promise.allSettled([
+            stopWorkerPromise,
+            closeHttpServerGracefully(server).finally(() => taskService.close()),
+          ]);
+          for (const result of results) {
+            if (result.status === "rejected") throw result.reason;
+          }
+        } finally {
+          closeSafely(() => stateStore.close());
+          closeSafely(() => roleConfigStore.close());
+          closeSafely(() => store.close());
+        }
+      })();
+      return closePromise;
+    };
+
+    return {
+      server,
+      host,
+      port: actualPort,
+      url,
+      store,
+      tasks: taskService,
+      startupReconciliation,
+      notificationStartupRecovery,
+      notifications: notificationsHandle,
+      close,
+    };
+  } catch (error: unknown) {
+    closing = true;
+    if (notificationWorkerToClose !== null && (notificationWorkerToClose.isRunning || notificationWorkerToClose.hasInFlightCycle)) {
+      try {
+        await stopNotifications(notificationWorkerToClose);
+      } catch {
+        // Best-effort worker drain during startup failure cleanup.
+      }
+    }
+    if (listening && serverToClose !== null) {
+      try {
+        await closeHttpServerGracefully(serverToClose);
+      } catch {
+        // Best-effort HTTP close during startup failure cleanup.
+      }
+    }
+    if (taskServiceToClose !== null) {
+      try {
+        await taskServiceToClose.close();
+      } catch {
+        // Best-effort task service close during startup failure cleanup.
+      }
+    }
+    closeSafely(() => stateStoreToClose?.close());
+    closeSafely(() => roleConfigStoreToClose?.close());
+    closeSafely(() => storeToClose?.close());
+    throw error;
+  }
 }

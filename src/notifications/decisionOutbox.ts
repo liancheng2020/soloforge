@@ -1,4 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
+import path from "node:path";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 import { computeBufferSha256, matchesWorkbenchExecutionProfile } from "../orchestration/taskPrimitives.js";
 import { validRequestEvent } from "../orchestration/v02cRecovery.js";
@@ -11,8 +13,10 @@ import {
   buildDecisionNotificationPayload,
   computeNotificationPayloadSha256,
   isCanonicalLeaseExpiry,
+  isCanonicalTimestamp,
   isSafeNotificationMetadataToken,
   isValidNotificationExternalMessageId,
+  notificationIdempotencyKey,
   notificationTaskReference,
   parseDecisionNotificationPayload,
   SAFE_DEDUP_KEY_PATTERN,
@@ -51,13 +55,103 @@ import {
   type EnqueueDecisionNotificationResult,
   type InvalidateDecisionNotificationsResult,
   type ListDecisionNotificationsFilter,
+  type NextNotificationScheduleWakeInput,
+  type NextNotificationScheduleWakeResult,
   type PreSendVerificationResult,
   type SkippedIneligibleNotificationRecord,
   type VerifyClaimedNotificationBeforeSendInput,
 } from "./types.js";
 
-type SqlRow = Record<string, SQLOutputValue>;
-type StoreSanitizeOptions = Omit<NotificationSanitizeOptions, "maxLength">;
+const fileDbCommitListeners = new Map<string, Set<() => void>>();
+const memoryDbCommitListeners = new WeakMap<SqliteStateStore, Set<() => void>>();
+
+function normalizeDbCommitKey(dbPath: string): string {
+  const resolved = path.resolve(dbPath);
+  try {
+    const canonicalDir = realpathSync(path.dirname(resolved));
+    return path.join(canonicalDir, path.basename(resolved));
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Subscribes a wake listener invoked strictly AFTER a SQLite transaction commits a newly
+ * enqueued decision notification for the same database. Always returns an idempotent
+ * unsubscribe function so shutdown and startup failures release listeners without leaks.
+ */
+export function subscribeDecisionNotificationCommits(
+  target: SqliteStateStore | string,
+  listener: () => void,
+): () => void {
+  let active = true;
+  if (typeof target !== "string" && target.dbPath === ":memory:") {
+    let bucket = memoryDbCommitListeners.get(target);
+    if (bucket === undefined) {
+      bucket = new Set<() => void>();
+      memoryDbCommitListeners.set(target, bucket);
+    }
+    bucket.add(listener);
+    return () => {
+      if (!active) return;
+      active = false;
+      const existing = memoryDbCommitListeners.get(target);
+      if (existing !== undefined) {
+        existing.delete(listener);
+        if (existing.size === 0) {
+          memoryDbCommitListeners.delete(target);
+        }
+      }
+    };
+  }
+  const rawPath = typeof target === "string" ? target : target.dbPath;
+  const key = normalizeDbCommitKey(rawPath);
+  let bucket = fileDbCommitListeners.get(key);
+  if (bucket === undefined) {
+    bucket = new Set<() => void>();
+    fileDbCommitListeners.set(key, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    if (!active) return;
+    active = false;
+    const existing = fileDbCommitListeners.get(key);
+    if (existing !== undefined) {
+      existing.delete(listener);
+      if (existing.size === 0) {
+        fileDbCommitListeners.delete(key);
+      }
+    }
+  };
+}
+
+export function getDecisionNotificationCommitListenerCount(target: SqliteStateStore | string): number {
+  if (typeof target !== "string" && target.dbPath === ":memory:") {
+    return memoryDbCommitListeners.get(target)?.size ?? 0;
+  }
+  const rawPath = typeof target === "string" ? target : target.dbPath;
+  return fileDbCommitListeners.get(normalizeDbCommitKey(rawPath))?.size ?? 0;
+}
+
+function emitDecisionNotificationCommitted(store: SqliteStateStore): void {
+  const bucket =
+    store.dbPath === ":memory:"
+      ? memoryDbCommitListeners.get(store)
+      : fileDbCommitListeners.get(normalizeDbCommitKey(store.dbPath));
+  if (bucket === undefined || bucket.size === 0) {
+    return;
+  }
+  for (const listener of [...bucket]) {
+    try {
+      listener();
+    } catch {
+      // Listener failures must never disturb an already-committed business transaction.
+    }
+  }
+}
+
+export type SqlRow = Record<string, SQLOutputValue>;
+export type StoreSanitizeOptions = Omit<NotificationSanitizeOptions, "maxLength">;
 
 const DEFAULT_MAX_NOTIFICATION_ATTEMPTS = 3;
 const DEFAULT_LEASE_DURATION_MS = 30_000;
@@ -66,17 +160,66 @@ const SUPPORTED_PAYLOAD_VERSION = 1;
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
-function makeStoreSanitizeOptions(store: SqliteStateStore): StoreSanitizeOptions {
+export function makeStoreSanitizeOptions(store: SqliteStateStore): StoreSanitizeOptions {
   return { extraRedactor: (text: string) => store.sanitizeText(text) };
 }
 
-function prepareLossless(db: DatabaseSync, sql: string): StatementSync {
+// Freeze the checked request and lease together, in the claim transaction.
+// payloadSha256 covers the exact body including the original decision window.
+// This detects row drift, not a hostile writer replacing both row and binding.
+export function notificationAttemptBinding(record: DecisionNotificationRecord): Buffer {
+  const fields = [
+    "v1", record.notificationId, record.taskId, record.decisionId, record.requirementVersion,
+    record.channel, notificationIdempotencyKey(record), record.payloadSha256,
+    record.attemptCount, record.maxAttempts, record.lastAttemptAt, record.leaseOwner, record.leaseExpiresAt,
+  ];
+  return createHash("sha256").update(JSON.stringify(fields)).digest();
+}
+
+// The same BLOB holds either an active lease binding or a retry plan, never both.
+// Only a definitive retryable writeback can issue a plan. A previous lease digest
+// (including legacy retry rows) does not establish that it is safe to replay.
+function retryPlanBinding(record: DecisionNotificationRecord): Buffer {
+  const identity = notificationAttemptBinding({ ...record, leaseOwner: null, leaseExpiresAt: null });
+  return createHash("sha256").update("retryable-failure-v1").update(identity)
+    .update(JSON.stringify([record.nextAttemptAt, record.lastErrorCode])).digest();
+}
+
+function validUnsentSchedule(record: DecisionNotificationRecord, binding: unknown): boolean {
+  if (record.leaseOwner !== null || record.leaseExpiresAt !== null ||
+      record.sentAt !== null || record.externalMessageId !== null ||
+      record.invalidatedAt !== null || record.invalidationReason !== null) return false;
+  if (record.status === "pending") {
+    return record.attemptCount === 0 && record.lastAttemptAt === null && binding === null &&
+      record.lastErrorCode === null && (record.nextAttemptAt === null || isCanonicalTimestamp(record.nextAttemptAt));
+  }
+  return record.status === "retry_scheduled" && record.attemptCount > 0 &&
+    record.attemptCount < record.maxAttempts && record.lastErrorCode !== null &&
+    record.lastAttemptAt !== null && isCanonicalTimestamp(record.lastAttemptAt) &&
+    record.nextAttemptAt !== null && isCanonicalTimestamp(record.nextAttemptAt) &&
+    Date.parse(record.lastAttemptAt) >= Date.parse(record.payload.createdAt) &&
+    Date.parse(record.nextAttemptAt) >= Date.parse(record.lastAttemptAt) &&
+    Date.parse(record.nextAttemptAt) < Date.parse(record.payload.expiresAt) &&
+    binding instanceof Uint8Array && retryPlanBinding(record).equals(binding);
+}
+
+export function matchesNotificationAttempt(
+  record: DecisionNotificationRecord,
+  binding: unknown,
+  expected?: string,
+): boolean {
+  if (!(binding instanceof Uint8Array)) return false;
+  const digest = notificationAttemptBinding(record);
+  return digest.equals(binding) && (expected === undefined || digest.toString("hex") === expected);
+}
+
+export function prepareLossless(db: DatabaseSync, sql: string): StatementSync {
   const stmt = db.prepare(sql);
   stmt.setReadBigInts(true);
   return stmt;
 }
 
-function readTrustedNowMs(clock?: () => number): number {
+export function readTrustedNowMs(clock?: () => number): number {
   const nowMs = clock !== undefined ? clock() : Date.now();
   if (!Number.isFinite(nowMs)) {
     throw new Error(`Invalid trusted clock timestamp: ${String(nowMs)}.`);
@@ -124,7 +267,7 @@ function asSafeInteger(row: SqlRow, key: string): number {
   throw new Error(`DecisionNotificationOutbox schema mismatch: expected safe integer for "${key}".`);
 }
 
-type CheckedNotificationRowResult =
+export type CheckedNotificationRowResult =
   | { readonly ok: true; readonly record: DecisionNotificationRecord }
   | { readonly ok: false; readonly corrupted: CorruptedDecisionNotificationRecord };
 
@@ -177,7 +320,7 @@ export function buildNotificationDedupKey(
   return `${decisionId}:${notificationType}`;
 }
 
-function parseNotificationRowChecked(
+export function parseNotificationRowChecked(
   row: SqlRow,
   sanitizeOptions?: StoreSanitizeOptions,
 ): CheckedNotificationRowResult {
@@ -474,15 +617,20 @@ const ORIGIN_JOINS = `
     SELECT seq FROM events WHERE task_id = t.task_id AND event_type = 'task_created' ORDER BY seq LIMIT 1
   ) AND e.processing_result = 'applied' AND t.workflow_mode = 'four_role_v02c'`;
 
-// node:sqlite can truncate TEXT at NUL. Check dispatch fields in SQLite
-// before trusting their decoded values for identity, integrity or lease checks.
-const SELECT_NOTIFICATION = `
+// node:sqlite can truncate TEXT at NUL. Check dispatch and audit fields in SQLite
+// before trusting their decoded values for identity, integrity, lease or recovery checks.
+export const SELECT_NOTIFICATION = `
   SELECT n.*, ${ORIGIN_COLUMNS},
     (instr(n.lease_owner, char(0)) OR instr(n.lease_expires_at, char(0))
      OR instr(n.notification_id, char(0)) OR instr(n.task_id, char(0))
      OR instr(n.decision_id, char(0)) OR instr(n.dedup_key, char(0))
      OR instr(n.channel, char(0)) OR instr(n.status, char(0))
      OR instr(n.notification_type, char(0)) OR instr(n.next_attempt_at, char(0))
+     OR instr(n.last_attempt_at, char(0)) OR instr(n.sent_at, char(0))
+     OR instr(n.external_message_id, char(0)) OR instr(n.invalidated_at, char(0))
+     OR instr(n.invalidation_reason, char(0)) OR instr(n.created_at, char(0))
+     OR instr(n.last_error_code, char(0)) OR instr(n.last_error_summary, char(0))
+     OR instr(n.updated_at, char(0))
      OR instr(n.payload_json, char(0)) OR instr(n.payload_sha256, char(0))) AS has_embedded_nul
   FROM decision_notifications n LEFT JOIN tasks t ON t.task_id = n.task_id
   ${ORIGIN_JOINS}`;
@@ -502,7 +650,7 @@ function hasGeneratedTaskId(row: SqlRow | undefined): boolean {
   }
 }
 
-function selectRawById(db: DatabaseSync, notificationId: string): SqlRow | null {
+export function selectRawById(db: DatabaseSync, notificationId: string): SqlRow | null {
   const row = prepareLossless(
     db,
     `${SELECT_NOTIFICATION} WHERE n.notification_id = ?`,
@@ -783,6 +931,11 @@ export function enqueueDecisionNotification(
       throw new Error(
         `Existing decision notification for (${authoritative.decisionId}, ${notificationType}) is corrupted (${parsed.corrupted.failureCode}): ${parsed.corrupted.reason}`,
       );
+    }
+    if (created) {
+      store.registerAfterCommit(() => {
+        emitDecisionNotificationCommitted(store);
+      });
     }
     return {
       created,
@@ -1211,10 +1364,15 @@ export function updateDecisionNotificationStatus(
           : null
         : null;
 
+    const lastAttemptAt = input.lastAttemptAt !== undefined ? input.lastAttemptAt : current.lastAttemptAt;
+    const binding = input.status === "sending"
+      ? notificationAttemptBinding({ ...current, attemptCount: nextAttemptCount, lastAttemptAt, leaseOwner, leaseExpiresAt })
+      : null;
     const updateResult = db
       .prepare(
         `UPDATE decision_notifications
          SET status = ?,
+             attempt_binding = COALESCE(?, attempt_binding),
              attempt_count = ?,
              next_attempt_at = ?,
              lease_owner = ?,
@@ -1236,11 +1394,12 @@ export function updateDecisionNotificationStatus(
       )
       .run(
         input.status,
+        binding,
         nextAttemptCount,
         nextAttemptAt,
         leaseOwner,
         leaseExpiresAt,
-        input.lastAttemptAt !== undefined ? input.lastAttemptAt : current.lastAttemptAt,
+        lastAttemptAt,
         input.sentAt !== undefined ? input.sentAt : current.sentAt,
         input.externalMessageId !== undefined ? input.externalMessageId : current.externalMessageId,
         input.lastErrorCode !== undefined ? input.lastErrorCode : current.lastErrorCode,
@@ -1417,23 +1576,18 @@ export function claimNextDecisionNotification(
         });
         continue;
       }
-      if (record.nextAttemptAt !== null) {
-        const nextAttemptMs = Date.parse(record.nextAttemptAt);
-        if (!Number.isFinite(nextAttemptMs)) {
-          skippedCorrupted.push({
-            notificationId: record.notificationId,
-            taskId: record.payload.taskId,
-            decisionId: record.decisionId,
-            status: record.status,
-            failureCode: "notification_schema_invalid",
-            reason: "Invalid next_attempt_at timestamp.",
-          });
-          continue;
-        }
-        if (nextAttemptMs > trustedNowMs) {
-          continue;
-        }
+      if (!validUnsentSchedule(record, row["attempt_binding"])) {
+        skippedCorrupted.push({
+          notificationId: record.notificationId,
+          taskId: record.payload.taskId,
+          decisionId: record.decisionId,
+          status: record.status,
+          failureCode: "notification_schema_invalid",
+          reason: "Invalid or unverifiable notification schedule.",
+        });
+        continue;
       }
+      if (record.nextAttemptAt !== null && Date.parse(record.nextAttemptAt) > trustedNowMs) continue;
 
       try {
         verifyNotificationDispatchEligibility(store, record, trustedNowMs);
@@ -1489,6 +1643,7 @@ export function claimNextDecisionNotification(
           `UPDATE decision_notifications
            SET status = 'sending',
                attempt_count = attempt_count + 1,
+               attempt_binding = ?,
                lease_owner = ?,
                lease_expires_at = ?,
                last_attempt_at = ?,
@@ -1503,6 +1658,9 @@ export function claimNextDecisionNotification(
              AND next_attempt_at IS ?`,
         )
         .run(
+          notificationAttemptBinding({
+            ...record, attemptCount: record.attemptCount + 1, lastAttemptAt: nowIso, leaseOwner, leaseExpiresAt,
+          }),
           leaseOwner,
           leaseExpiresAt,
           nowIso,
@@ -1530,6 +1688,7 @@ export function claimNextDecisionNotification(
         claimed: parsedClaimed.record,
         previousSchedule: {
           status: record.status,
+          retryBinding: row["attempt_binding"] instanceof Uint8Array ? row["attempt_binding"] : null,
           attemptCount: record.attemptCount,
           nextAttemptAt: record.nextAttemptAt,
           lastAttemptAt: record.lastAttemptAt,
@@ -1683,6 +1842,9 @@ export function checkNotificationBeforeDispatch(
 
     try {
       verifyNotificationDispatchEligibility(store, current, trustedNowMs);
+      if (!matchesNotificationAttempt(current, rawCurrent["attempt_binding"], input.expectedAttemptBinding)) {
+        throw new Error("Notification no longer matches the claimed attempt.");
+      }
     } catch (err: unknown) {
       const reason = sanitizeNotificationText(
         err instanceof Error ? err.message : String(err),
@@ -1786,14 +1948,19 @@ export function checkNotificationBeforeDispatch(
           restore.attemptCount < 0 || restore.attemptCount + 1 !== current.attemptCount) {
         return { eligible: false, outcome: "lease_lost", reason: "Invalid prior notification schedule." };
       }
+      const { retryBinding, ...schedule } = restore;
+      const previous = { ...current, ...schedule, leaseOwner: null, leaseExpiresAt: null, updatedAt: nowIso };
+      if (!validUnsentSchedule(previous, retryBinding)) {
+        return { eligible: false, outcome: "lease_lost", reason: "Prior notification schedule changed." };
+      }
       const restored = db.prepare(
         `UPDATE decision_notifications
-         SET status = ?, attempt_count = attempt_count - 1, next_attempt_at = ?, last_attempt_at = ?,
+         SET status = ?, attempt_count = attempt_count - 1, attempt_binding = ?, next_attempt_at = ?, last_attempt_at = ?,
              lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
          WHERE notification_id = ? AND status = 'sending' AND lease_owner = ?
            AND lease_expires_at = ? AND channel = ? AND attempt_count = ?`,
       ).run(
-        restore.status, restore.nextAttemptAt, restore.lastAttemptAt, nowIso,
+        restore.status, retryBinding, restore.nextAttemptAt, restore.lastAttemptAt, nowIso,
         current.notificationId, input.leaseOwner, input.expectedLeaseExpiresAt,
         input.expectedChannel, restore.attemptCount + 1,
       );
@@ -1803,7 +1970,7 @@ export function checkNotificationBeforeDispatch(
       return {
         eligible: false,
         outcome: "released_before_send",
-        notification: { ...current, ...restore, leaseOwner: null, leaseExpiresAt: null, updatedAt: nowIso },
+        notification: previous,
         reason: "Worker stopped before dispatch.",
       };
     }
@@ -1896,6 +2063,15 @@ export function commitDecisionNotificationDeliveryOutcome(
       lastErrorSummary = sanitizeNotificationErrorSummary(
         "发送期间通知渠道发生变化，请人工核查。", sanitizeOptions,
       );
+    } else if (!matchesNotificationAttempt(current, rawCurrent["attempt_binding"], input.expectedAttemptBinding)) {
+      // A valid lease alone cannot prove which request produced this result.
+      // Leave the evidence intact, including legacy rows with no binding.
+      return {
+        committed: false,
+        rejectedReason: "attempt_binding_mismatch",
+        notification: null,
+        finalStatus: current.status,
+      };
     } else if (outcome.kind === "sent") {
       const mockClaimsReal = outcome.deliverySource === "mock" && outcome.realDeliveryVerified;
       const validMsgId = isValidNotificationExternalMessageId(
@@ -1927,7 +2103,7 @@ export function commitDecisionNotificationDeliveryOutcome(
       lastErrorCode = safeCode;
       lastErrorSummary = safeSummary;
 
-      if (outcome.retryable && current.attemptCount < current.maxAttempts) {
+      if (outcome.retryable === true && current.attemptCount < current.maxAttempts) {
         let eligibleForRetry = false;
         try {
           verifyNotificationDispatchEligibility(store, current, trustedNowMs);
@@ -1977,6 +2153,7 @@ export function commitDecisionNotificationDeliveryOutcome(
       .prepare(
         `UPDATE decision_notifications
          SET status = ?,
+             attempt_binding = COALESCE(?, attempt_binding),
              next_attempt_at = ?,
              lease_owner = NULL,
              lease_expires_at = NULL,
@@ -1995,6 +2172,7 @@ export function commitDecisionNotificationDeliveryOutcome(
       )
       .run(
         targetStatus,
+        targetStatus === "retry_scheduled" ? retryPlanBinding({ ...current, nextAttemptAt, lastErrorCode }) : null,
         nextAttemptAt,
         sentAt,
         externalMessageId,
@@ -2031,6 +2209,106 @@ export function commitDecisionNotificationDeliveryOutcome(
       rejectedReason: null,
       notification: parsedUpdated.record,
       finalStatus: parsedUpdated.record.status,
+    };
+  });
+}
+
+/**
+ * Computes the earliest timestamp (epoch ms) when the background notification worker should
+ * wake next to check a due retry schedule (`next_attempt_at`), a due pending item, or an
+ * active sending lease expiration (`lease_expires_at`).
+ * Uses lossless integer reads and strict row validation so corrupted, ineligible, or isolated
+ * rows never trigger busy-spinning and healthy scheduled rows are never missed.
+ */
+export function computeNextNotificationScheduleWakeMs(
+  store: SqliteStateStore,
+  input: NextNotificationScheduleWakeInput,
+): NextNotificationScheduleWakeResult {
+  for (const ch of input.channels) {
+    if (!isDecisionNotificationChannel(ch)) {
+      throw new Error("Invalid channel in next notification schedule query.");
+    }
+  }
+  const channelList = [...new Set(input.channels)];
+  if (channelList.length === 0) {
+    return {
+      nowMs: readTrustedNowMs(input.now),
+      nextWakeAtMs: null,
+    };
+  }
+  const sanitizeOptions = makeStoreSanitizeOptions(store);
+  const includeSendingLeases = input.includeSendingLeases === true;
+  const skipIds = input.skipNotificationIds;
+
+  return store.withReadConnection((db) => {
+    const nowMs = readTrustedNowMs(input.now);
+    if (!hasDecisionNotificationsTable(db)) {
+      return { nowMs, nextWakeAtMs: null };
+    }
+    const statusSql = includeSendingLeases
+      ? "'pending', 'retry_scheduled', 'sending'"
+      : "'pending', 'retry_scheduled'";
+    const rows = prepareLossless(
+      db,
+      `${SELECT_NOTIFICATION} WHERE n.status IN (${statusSql}) AND n.channel IN (${channelList.map(() => "?").join(", ")}) ORDER BY n.created_at ASC, n.notification_id ASC`,
+    ).all(...channelList) as SqlRow[];
+
+    let earliestMs: number | null = null;
+    const consider = (tsMs: number): void => {
+      if (earliestMs === null || tsMs < earliestMs) {
+        earliestMs = tsMs;
+      }
+    };
+
+    for (const row of rows) {
+      const parsed = parseNotificationRowChecked(row, sanitizeOptions);
+      if (!parsed.ok) {
+        continue;
+      }
+      const record = parsed.record;
+      if (isUnsentDecisionNotificationStatus(record.status)) {
+        if (!validUnsentSchedule(record, row["attempt_binding"])) {
+          continue;
+        }
+        if (record.nextAttemptAt === null) {
+          if (skipIds === undefined || !skipIds.has(record.notificationId)) {
+            consider(nowMs);
+          }
+          continue;
+        }
+        const nextMs = Date.parse(record.nextAttemptAt);
+        if (!Number.isFinite(nextMs)) {
+          continue;
+        }
+        if (nextMs > nowMs) {
+          consider(nextMs);
+        } else if (skipIds === undefined || !skipIds.has(record.notificationId)) {
+          consider(nowMs);
+        }
+        continue;
+      }
+      if (includeSendingLeases && record.status === "sending") {
+        if (skipIds !== undefined && skipIds.has(record.notificationId)) {
+          continue;
+        }
+        if (
+          record.leaseOwner === null ||
+          record.leaseExpiresAt === null ||
+          !isCanonicalLeaseExpiry(record.leaseExpiresAt)
+        ) {
+          continue;
+        }
+        const leaseExpMs = Date.parse(record.leaseExpiresAt);
+        if (!Number.isFinite(leaseExpMs)) {
+          continue;
+        }
+        consider(leaseExpMs > nowMs ? leaseExpMs : nowMs);
+      }
+    }
+
+    return {
+      nowMs,
+      nextWakeAtMs: earliestMs,
     };
   });
 }

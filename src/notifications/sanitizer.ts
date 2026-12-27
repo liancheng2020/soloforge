@@ -7,6 +7,7 @@ import {
   isDecisionNotificationType,
   type DecisionNotificationOptionSummary,
   type DecisionNotificationPayloadV1,
+  type DecisionNotificationRecord,
   type DecisionNotificationType,
   type NotificationDeliverySource,
 } from "./types.js";
@@ -467,10 +468,18 @@ export function isValidNotificationExternalMessageId(
   return true;
 }
 
-export function isCanonicalLeaseExpiry(value: unknown): value is string {
+export function isCanonicalTimestamp(value: unknown): value is string {
   if (typeof value !== "string" || value.length !== 24) return false;
   const ms = Date.parse(value);
   return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+export const isCanonicalLeaseExpiry = isCanonicalTimestamp;
+
+export function notificationIdempotencyKey(
+  record: Pick<DecisionNotificationRecord, "dedupKey" | "payloadSha256">,
+): string {
+  return record.dedupKey + ":" + record.payloadSha256.slice(0, 16);
 }
 
 // Rejections can be arbitrary values, including objects with throwing getters.
