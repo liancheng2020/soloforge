@@ -717,6 +717,7 @@ describe("V04-B2-1 transactional decision notification outbox", () => {
           notificationId: notif.notificationId,
           status: "retry_scheduled",
           now: () => clock.now(),
+          expectedLeaseOwner: "worker-1",
           attemptCount: 1,
           nextAttemptAt: new Date(clock.now() + 60_000).toISOString(),
           leaseOwner: null,
@@ -1698,6 +1699,7 @@ describe("V04-B2-1 transactional decision notification outbox", () => {
         const audited = updateDecisionNotificationStatus(store, {
           notificationId: notif.notificationId,
           status: "sent",
+          now: () => clock.now() + 3_000,
           expectedLeaseOwner: "worker-A",
           sentAt: new Date(clock.now() + 3_000).toISOString(),
           externalMessageId: "ext-msg-inflight-001",

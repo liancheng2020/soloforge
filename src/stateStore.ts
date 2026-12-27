@@ -1347,6 +1347,14 @@ export class SqliteStateStore {
   }
 
   /**
+   * Returns true while this store connection is inside an active SQLite transaction.
+   * Used by async outbox workers to ensure external calls never run while holding a write lock.
+   */
+  isInTransaction(): boolean {
+    return this.transactionDepth > 0;
+  }
+
+  /**
    * Exposes this store's open SQLite connection for modular read-only queries
    * (works for both readOnly and read-write stores). Callers must not retain the connection.
    */

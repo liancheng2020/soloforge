@@ -8,6 +8,7 @@ import {
   type DecisionNotificationOptionSummary,
   type DecisionNotificationPayloadV1,
   type DecisionNotificationType,
+  type NotificationDeliverySource,
 } from "./types.js";
 
 const REDACTED = "[REDACTED]";
@@ -403,6 +404,89 @@ function sanitizeControlledIssueKey(
   }
   const digest = createHash("sha256").update(issueKey, "utf8").digest("hex").slice(0, 12);
   return `issue:${digest}`;
+}
+
+export const SAFE_NOTIFICATION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
+export const SAFE_WORKER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const SAFE_LEASE_OWNER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$/;
+export const SAFE_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]{1,63}$/;
+export const SAFE_EXTERNAL_MESSAGE_ID_PATTERN = /^[A-Za-z0-9:._-]{4,128}$/;
+export const SAFE_DEDUP_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}:[a-z][a-z0-9_]{1,63}$/;
+export const SAFE_IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}:[a-z][a-z0-9_]{1,63}:[a-f0-9]{16}$/;
+
+export function isSafeNotificationMetadataToken(
+  value: string,
+  pattern: RegExp,
+  options?: Omit<NotificationSanitizeOptions, "maxLength">,
+): boolean {
+  if (!pattern.test(value)) {
+    return false;
+  }
+  return sanitizeNotificationText(value, options) === value;
+}
+
+export function sanitizeNotificationMetadataIdForAudit(
+  value: string | null | undefined,
+  pattern: RegExp,
+  fallbackPrefix: string,
+  options?: Omit<NotificationSanitizeOptions, "maxLength">,
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (isSafeNotificationMetadataToken(value, pattern, options)) {
+    return value;
+  }
+  const digest = createHash("sha256").update(value, "utf8").digest("hex").slice(0, 12);
+  return `${fallbackPrefix}:${digest}`;
+}
+
+export function sanitizeNotificationErrorCode(
+  raw: string | null | undefined,
+  fallback: string,
+  options?: Omit<NotificationSanitizeOptions, "maxLength">,
+): string {
+  const trimmed = raw?.trim() ?? "";
+  if (trimmed.length > 0 && isSafeNotificationMetadataToken(trimmed, SAFE_ERROR_CODE_PATTERN, options)) {
+    return trimmed;
+  }
+  return fallback;
+}
+
+export function isValidNotificationExternalMessageId(
+  raw: string,
+  deliverySource: NotificationDeliverySource,
+  options?: Omit<NotificationSanitizeOptions, "maxLength">,
+): boolean {
+  if (!isSafeNotificationMetadataToken(raw, SAFE_EXTERNAL_MESSAGE_ID_PATTERN, options)) {
+    return false;
+  }
+  if (deliverySource === "mock" && !raw.startsWith("mock:")) {
+    return false;
+  }
+  return true;
+}
+
+export function isCanonicalLeaseExpiry(value: unknown): value is string {
+  if (typeof value !== "string" || value.length !== 24) return false;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value;
+}
+
+// Rejections can be arbitrary values, including objects with throwing getters.
+export function notificationExceptionSummary(
+  error: unknown,
+  options: Omit<NotificationSanitizeOptions, "maxLength">,
+): string {
+  try {
+    const message: unknown = error instanceof Error ? error.message : error;
+    if (typeof message === "string") {
+      return sanitizeNotificationErrorSummary(message, options) ?? REDACTED;
+    }
+  } catch {
+    // Never coerce or serialize an untrusted exception as a fallback.
+  }
+  return REDACTED;
 }
 
 export function sanitizeNotificationErrorSummary(

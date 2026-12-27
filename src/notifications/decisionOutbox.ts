@@ -10,9 +10,22 @@ import { hasDecisionNotificationsTable } from "./outboxSchema.js";
 import {
   buildDecisionNotificationPayload,
   computeNotificationPayloadSha256,
+  isCanonicalLeaseExpiry,
+  isSafeNotificationMetadataToken,
+  isValidNotificationExternalMessageId,
   notificationTaskReference,
   parseDecisionNotificationPayload,
+  SAFE_DEDUP_KEY_PATTERN,
+  SAFE_ERROR_CODE_PATTERN,
+  SAFE_EXTERNAL_MESSAGE_ID_PATTERN,
+  SAFE_LEASE_OWNER_PATTERN,
+  SAFE_NOTIFICATION_ID_PATTERN,
+  SAFE_WORKER_ID_PATTERN,
+  sanitizeNotificationErrorCode,
   sanitizeNotificationErrorSummary,
+  sanitizeNotificationMetadataIdForAudit,
+  sanitizeNotificationText,
+  type NotificationSanitizeOptions,
 } from "./sanitizer.js";
 import {
   canTransitionDecisionNotificationStatus,
@@ -20,7 +33,13 @@ import {
   isDecisionNotificationInvalidationReason,
   isDecisionNotificationStatus,
   isDecisionNotificationType,
+  isUnsentDecisionNotificationStatus,
+  type ClaimDecisionNotificationInput,
+  type ClaimDecisionNotificationResult,
+  type CommitDeliveryOutcomeInput,
+  type CommitDeliveryOutcomeResult,
   type CorruptedDecisionNotificationRecord,
+  type DecisionNotificationChannel,
   type DecisionNotificationCorruptionCode,
   type DecisionNotificationInspectResult,
   type DecisionNotificationInvalidationReason,
@@ -32,14 +51,24 @@ import {
   type EnqueueDecisionNotificationResult,
   type InvalidateDecisionNotificationsResult,
   type ListDecisionNotificationsFilter,
+  type PreSendVerificationResult,
+  type SkippedIneligibleNotificationRecord,
+  type VerifyClaimedNotificationBeforeSendInput,
 } from "./types.js";
 
 type SqlRow = Record<string, SQLOutputValue>;
+type StoreSanitizeOptions = Omit<NotificationSanitizeOptions, "maxLength">;
 
 const DEFAULT_MAX_NOTIFICATION_ATTEMPTS = 3;
+const DEFAULT_LEASE_DURATION_MS = 30_000;
+const DEFAULT_RETRY_DELAY_MS = 5_000;
 const SUPPORTED_PAYLOAD_VERSION = 1;
 const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function makeStoreSanitizeOptions(store: SqliteStateStore): StoreSanitizeOptions {
+  return { extraRedactor: (text: string) => store.sanitizeText(text) };
+}
 
 function prepareLossless(db: DatabaseSync, sql: string): StatementSync {
   const stmt = db.prepare(sql);
@@ -103,16 +132,40 @@ function corruptedRow(
   row: SqlRow,
   failureCode: DecisionNotificationCorruptionCode,
   reason: string,
+  sanitizeOptions?: StoreSanitizeOptions,
 ): CheckedNotificationRowResult {
+  const rawTaskId = tryString(row, "task_id");
+  // A syntactically safe custom ID still belongs only in the local task store.
+  const safeTaskId = rawTaskId === null ? null : notificationTaskReference(
+    rawTaskId,
+    !hasGeneratedTaskId(row) || !isSafeNotificationMetadataToken(rawTaskId, SAFE_NOTIFICATION_ID_PATTERN, sanitizeOptions),
+  );
+  const rawStatus = tryString(row, "status");
+  const safeStatus =
+    rawStatus !== null && isDecisionNotificationStatus(rawStatus)
+      ? rawStatus
+      : rawStatus !== null
+        ? "[REDACTED_STATUS]"
+        : null;
   return {
     ok: false,
     corrupted: {
-      notificationId: tryString(row, "notification_id"),
-      taskId: tryString(row, "task_id"),
-      decisionId: tryString(row, "decision_id"),
-      status: tryString(row, "status"),
+      notificationId: sanitizeNotificationMetadataIdForAudit(
+        tryString(row, "notification_id"),
+        SAFE_NOTIFICATION_ID_PATTERN,
+        "notif",
+        sanitizeOptions,
+      ),
+      taskId: safeTaskId,
+      decisionId: sanitizeNotificationMetadataIdForAudit(
+        tryString(row, "decision_id"),
+        SAFE_NOTIFICATION_ID_PATTERN,
+        "decision",
+        sanitizeOptions,
+      ),
+      status: safeStatus,
       failureCode,
-      reason,
+      reason: sanitizeNotificationText(reason, sanitizeOptions),
     },
   };
 }
@@ -124,7 +177,13 @@ export function buildNotificationDedupKey(
   return `${decisionId}:${notificationType}`;
 }
 
-function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult {
+function parseNotificationRowChecked(
+  row: SqlRow,
+  sanitizeOptions?: StoreSanitizeOptions,
+): CheckedNotificationRowResult {
+  if (row["has_embedded_nul"] === 1n) {
+    return corruptedRow(row, "notification_schema_invalid", "Invalid notification text encoding.", sanitizeOptions);
+  }
   let notificationId: string;
   let taskId: string;
   let decisionId: string;
@@ -182,6 +241,7 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_schema_invalid",
       err instanceof Error ? err.message : String(err),
+      sanitizeOptions,
     );
   }
 
@@ -199,6 +259,23 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_schema_invalid",
       "Notification row contains empty required identifiers, timestamps, or out-of-range counters.",
+      sanitizeOptions,
+    );
+  }
+  if (!isSafeNotificationMetadataToken(notificationId, SAFE_NOTIFICATION_ID_PATTERN, sanitizeOptions)) {
+    return corruptedRow(
+      row,
+      "notification_schema_invalid",
+      "Notification row contains invalid or unsafe notification_id.",
+      sanitizeOptions,
+    );
+  }
+  if (!isSafeNotificationMetadataToken(decisionId, SAFE_NOTIFICATION_ID_PATTERN, sanitizeOptions)) {
+    return corruptedRow(
+      row,
+      "notification_schema_invalid",
+      "Notification row contains invalid or unsafe decision_id.",
+      sanitizeOptions,
     );
   }
   if (!isDecisionNotificationType(notificationTypeRaw)) {
@@ -206,20 +283,73 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_schema_invalid",
       `Invalid notification_type: ${notificationTypeRaw}`,
+      sanitizeOptions,
     );
   }
-  if (dedupKey !== buildNotificationDedupKey(decisionId, notificationTypeRaw)) {
+  if (
+    dedupKey !== buildNotificationDedupKey(decisionId, notificationTypeRaw) ||
+    !isSafeNotificationMetadataToken(dedupKey, SAFE_DEDUP_KEY_PATTERN, sanitizeOptions)
+  ) {
     return corruptedRow(
       row,
       "notification_schema_invalid",
-      `Notification dedup_key mismatch: expected ${buildNotificationDedupKey(decisionId, notificationTypeRaw)}, got ${dedupKey}.`,
+      "Notification dedup_key mismatch or unsafe identifier.",
+      sanitizeOptions,
     );
   }
   if (!isDecisionNotificationChannel(channelRaw)) {
-    return corruptedRow(row, "notification_schema_invalid", `Invalid channel: ${channelRaw}`);
+    return corruptedRow(row, "notification_schema_invalid", "Invalid notification channel.", sanitizeOptions);
   }
   if (!isDecisionNotificationStatus(statusRaw)) {
-    return corruptedRow(row, "notification_schema_invalid", `Invalid status: ${statusRaw}`);
+    return corruptedRow(row, "notification_schema_invalid", "Invalid notification status.", sanitizeOptions);
+  }
+  if (leaseExpiresAt !== null && !isCanonicalLeaseExpiry(leaseExpiresAt)) {
+    return corruptedRow(row, "notification_schema_invalid", "Invalid lease expiration timestamp.", sanitizeOptions);
+  }
+  if (
+    leaseOwner !== null &&
+    !isSafeNotificationMetadataToken(leaseOwner, SAFE_LEASE_OWNER_PATTERN, sanitizeOptions)
+  ) {
+    return corruptedRow(
+      row,
+      "notification_schema_invalid",
+      "Notification row contains invalid or unsafe lease_owner.",
+      sanitizeOptions,
+    );
+  }
+  if (
+    lastErrorCode !== null &&
+    !isSafeNotificationMetadataToken(lastErrorCode, SAFE_ERROR_CODE_PATTERN, sanitizeOptions)
+  ) {
+    return corruptedRow(
+      row,
+      "notification_schema_invalid",
+      "Notification row contains invalid or unsafe last_error_code.",
+      sanitizeOptions,
+    );
+  }
+  if (
+    externalMessageId !== null &&
+    !isSafeNotificationMetadataToken(externalMessageId, SAFE_EXTERNAL_MESSAGE_ID_PATTERN, sanitizeOptions)
+  ) {
+    return corruptedRow(
+      row,
+      "notification_schema_invalid",
+      "Notification row contains invalid or unsafe external_message_id.",
+      sanitizeOptions,
+    );
+  }
+  if (
+    lastErrorSummary !== null &&
+    sanitizeOptions?.extraRedactor !== undefined &&
+    sanitizeOptions.extraRedactor(lastErrorSummary) !== lastErrorSummary
+  ) {
+    return corruptedRow(
+      row,
+      "notification_schema_invalid",
+      "Notification row contains unredacted secret in last_error_summary.",
+      sanitizeOptions,
+    );
   }
   let invalidationReason: DecisionNotificationInvalidationReason | null = null;
   if (invalidationReasonRaw !== null) {
@@ -227,7 +357,8 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       return corruptedRow(
         row,
         "notification_schema_invalid",
-        `Invalid invalidation_reason: ${invalidationReasonRaw}`,
+        "Invalid invalidation_reason.",
+        sanitizeOptions,
       );
     }
     invalidationReason = invalidationReasonRaw;
@@ -237,6 +368,7 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_payload_version_unsupported",
       `Unsupported payload_version ${String(payloadVersion)} (expected ${String(SUPPORTED_PAYLOAD_VERSION)}).`,
+      sanitizeOptions,
     );
   }
   const computedSha = computeNotificationPayloadSha256(payloadJson);
@@ -245,6 +377,7 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_payload_digest_mismatch",
       `Notification payload_sha256 mismatch for ${notificationId}.`,
+      sanitizeOptions,
     );
   }
   let payload;
@@ -255,6 +388,7 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_payload_corrupted",
       err instanceof Error ? err.message : String(err),
+      sanitizeOptions,
     );
   }
   if (payload.schemaVersion !== payloadVersion) {
@@ -262,6 +396,7 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_payload_version_unsupported",
       `Payload schemaVersion (${String(payload.schemaVersion)}) does not match payload_version (${String(payloadVersion)}).`,
+      sanitizeOptions,
     );
   }
   if (
@@ -274,9 +409,23 @@ function parseNotificationRowChecked(row: SqlRow): CheckedNotificationRowResult 
       row,
       "notification_payload_mismatch",
       "Notification payload identity disagrees with the local outbox row or frozen execution profile.",
+      sanitizeOptions,
     );
   }
 
+  // Report identity substitution consistently, even if the substituted ID is sensitive.
+  // No payload leaves this parser until both identity and redaction checks pass.
+  if (
+    sanitizeOptions?.extraRedactor !== undefined &&
+    sanitizeOptions.extraRedactor(payloadJson) !== payloadJson
+  ) {
+    return corruptedRow(
+      row,
+      "notification_payload_corrupted",
+      "Notification payload_json contains unredacted secret material.",
+      sanitizeOptions,
+    );
+  }
   return {
     ok: true,
     record: {
@@ -325,8 +474,16 @@ const ORIGIN_JOINS = `
     SELECT seq FROM events WHERE task_id = t.task_id AND event_type = 'task_created' ORDER BY seq LIMIT 1
   ) AND e.processing_result = 'applied' AND t.workflow_mode = 'four_role_v02c'`;
 
+// node:sqlite can truncate TEXT at NUL. Check dispatch fields in SQLite
+// before trusting their decoded values for identity, integrity or lease checks.
 const SELECT_NOTIFICATION = `
-  SELECT n.*, ${ORIGIN_COLUMNS}
+  SELECT n.*, ${ORIGIN_COLUMNS},
+    (instr(n.lease_owner, char(0)) OR instr(n.lease_expires_at, char(0))
+     OR instr(n.notification_id, char(0)) OR instr(n.task_id, char(0))
+     OR instr(n.decision_id, char(0)) OR instr(n.dedup_key, char(0))
+     OR instr(n.channel, char(0)) OR instr(n.status, char(0))
+     OR instr(n.notification_type, char(0)) OR instr(n.next_attempt_at, char(0))
+     OR instr(n.payload_json, char(0)) OR instr(n.payload_sha256, char(0))) AS has_embedded_nul
   FROM decision_notifications n LEFT JOIN tasks t ON t.task_id = n.task_id
   ${ORIGIN_JOINS}`;
 
@@ -415,8 +572,10 @@ function verifiedPayloadOptions(store: SqliteStateStore, task: TaskRecord, decis
       "Decision no longer matches its original decision_requested audit binding.",
     );
   }
-  const origin = store.withReadConnection(db =>
-    db.prepare(`SELECT ${ORIGIN_COLUMNS} FROM tasks t ${ORIGIN_JOINS} WHERE t.task_id = ?`).get(task.taskId),
+  const origin = store.withReadConnection((db) =>
+    prepareLossless(db, `SELECT ${ORIGIN_COLUMNS} FROM tasks t ${ORIGIN_JOINS} WHERE t.task_id = ?`).get(
+      task.taskId,
+    ) as SqlRow | undefined,
   );
   return { customTaskId: !hasGeneratedTaskId(origin), extraRedactor: (text: string) => store.sanitizeText(text) };
 }
@@ -619,7 +778,7 @@ export function enqueueDecisionNotification(
         `Failed to reload decision notification for (${authoritative.decisionId}, ${notificationType}).`,
       );
     }
-    const parsed = parseNotificationRowChecked(rawStored);
+    const parsed = parseNotificationRowChecked(rawStored, makeStoreSanitizeOptions(store));
     if (!parsed.ok) {
       throw new Error(
         `Existing decision notification for (${authoritative.decisionId}, ${notificationType}) is corrupted (${parsed.corrupted.failureCode}): ${parsed.corrupted.reason}`,
@@ -645,7 +804,7 @@ export function inspectDecisionNotification(
     if (raw === null) {
       return { notification: null, corrupted: null };
     }
-    const parsed = parseNotificationRowChecked(raw);
+    const parsed = parseNotificationRowChecked(raw, makeStoreSanitizeOptions(store));
     return parsed.ok
       ? { notification: parsed.record, corrupted: null }
       : { notification: null, corrupted: parsed.corrupted };
@@ -665,7 +824,7 @@ export function inspectDecisionNotificationByDecision(
     if (raw === null) {
       return { notification: null, corrupted: null };
     }
-    const parsed = parseNotificationRowChecked(raw);
+    const parsed = parseNotificationRowChecked(raw, makeStoreSanitizeOptions(store));
     return parsed.ok
       ? { notification: parsed.record, corrupted: null }
       : { notification: null, corrupted: parsed.corrupted };
@@ -703,10 +862,11 @@ export function inspectDecisionNotifications(
       db,
       `${SELECT_NOTIFICATION} ${whereClause} ORDER BY n.created_at ASC, n.notification_id ASC`,
     ).all(...params) as SqlRow[];
+    const sanitizeOptions = makeStoreSanitizeOptions(store);
     const notifications: DecisionNotificationRecord[] = [];
     const corrupted: CorruptedDecisionNotificationRecord[] = [];
     for (const row of rows) {
-      const parsed = parseNotificationRowChecked(row);
+      const parsed = parseNotificationRowChecked(row, sanitizeOptions);
       if (parsed.ok) {
         notifications.push(parsed.record);
       } else {
@@ -871,59 +1031,154 @@ export function updateDecisionNotificationStatus(
   input: DecisionNotificationStatusUpdateInput,
 ): DecisionNotificationRecord {
   return store.runInTransactionWithConnection((db) => {
+    const sanitizeOptions = makeStoreSanitizeOptions(store);
     const rawCurrent = selectRawById(db, input.notificationId);
     if (rawCurrent === null) {
-      throw new Error(`Decision notification not found: ${input.notificationId}`);
+      throw new Error("Decision notification not found.");
     }
-    const parsedCurrent = parseNotificationRowChecked(rawCurrent);
+    const parsedCurrent = parseNotificationRowChecked(rawCurrent, sanitizeOptions);
     if (!parsedCurrent.ok) {
       throw new Error(
-        `Corrupted decision notification ${input.notificationId} (${parsedCurrent.corrupted.failureCode}) cannot transition to ${input.status}: ${parsedCurrent.corrupted.reason}`,
+        `Corrupted decision notification ${parsedCurrent.corrupted.notificationId ?? "unknown"} (${parsedCurrent.corrupted.failureCode}) cannot transition to ${input.status}: ${parsedCurrent.corrupted.reason}`,
       );
     }
     const current = parsedCurrent.record;
     if (!canTransitionDecisionNotificationStatus(current.status, input.status)) {
       throw new Error(
-        `Illegal decision notification status transition: ${current.status} -> ${input.status} (${input.notificationId}).`,
+        `Illegal decision notification status transition: ${current.status} -> ${input.status} (${current.notificationId}).`,
       );
     }
     if (input.expectedLeaseOwner !== undefined && current.leaseOwner !== input.expectedLeaseOwner) {
       throw new Error(
-        `Stale lease owner for decision notification ${input.notificationId}: expected ${String(input.expectedLeaseOwner)}, actual ${String(current.leaseOwner)}.`,
+        `Stale lease owner for decision notification ${current.notificationId}.`,
       );
     }
-    if (!Number.isFinite(Date.parse(input.updatedAt))) {
-      throw new Error(`Invalid updatedAt timestamp for decision notification ${input.notificationId}: ${input.updatedAt}`);
+    const currentIsLeasedSending =
+      current.status === "sending" && (current.leaseOwner !== null || current.leaseExpiresAt !== null);
+    if (currentIsLeasedSending || input.requireActiveLease === true) {
+      if (current.status !== "sending") {
+        throw new Error(
+          `Active lease required for decision notification ${current.notificationId}, but current status is ${current.status}.`,
+        );
+      }
+      if (
+        typeof input.expectedLeaseOwner !== "string" ||
+        input.expectedLeaseOwner.trim().length === 0
+      ) {
+        throw new Error(
+          `Transitioning leased sending decision notification ${current.notificationId} requires matching expectedLeaseOwner.`,
+        );
+      }
+      if (current.leaseOwner !== input.expectedLeaseOwner) {
+        throw new Error(
+          `Stale lease owner for decision notification ${current.notificationId}.`,
+        );
+      }
+      const leaseExpiresMs = current.leaseExpiresAt !== null ? Date.parse(current.leaseExpiresAt) : Number.NaN;
+      const leaseCheckNowMs = readTrustedNowMs(input.now);
+      if (!Number.isFinite(leaseExpiresMs) || leaseCheckNowMs >= leaseExpiresMs) {
+        throw new Error(
+          `Lease expired for decision notification ${current.notificationId} (leaseExpiresAt=${String(current.leaseExpiresAt)}, now=${new Date(leaseCheckNowMs).toISOString()}).`,
+        );
+      }
     }
+    if (!Number.isFinite(Date.parse(input.updatedAt))) {
+      throw new Error(`Invalid updatedAt timestamp for decision notification ${current.notificationId}.`);
+    }
+    let trustedNowMs: number | null = null;
     if (input.status === "sending" || input.status === "retry_scheduled") {
-      const trustedNowMs = readTrustedNowMs(input.now);
+      trustedNowMs = readTrustedNowMs(input.now);
       verifyNotificationDispatchEligibility(store, current, trustedNowMs);
       if (input.nextAttemptAt !== undefined && input.nextAttemptAt !== null) {
         const nextAttemptMs = Date.parse(input.nextAttemptAt);
         if (!Number.isFinite(nextAttemptMs)) {
           throw new Error(
-            `Invalid nextAttemptAt timestamp for decision notification ${input.notificationId}: ${input.nextAttemptAt}`,
+            `Invalid nextAttemptAt timestamp for decision notification ${current.notificationId}.`,
           );
         }
         const createdAtMs = Date.parse(current.payload.createdAt);
         const expiresAtMs = Date.parse(current.payload.expiresAt);
         if (input.status === "retry_scheduled" && nextAttemptMs >= expiresAtMs) {
           throw new Error(
-            `Cannot schedule retry for decision notification ${input.notificationId} at or after decision deadline ${current.payload.expiresAt}.`,
+            `Cannot schedule retry for decision notification ${current.notificationId} at or after decision deadline ${current.payload.expiresAt}.`,
           );
         }
         if (input.status === "retry_scheduled" && nextAttemptMs < createdAtMs) {
           throw new Error(
-            `Cannot schedule retry for decision notification ${input.notificationId} before decision createdAt ${current.payload.createdAt}.`,
+            `Cannot schedule retry for decision notification ${current.notificationId} before decision createdAt ${current.payload.createdAt}.`,
           );
         }
+      }
+    }
+    if (input.status === "sending") {
+      if (current.leaseOwner !== null || current.leaseExpiresAt !== null) {
+        throw new Error(
+          `Cannot transition decision notification ${current.notificationId} to sending: an existing lease is still attached.`,
+        );
+      }
+      if (input.leaseOwner !== undefined && input.leaseOwner !== null) {
+        if (!isSafeNotificationMetadataToken(input.leaseOwner, SAFE_LEASE_OWNER_PATTERN, sanitizeOptions)) {
+          throw new Error(
+            `Invalid or unsafe leaseOwner for decision notification ${current.notificationId}.`,
+          );
+        }
+        if (input.leaseExpiresAt === null) {
+          throw new Error(
+            `Leased sending decision notification ${current.notificationId} requires a valid leaseExpiresAt.`,
+          );
+        }
+        if (input.leaseExpiresAt !== undefined) {
+          if (!isCanonicalLeaseExpiry(input.leaseExpiresAt)) {
+            throw new Error("Invalid leaseExpiresAt timestamp.");
+          }
+          const parsedLeaseExp = Date.parse(input.leaseExpiresAt);
+          const nowMs = trustedNowMs ?? readTrustedNowMs(input.now);
+          if (!Number.isFinite(parsedLeaseExp) || parsedLeaseExp <= nowMs) {
+            throw new Error(
+              `Invalid or already-expired leaseExpiresAt for decision notification ${current.notificationId}.`,
+            );
+          }
+        }
+      } else if (input.leaseExpiresAt !== undefined && input.leaseExpiresAt !== null) {
+        throw new Error(
+          `Cannot set leaseExpiresAt without leaseOwner for decision notification ${current.notificationId}.`,
+        );
+      }
+    } else if (
+      (input.leaseOwner !== undefined && input.leaseOwner !== null) ||
+      (input.leaseExpiresAt !== undefined && input.leaseExpiresAt !== null)
+    ) {
+      throw new Error(
+        `Cannot retain or assign lease fields when transitioning decision notification ${current.notificationId} to ${input.status}.`,
+      );
+    }
+    if (input.externalMessageId !== undefined && input.externalMessageId !== null) {
+      if (
+        !isSafeNotificationMetadataToken(
+          input.externalMessageId,
+          SAFE_EXTERNAL_MESSAGE_ID_PATTERN,
+          sanitizeOptions,
+        )
+      ) {
+        throw new Error(
+          `Invalid or unsafe externalMessageId for decision notification ${current.notificationId}.`,
+        );
+      }
+    }
+    if (input.lastErrorCode !== undefined && input.lastErrorCode !== null) {
+      if (
+        !isSafeNotificationMetadataToken(input.lastErrorCode, SAFE_ERROR_CODE_PATTERN, sanitizeOptions)
+      ) {
+        throw new Error(
+          `Invalid or unsafe lastErrorCode for decision notification ${current.notificationId}.`,
+        );
       }
     }
     if (input.status === "invalidated") {
       const reason = input.invalidationReason !== undefined ? input.invalidationReason : current.invalidationReason;
       if (reason === null) {
         throw new Error(
-          `Transitioning decision notification ${input.notificationId} to invalidated requires an invalidationReason.`,
+          `Transitioning decision notification ${current.notificationId} to invalidated requires an invalidationReason.`,
         );
       }
     }
@@ -932,9 +1187,7 @@ export function updateDecisionNotificationStatus(
       input.attemptCount !== undefined ? Math.max(0, Math.floor(input.attemptCount)) : current.attemptCount;
     const nextErrorSummary =
       input.lastErrorSummary !== undefined
-        ? sanitizeNotificationErrorSummary(input.lastErrorSummary, {
-            extraRedactor: (text) => store.sanitizeText(text),
-          })
+        ? sanitizeNotificationErrorSummary(input.lastErrorSummary, sanitizeOptions)
         : current.lastErrorSummary;
     const isSettled =
       input.status === "sent" ||
@@ -949,69 +1202,835 @@ export function updateDecisionNotificationStatus(
           : isSettled
             ? null
             : current.nextAttemptAt;
-    const leaseOwner =
-      input.status === "invalidated"
-        ? null
-        : input.leaseOwner !== undefined
-          ? input.leaseOwner
-          : isSettled
-            ? null
-            : current.leaseOwner;
+    const leaseOwner = input.status === "sending" ? (input.leaseOwner ?? null) : null;
     const leaseExpiresAt =
-      input.status === "invalidated"
-        ? null
-        : input.leaseExpiresAt !== undefined
-          ? input.leaseExpiresAt
-          : isSettled
-            ? null
-            : current.leaseExpiresAt;
+      input.status === "sending"
+        ? leaseOwner !== null
+          ? (input.leaseExpiresAt ??
+            new Date((trustedNowMs ?? readTrustedNowMs(input.now)) + DEFAULT_LEASE_DURATION_MS).toISOString())
+          : null
+        : null;
 
-    db.prepare(
-      `UPDATE decision_notifications
-       SET status = ?,
-           attempt_count = ?,
-           next_attempt_at = ?,
-           lease_owner = ?,
-           lease_expires_at = ?,
-           last_attempt_at = ?,
-           sent_at = ?,
-           external_message_id = ?,
-           last_error_code = ?,
-           last_error_summary = ?,
-           invalidated_at = ?,
-           invalidation_reason = ?,
-           updated_at = ?
-       WHERE notification_id = ?`,
-    ).run(
-      input.status,
-      nextAttemptCount,
-      nextAttemptAt,
-      leaseOwner,
-      leaseExpiresAt,
-      input.lastAttemptAt !== undefined ? input.lastAttemptAt : current.lastAttemptAt,
-      input.sentAt !== undefined ? input.sentAt : current.sentAt,
-      input.externalMessageId !== undefined ? input.externalMessageId : current.externalMessageId,
-      input.lastErrorCode !== undefined ? input.lastErrorCode : current.lastErrorCode,
-      nextErrorSummary,
-      input.invalidatedAt !== undefined
-        ? input.invalidatedAt
-        : input.status === "invalidated"
-          ? (current.invalidatedAt ?? input.updatedAt)
-          : current.invalidatedAt,
-      input.invalidationReason !== undefined ? input.invalidationReason : current.invalidationReason,
-      input.updatedAt,
-      input.notificationId,
-    );
-    const rawUpdated = selectRawById(db, input.notificationId);
-    if (rawUpdated === null) {
-      throw new Error(`Failed to reload updated decision notification ${input.notificationId}.`);
+    const updateResult = db
+      .prepare(
+        `UPDATE decision_notifications
+         SET status = ?,
+             attempt_count = ?,
+             next_attempt_at = ?,
+             lease_owner = ?,
+             lease_expires_at = ?,
+             last_attempt_at = ?,
+             sent_at = ?,
+             external_message_id = ?,
+             last_error_code = ?,
+             last_error_summary = ?,
+             invalidated_at = ?,
+             invalidation_reason = ?,
+             updated_at = ?
+         WHERE notification_id = ?
+           AND status = ?
+           AND attempt_count = ?
+           AND lease_owner IS ?
+           AND lease_expires_at IS ?
+           AND updated_at = ?`,
+      )
+      .run(
+        input.status,
+        nextAttemptCount,
+        nextAttemptAt,
+        leaseOwner,
+        leaseExpiresAt,
+        input.lastAttemptAt !== undefined ? input.lastAttemptAt : current.lastAttemptAt,
+        input.sentAt !== undefined ? input.sentAt : current.sentAt,
+        input.externalMessageId !== undefined ? input.externalMessageId : current.externalMessageId,
+        input.lastErrorCode !== undefined ? input.lastErrorCode : current.lastErrorCode,
+        nextErrorSummary,
+        input.invalidatedAt !== undefined
+          ? input.invalidatedAt
+          : input.status === "invalidated"
+            ? (current.invalidatedAt ?? input.updatedAt)
+            : current.invalidatedAt,
+        input.invalidationReason !== undefined ? input.invalidationReason : current.invalidationReason,
+        input.updatedAt,
+        current.notificationId,
+        current.status,
+        current.attemptCount,
+        current.leaseOwner,
+        current.leaseExpiresAt,
+        current.updatedAt,
+      );
+    if (Number(updateResult.changes) !== 1) {
+      throw new Error(
+        `Concurrent modification prevented status update for decision notification ${current.notificationId}.`,
+      );
     }
-    const parsedUpdated = parseNotificationRowChecked(rawUpdated);
+    const rawUpdated = selectRawById(db, current.notificationId);
+    if (rawUpdated === null) {
+      throw new Error(`Failed to reload updated decision notification ${current.notificationId}.`);
+    }
+    const parsedUpdated = parseNotificationRowChecked(rawUpdated, sanitizeOptions);
     if (!parsedUpdated.ok) {
       throw new Error(
-        `Updated decision notification ${input.notificationId} failed integrity verification (${parsedUpdated.corrupted.failureCode}): ${parsedUpdated.corrupted.reason}`,
+        `Updated decision notification ${current.notificationId} failed integrity verification (${parsedUpdated.corrupted.failureCode}): ${parsedUpdated.corrupted.reason}`,
       );
     }
     return parsedUpdated.record;
+  });
+}
+
+function classifyNotificationInvalidationReason(
+  store: SqliteStateStore,
+  notification: DecisionNotificationRecord,
+  trustedNowMs: number,
+): DecisionNotificationInvalidationReason | null {
+  let task: TaskRecord | null;
+  let decision: V02CDecisionRecord | null;
+  try {
+    task = store.getTask(notification.taskId);
+    decision = store.getV02CDecision(notification.decisionId);
+  } catch {
+    // Corrupted task config, decision record, or related row must be isolated
+    // rather than throwing out of invalidation classification and blocking healthy rows.
+    return null;
+  }
+  if (task === null || decision === null || decision.taskId !== notification.taskId) {
+    return null;
+  }
+  if (decision.status === "resolved") {
+    return "decision_resolved";
+  }
+  if (decision.status === "cancelled" || task.status === "cancelled") {
+    return "decision_cancelled";
+  }
+  if (
+    task.currentRequirementVersion > notification.requirementVersion ||
+    decision.requirementVersion > notification.requirementVersion
+  ) {
+    return "requirement_superseded";
+  }
+  if (decision.status === "expired") {
+    return "decision_expired";
+  }
+  const expiresAtMs = Date.parse(decision.expiresAt);
+  if (
+    Number.isFinite(expiresAtMs) &&
+    decision.expiresAt === notification.payload.expiresAt &&
+    trustedNowMs >= expiresAtMs
+  ) {
+    return "decision_expired";
+  }
+  return null;
+}
+
+/**
+ * Atomically claims the next eligible unsent notification (pending / due retry_scheduled)
+ * inside a short BEGIN IMMEDIATE transaction, assigning a unique lease owner, lease expiry,
+ * and incrementing attempt_count. Never runs while the caller holds an open SQLite transaction.
+ * Corrupted or tampered rows are isolated and skipped so healthy sibling notifications proceed.
+ */
+export function claimNextDecisionNotification(
+  store: SqliteStateStore,
+  input: ClaimDecisionNotificationInput,
+): ClaimDecisionNotificationResult {
+  if (store.isInTransaction()) {
+    throw new Error("Cannot claim decision notification while holding an active SQLite transaction.");
+  }
+  const sanitizeOptions = makeStoreSanitizeOptions(store);
+  const workerId = input.workerId.trim();
+  if (!isSafeNotificationMetadataToken(workerId, SAFE_WORKER_ID_PATTERN, sanitizeOptions)) {
+    throw new Error("Invalid or unsafe notification workerId.");
+  }
+  const rawLeaseDurationMs = input.leaseDurationMs ?? DEFAULT_LEASE_DURATION_MS;
+  if (!Number.isFinite(rawLeaseDurationMs) || rawLeaseDurationMs < 50) {
+    throw new Error(`Invalid notification leaseDurationMs: ${String(rawLeaseDurationMs)}.`);
+  }
+  const leaseDurationMs = Math.floor(rawLeaseDurationMs);
+  let allowedChannels: ReadonlySet<DecisionNotificationChannel> | null = null;
+  if (input.channels !== undefined) {
+    for (const ch of input.channels) {
+      if (!isDecisionNotificationChannel(ch)) {
+        throw new Error("Invalid notification channel filter.");
+      }
+    }
+    allowedChannels = new Set(input.channels);
+    if (allowedChannels.size === 0) {
+      return {
+        claimed: null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        skippedCorrupted: [],
+        skippedIneligible: [],
+        invalidatedNotificationIds: [],
+      };
+    }
+  }
+
+  return store.runInTransactionWithConnection((db) => {
+    const skippedCorrupted: CorruptedDecisionNotificationRecord[] = [];
+    const skippedIneligible: SkippedIneligibleNotificationRecord[] = [];
+    const invalidatedNotificationIds: string[] = [];
+
+    if (!hasDecisionNotificationsTable(db)) {
+      return {
+        claimed: null,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        skippedCorrupted,
+        skippedIneligible,
+        invalidatedNotificationIds,
+      };
+    }
+    const trustedNowMs = readTrustedNowMs(input.now);
+    const nowIso = new Date(trustedNowMs).toISOString();
+    const channelList = allowedChannels !== null ? [...allowedChannels] : null;
+    const rows = channelList !== null
+      ? (prepareLossless(
+          db,
+          `${SELECT_NOTIFICATION} WHERE n.status IN ('pending', 'retry_scheduled') AND n.channel IN (${channelList.map(() => "?").join(", ")}) ORDER BY n.created_at ASC, n.notification_id ASC`,
+        ).all(...channelList) as SqlRow[])
+      : (prepareLossless(
+          db,
+          `${SELECT_NOTIFICATION} WHERE n.status IN ('pending', 'retry_scheduled') ORDER BY n.created_at ASC, n.notification_id ASC`,
+        ).all() as SqlRow[]);
+
+    for (const row of rows) {
+      const parsed = parseNotificationRowChecked(row, sanitizeOptions);
+      if (!parsed.ok) {
+        skippedCorrupted.push(parsed.corrupted);
+        continue;
+      }
+      const record = parsed.record;
+      if (allowedChannels !== null && !allowedChannels.has(record.channel)) {
+        continue;
+      }
+      if (!isUnsentDecisionNotificationStatus(record.status) ||
+          record.leaseOwner !== null || record.leaseExpiresAt !== null) {
+        continue;
+      }
+      if (record.attemptCount >= record.maxAttempts) {
+        skippedIneligible.push({
+          notificationId: record.notificationId,
+          taskId: record.payload.taskId,
+          decisionId: record.decisionId,
+          status: record.status,
+          reason: `Notification attempt_count (${String(record.attemptCount)}) reached max_attempts (${String(record.maxAttempts)}).`,
+        });
+        continue;
+      }
+      if (record.nextAttemptAt !== null) {
+        const nextAttemptMs = Date.parse(record.nextAttemptAt);
+        if (!Number.isFinite(nextAttemptMs)) {
+          skippedCorrupted.push({
+            notificationId: record.notificationId,
+            taskId: record.payload.taskId,
+            decisionId: record.decisionId,
+            status: record.status,
+            failureCode: "notification_schema_invalid",
+            reason: "Invalid next_attempt_at timestamp.",
+          });
+          continue;
+        }
+        if (nextAttemptMs > trustedNowMs) {
+          continue;
+        }
+      }
+
+      try {
+        verifyNotificationDispatchEligibility(store, record, trustedNowMs);
+      } catch (err: unknown) {
+        const invalidationReason = classifyNotificationInvalidationReason(store, record, trustedNowMs);
+        if (invalidationReason !== null) {
+          const inv = db
+            .prepare(
+              `UPDATE decision_notifications
+               SET status = 'invalidated',
+                   invalidated_at = ?,
+                   invalidation_reason = ?,
+                   next_attempt_at = NULL,
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   updated_at = ?
+               WHERE notification_id = ?
+                 AND status = ?
+                 AND lease_owner IS NULL`,
+            )
+            .run(nowIso, invalidationReason, nowIso, record.notificationId, record.status);
+          if (Number(inv.changes) === 1) {
+            invalidatedNotificationIds.push(record.notificationId);
+          }
+        } else {
+          skippedIneligible.push({
+            notificationId: record.notificationId,
+            taskId: record.payload.taskId,
+            decisionId: record.decisionId,
+            status: record.status,
+            reason: sanitizeNotificationText(
+              err instanceof Error ? err.message : String(err),
+              sanitizeOptions,
+            ),
+          });
+        }
+        continue;
+      }
+
+      let leaseOwner = `${workerId}:${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (isSafeNotificationMetadataToken(leaseOwner, SAFE_LEASE_OWNER_PATTERN, sanitizeOptions)) {
+          break;
+        }
+        leaseOwner = `${workerId}:${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+      }
+      if (!isSafeNotificationMetadataToken(leaseOwner, SAFE_LEASE_OWNER_PATTERN, sanitizeOptions)) {
+        throw new Error("Failed to generate a safe notification leaseOwner.");
+      }
+      const leaseExpiresAt = new Date(trustedNowMs + leaseDurationMs).toISOString();
+      const claimResult = db
+        .prepare(
+          `UPDATE decision_notifications
+           SET status = 'sending',
+               attempt_count = attempt_count + 1,
+               lease_owner = ?,
+               lease_expires_at = ?,
+               last_attempt_at = ?,
+               next_attempt_at = NULL,
+               updated_at = ?
+           WHERE notification_id = ?
+             AND status = ?
+             AND channel = ?
+             AND attempt_count = ?
+             AND attempt_count < max_attempts
+             AND lease_owner IS NULL
+             AND next_attempt_at IS ?`,
+        )
+        .run(
+          leaseOwner,
+          leaseExpiresAt,
+          nowIso,
+          nowIso,
+          record.notificationId,
+          record.status,
+          record.channel,
+          record.attemptCount,
+          record.nextAttemptAt,
+        );
+      if (Number(claimResult.changes) !== 1) {
+        continue;
+      }
+      const rawClaimed = selectRawById(db, record.notificationId);
+      if (rawClaimed === null) {
+        throw new Error(`Failed to reload claimed decision notification ${record.notificationId}.`);
+      }
+      const parsedClaimed = parseNotificationRowChecked(rawClaimed, sanitizeOptions);
+      if (!parsedClaimed.ok) {
+        throw new Error(
+          `Claimed decision notification ${record.notificationId} failed integrity verification (${parsedClaimed.corrupted.failureCode}): ${parsedClaimed.corrupted.reason}`,
+        );
+      }
+      return {
+        claimed: parsedClaimed.record,
+        previousSchedule: {
+          status: record.status,
+          attemptCount: record.attemptCount,
+          nextAttemptAt: record.nextAttemptAt,
+          lastAttemptAt: record.lastAttemptAt,
+        },
+        leaseOwner,
+        leaseExpiresAt,
+        skippedCorrupted,
+        skippedIneligible,
+        invalidatedNotificationIds,
+      };
+    }
+
+    return {
+      claimed: null,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      skippedCorrupted,
+      skippedIneligible,
+      invalidatedNotificationIds,
+    };
+  });
+}
+
+/**
+ * Pre-send authoritative verification executed right before invoking an external adapter.
+ * Runs inside a short BEGIN IMMEDIATE transaction (released BEFORE any adapter call) and re-checks:
+ * 1. Row integrity (digest, schema, identity, metadata safety)
+ * 2. Active lease ownership and unexpired lease_expires_at (expired/lost leases never mutate DB)
+ * 3. Channel allowlist (if specified)
+ * 4. Task status, decision status, requirement version, original deadline, audit binding, and payload content
+ * If the decision became resolved/cancelled/expired/superseded while holding a valid lease,
+ * atomically transitions sending -> invalidated without calling the adapter.
+ */
+export function verifyClaimedDecisionNotificationBeforeSend(
+  store: SqliteStateStore,
+  input: VerifyClaimedNotificationBeforeSendInput,
+): PreSendVerificationResult {
+  return checkNotificationBeforeDispatch(store, input);
+}
+
+// The worker can undo a claim only before dispatch. All normal authority,
+// lifecycle, route and lease checks still run under the same write lock.
+export function checkNotificationBeforeDispatch(
+  store: SqliteStateStore,
+  input: VerifyClaimedNotificationBeforeSendInput,
+  restore?: ClaimDecisionNotificationResult["previousSchedule"],
+): PreSendVerificationResult {
+  if (store.isInTransaction()) {
+    throw new Error("Cannot run pre-send notification verification while holding an active SQLite transaction.");
+  }
+  const sanitizeOptions = makeStoreSanitizeOptions(store);
+  let allowedChannels: ReadonlySet<DecisionNotificationChannel> | null = null;
+  if (input.allowedChannels !== undefined) {
+    for (const ch of input.allowedChannels) {
+      if (!isDecisionNotificationChannel(ch)) {
+        throw new Error("Invalid allowedChannels entry in pre-send verification.");
+      }
+    }
+    allowedChannels = new Set(input.allowedChannels);
+  }
+  return store.runInTransactionWithConnection((db) => {
+    const trustedNowMs = readTrustedNowMs(input.now);
+    const nowIso = new Date(trustedNowMs).toISOString();
+    const rawCurrent = selectRawById(db, input.notificationId);
+    if (rawCurrent === null) {
+      return {
+        eligible: false,
+        outcome: "corrupted",
+        corrupted: null,
+        reason: "Decision notification not found.",
+      };
+    }
+    const parsedCurrent = parseNotificationRowChecked(rawCurrent, sanitizeOptions);
+    if (!parsedCurrent.ok) {
+      return {
+        eligible: false,
+        outcome: "corrupted",
+        corrupted: parsedCurrent.corrupted,
+        reason: `Corrupted notification (${parsedCurrent.corrupted.failureCode}): ${parsedCurrent.corrupted.reason}`,
+      };
+    }
+    const current = parsedCurrent.record;
+    if (
+      current.status !== "sending" ||
+      current.leaseOwner !== input.leaseOwner ||
+      current.leaseExpiresAt !== input.expectedLeaseExpiresAt ||
+      current.leaseOwner === null ||
+      !isSafeNotificationMetadataToken(current.leaseOwner, SAFE_LEASE_OWNER_PATTERN, sanitizeOptions)
+    ) {
+      return {
+        eligible: false,
+        outcome: "lease_lost",
+        reason: `Notification ${current.notificationId} is no longer held by the expected active lease.`,
+      };
+    }
+    const leaseExpiresMs = current.leaseExpiresAt !== null ? Date.parse(current.leaseExpiresAt) : Number.NaN;
+    if (!Number.isFinite(leaseExpiresMs) || trustedNowMs >= leaseExpiresMs) {
+      return {
+        eligible: false,
+        outcome: "lease_expired",
+        reason: `Lease expired before send for ${current.notificationId} (leaseExpiresAt=${String(current.leaseExpiresAt)}, now=${nowIso}).`,
+      };
+    }
+    if (current.channel !== input.expectedChannel || (allowedChannels !== null && !allowedChannels.has(current.channel))) {
+      const summary = sanitizeNotificationErrorSummary(
+        "通知渠道超出当前适配器支持范围，已转入待核查。",
+        sanitizeOptions,
+      );
+      const channelUpdate = db
+        .prepare(
+          `UPDATE decision_notifications
+           SET status = 'needs_inspection',
+               next_attempt_at = NULL,
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               last_error_code = ?,
+               last_error_summary = ?,
+               updated_at = ?
+           WHERE notification_id = ?
+             AND status = 'sending'
+             AND lease_owner = ?
+             AND lease_expires_at IS ?`,
+        )
+        .run(
+          "unsupported_channel",
+          summary,
+          nowIso,
+          current.notificationId,
+          input.leaseOwner,
+          current.leaseExpiresAt,
+        );
+      if (Number(channelUpdate.changes) !== 1) {
+        return {
+          eligible: false,
+          outcome: "lease_lost",
+          reason: `Lease lost while rejecting unsupported channel for ${current.notificationId}.`,
+        };
+      }
+      const rawUpdated = selectRawById(db, current.notificationId);
+      const parsedUpdated = rawUpdated !== null ? parseNotificationRowChecked(rawUpdated, sanitizeOptions) : null;
+      if (parsedUpdated === null || !parsedUpdated.ok) {
+        throw new Error(`Failed to reload needs_inspection decision notification ${current.notificationId}.`);
+      }
+      return {
+        eligible: false,
+        outcome: "rejected_needs_inspection",
+        notification: parsedUpdated.record,
+        reason: `Notification channel ${current.channel} is outside worker allowedChannels.`,
+      };
+    }
+
+    try {
+      verifyNotificationDispatchEligibility(store, current, trustedNowMs);
+    } catch (err: unknown) {
+      const reason = sanitizeNotificationText(
+        err instanceof Error ? err.message : String(err),
+        sanitizeOptions,
+      );
+      const invalidationReason = classifyNotificationInvalidationReason(store, current, trustedNowMs);
+      if (invalidationReason !== null) {
+        const inv = db
+          .prepare(
+            `UPDATE decision_notifications
+             SET status = 'invalidated',
+                 invalidated_at = ?,
+                 invalidation_reason = ?,
+                 next_attempt_at = NULL,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = ?
+             WHERE notification_id = ?
+               AND status = 'sending'
+               AND lease_owner = ?
+               AND lease_expires_at IS ?`,
+          )
+          .run(
+            nowIso,
+            invalidationReason,
+            nowIso,
+            current.notificationId,
+            input.leaseOwner,
+            current.leaseExpiresAt,
+          );
+        if (Number(inv.changes) !== 1) {
+          return {
+            eligible: false,
+            outcome: "lease_lost",
+            reason: `Lease lost while invalidating ${current.notificationId}.`,
+          };
+        }
+        const rawUpdated = selectRawById(db, current.notificationId);
+        const parsedUpdated = rawUpdated !== null ? parseNotificationRowChecked(rawUpdated, sanitizeOptions) : null;
+        if (parsedUpdated === null || !parsedUpdated.ok) {
+          throw new Error(`Failed to reload invalidated decision notification ${current.notificationId}.`);
+        }
+        return {
+          eligible: false,
+          outcome: "invalidated",
+          invalidationReason,
+          notification: parsedUpdated.record,
+          reason,
+        };
+      }
+
+      const summary = sanitizeNotificationErrorSummary(
+        "发送前权威核验未通过，请返回本地工作台核查。",
+        sanitizeOptions,
+      );
+      const inspectUpdate = db
+        .prepare(
+          `UPDATE decision_notifications
+           SET status = 'needs_inspection',
+               next_attempt_at = NULL,
+               lease_owner = NULL,
+               lease_expires_at = NULL,
+               last_error_code = ?,
+               last_error_summary = ?,
+               updated_at = ?
+           WHERE notification_id = ?
+             AND status = 'sending'
+             AND lease_owner = ?
+             AND lease_expires_at IS ?`,
+        )
+        .run(
+          "pre_send_verification_failed",
+          summary,
+          nowIso,
+          current.notificationId,
+          input.leaseOwner,
+          current.leaseExpiresAt,
+        );
+      if (Number(inspectUpdate.changes) !== 1) {
+        return {
+          eligible: false,
+          outcome: "lease_lost",
+          reason: `Lease lost while marking ${current.notificationId} needs_inspection.`,
+        };
+      }
+      const rawUpdated = selectRawById(db, current.notificationId);
+      const parsedUpdated = rawUpdated !== null ? parseNotificationRowChecked(rawUpdated, sanitizeOptions) : null;
+      if (parsedUpdated === null || !parsedUpdated.ok) {
+        throw new Error(`Failed to reload needs_inspection decision notification ${current.notificationId}.`);
+      }
+      return {
+        eligible: false,
+        outcome: "rejected_needs_inspection",
+        notification: parsedUpdated.record,
+        reason,
+      };
+    }
+
+    if (restore) {
+      if (!isUnsentDecisionNotificationStatus(restore.status) || !Number.isSafeInteger(restore.attemptCount) ||
+          restore.attemptCount < 0 || restore.attemptCount + 1 !== current.attemptCount) {
+        return { eligible: false, outcome: "lease_lost", reason: "Invalid prior notification schedule." };
+      }
+      const restored = db.prepare(
+        `UPDATE decision_notifications
+         SET status = ?, attempt_count = attempt_count - 1, next_attempt_at = ?, last_attempt_at = ?,
+             lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE notification_id = ? AND status = 'sending' AND lease_owner = ?
+           AND lease_expires_at = ? AND channel = ? AND attempt_count = ?`,
+      ).run(
+        restore.status, restore.nextAttemptAt, restore.lastAttemptAt, nowIso,
+        current.notificationId, input.leaseOwner, input.expectedLeaseExpiresAt,
+        input.expectedChannel, restore.attemptCount + 1,
+      );
+      if (Number(restored.changes) !== 1) {
+        return { eligible: false, outcome: "lease_lost", reason: "Claim changed before release." };
+      }
+      return {
+        eligible: false,
+        outcome: "released_before_send",
+        notification: { ...current, ...restore, leaseOwner: null, leaseExpiresAt: null, updatedAt: nowIso },
+        reason: "Worker stopped before dispatch.",
+      };
+    }
+    return { eligible: true, outcome: "ready", notification: current, verifiedAt: nowIso };
+  });
+}
+
+/**
+ * Atomically persists an adapter delivery outcome inside a short BEGIN IMMEDIATE transaction.
+ * Strictly enforces active lease ownership (status === 'sending', matching lease_owner, and
+ * unexpired lease_expires_at evaluated after acquiring the SQLite write lock) so stale leases
+ * and late writebacks never overwrite newer state. Only mutates decision_notifications.
+ */
+export function commitDecisionNotificationDeliveryOutcome(
+  store: SqliteStateStore,
+  input: CommitDeliveryOutcomeInput,
+): CommitDeliveryOutcomeResult {
+  if (store.isInTransaction()) {
+    throw new Error("Cannot commit notification delivery outcome while holding an active SQLite transaction.");
+  }
+  const sanitizeOptions = makeStoreSanitizeOptions(store);
+  const rawRetryDelayMs = input.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
+  const retryDelayMs =
+    Number.isFinite(rawRetryDelayMs) && rawRetryDelayMs >= 0
+      ? Math.floor(rawRetryDelayMs)
+      : DEFAULT_RETRY_DELAY_MS;
+
+  return store.runInTransactionWithConnection((db) => {
+    const trustedNowMs = readTrustedNowMs(input.now);
+    const nowIso = new Date(trustedNowMs).toISOString();
+    const rawCurrent = selectRawById(db, input.notificationId);
+    if (rawCurrent === null) {
+      return {
+        committed: false,
+        rejectedReason: "row_missing_or_corrupted",
+        notification: null,
+        finalStatus: null,
+      };
+    }
+    const parsedCurrent = parseNotificationRowChecked(rawCurrent, sanitizeOptions);
+    if (!parsedCurrent.ok) {
+      return {
+        committed: false,
+        rejectedReason: "row_missing_or_corrupted",
+        notification: null,
+        finalStatus: null,
+      };
+    }
+    const current = parsedCurrent.record;
+    if (current.status !== "sending") {
+      return {
+        committed: false,
+        rejectedReason: "status_changed",
+        notification: current,
+        finalStatus: current.status,
+      };
+    }
+    if (current.leaseOwner !== input.leaseOwner || current.leaseExpiresAt !== input.expectedLeaseExpiresAt) {
+      return {
+        committed: false,
+        rejectedReason: "lease_mismatch",
+        notification: current,
+        finalStatus: current.status,
+      };
+    }
+    const leaseExpiresMs = current.leaseExpiresAt !== null ? Date.parse(current.leaseExpiresAt) : Number.NaN;
+    if (!Number.isFinite(leaseExpiresMs) || trustedNowMs >= leaseExpiresMs) {
+      return {
+        committed: false,
+        rejectedReason: "lease_expired",
+        notification: current,
+        finalStatus: current.status,
+      };
+    }
+
+    let targetStatus: DecisionNotificationRecord["status"];
+    let nextAttemptAt: string | null = null;
+    let sentAt: string | null = current.sentAt;
+    let externalMessageId: string | null = current.externalMessageId;
+    let lastErrorCode: string | null = current.lastErrorCode;
+    let lastErrorSummary: string | null = current.lastErrorSummary;
+    let invalidatedAt: string | null = current.invalidatedAt;
+    let invalidationReason: DecisionNotificationInvalidationReason | null = current.invalidationReason;
+
+    const { outcome } = input;
+    if (current.channel !== input.expectedChannel) {
+      // The response belongs to the route used for this attempt, never the new one.
+      targetStatus = "needs_inspection";
+      lastErrorCode = "delivery_channel_changed";
+      lastErrorSummary = sanitizeNotificationErrorSummary(
+        "发送期间通知渠道发生变化，请人工核查。", sanitizeOptions,
+      );
+    } else if (outcome.kind === "sent") {
+      const mockClaimsReal = outcome.deliverySource === "mock" && outcome.realDeliveryVerified;
+      const validMsgId = isValidNotificationExternalMessageId(
+        outcome.externalMessageId,
+        outcome.deliverySource,
+        sanitizeOptions,
+      );
+      if (mockClaimsReal || !validMsgId) {
+        targetStatus = "needs_inspection";
+        lastErrorCode = mockClaimsReal ? "mock_real_delivery_claim_rejected" : "invalid_external_message_id";
+        lastErrorSummary = sanitizeNotificationErrorSummary(
+          mockClaimsReal
+            ? "模拟通知适配器不得宣称真实送达，已转入待核查。"
+            : "通知适配器返回的外部消息标识异常，已转入待核查。",
+          sanitizeOptions,
+        );
+      } else {
+        targetStatus = "sent";
+        sentAt = nowIso;
+        externalMessageId = outcome.externalMessageId;
+        lastErrorCode = null;
+        lastErrorSummary = null;
+      }
+    } else if (outcome.kind === "failed") {
+      const safeCode = sanitizeNotificationErrorCode(outcome.errorCode, "delivery_failed", sanitizeOptions);
+      const safeSummary =
+        sanitizeNotificationErrorSummary(outcome.errorSummary, sanitizeOptions) ??
+        "通知发送明确失败，请返回本地工作台查看。";
+      lastErrorCode = safeCode;
+      lastErrorSummary = safeSummary;
+
+      if (outcome.retryable && current.attemptCount < current.maxAttempts) {
+        let eligibleForRetry = false;
+        try {
+          verifyNotificationDispatchEligibility(store, current, trustedNowMs);
+          eligibleForRetry = true;
+        } catch {
+          eligibleForRetry = false;
+        }
+        if (eligibleForRetry) {
+          const nextAttemptMs = trustedNowMs + retryDelayMs;
+          const expiresAtMs = Date.parse(current.payload.expiresAt);
+          if (Number.isFinite(expiresAtMs) && nextAttemptMs < expiresAtMs) {
+            targetStatus = "retry_scheduled";
+            nextAttemptAt = new Date(nextAttemptMs).toISOString();
+          } else {
+            targetStatus = "failed";
+          }
+        } else {
+          const lifecycleReason = classifyNotificationInvalidationReason(store, current, trustedNowMs);
+          if (lifecycleReason !== null) {
+            targetStatus = "invalidated";
+            invalidatedAt = nowIso;
+            invalidationReason = lifecycleReason;
+          } else {
+            targetStatus = "failed";
+          }
+        }
+      } else {
+        targetStatus = "failed";
+      }
+    } else {
+      const fallbackCode =
+        outcome.reasonKind === "timeout"
+          ? "adapter_timeout"
+          : outcome.reasonKind === "exception"
+            ? "adapter_exception"
+            : outcome.reasonKind === "invalid_adapter_result"
+              ? "invalid_adapter_result"
+              : "delivery_outcome_ambiguous";
+      targetStatus = "needs_inspection";
+      lastErrorCode = sanitizeNotificationErrorCode(outcome.errorCode, fallbackCode, sanitizeOptions);
+      lastErrorSummary =
+        sanitizeNotificationErrorSummary(outcome.errorSummary, sanitizeOptions) ??
+        "通知发送结果不明，已标记待核查，禁止盲目重发。";
+    }
+
+    const update = db
+      .prepare(
+        `UPDATE decision_notifications
+         SET status = ?,
+             next_attempt_at = ?,
+             lease_owner = NULL,
+             lease_expires_at = NULL,
+             sent_at = ?,
+             external_message_id = ?,
+             last_error_code = ?,
+             last_error_summary = ?,
+             invalidated_at = ?,
+             invalidation_reason = ?,
+             updated_at = ?
+         WHERE notification_id = ?
+           AND status = 'sending'
+           AND lease_owner = ?
+           AND lease_expires_at = ?
+           AND channel = ?`,
+      )
+      .run(
+        targetStatus,
+        nextAttemptAt,
+        sentAt,
+        externalMessageId,
+        lastErrorCode,
+        lastErrorSummary,
+        invalidatedAt,
+        invalidationReason,
+        nowIso,
+        current.notificationId,
+        input.leaseOwner,
+        input.expectedLeaseExpiresAt,
+        current.channel,
+      );
+    if (Number(update.changes) !== 1) {
+      return {
+        committed: false,
+        rejectedReason: "lease_mismatch",
+        notification: null,
+        finalStatus: null,
+      };
+    }
+    const rawUpdated = selectRawById(db, current.notificationId);
+    if (rawUpdated === null) {
+      throw new Error(`Failed to reload committed decision notification ${current.notificationId}.`);
+    }
+    const parsedUpdated = parseNotificationRowChecked(rawUpdated, sanitizeOptions);
+    if (!parsedUpdated.ok) {
+      throw new Error(
+        `Committed decision notification ${current.notificationId} failed integrity verification (${parsedUpdated.corrupted.failureCode}): ${parsedUpdated.corrupted.reason}`,
+      );
+    }
+    return {
+      committed: true,
+      rejectedReason: null,
+      notification: parsedUpdated.record,
+      finalStatus: parsedUpdated.record.status,
+    };
   });
 }

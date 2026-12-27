@@ -1,3 +1,4 @@
+import type { SqliteStateStore } from "../stateStore.js";
 import type { NodeType } from "../stateTypes.js";
 import type { AgentRole } from "../types.js";
 import type { V02CDecisionRecord } from "../v02cTypes.js";
@@ -211,6 +212,8 @@ export interface DecisionNotificationStatusUpdateInput {
   readonly notificationId: string;
   readonly status: DecisionNotificationStatus;
   readonly expectedLeaseOwner?: string | null;
+  /** When true, requires status === 'sending', matching non-null expectedLeaseOwner, and unexpired lease_expires_at after acquiring the write lock. */
+  readonly requireActiveLease?: boolean;
   /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
   readonly now?: () => number;
   readonly attemptCount?: number;
@@ -226,4 +229,256 @@ export interface DecisionNotificationStatusUpdateInput {
   readonly invalidationReason?: DecisionNotificationInvalidationReason | null;
   /** Audit timestamp recorded on the outbox row; never used as the current validity clock. */
   readonly updatedAt: string;
+}
+
+export const NOTIFICATION_DELIVERY_SOURCES = ["mock", "real"] as const;
+export type NotificationDeliverySource = (typeof NOTIFICATION_DELIVERY_SOURCES)[number];
+
+export interface SkippedIneligibleNotificationRecord {
+  readonly notificationId: string;
+  readonly taskId: string;
+  readonly decisionId: string;
+  readonly status: DecisionNotificationStatus;
+  readonly reason: string;
+}
+
+export interface ClaimDecisionNotificationInput {
+  readonly workerId: string;
+  readonly channels?: readonly DecisionNotificationChannel[];
+  readonly leaseDurationMs?: number;
+  /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
+  readonly now?: () => number;
+}
+
+export interface ClaimDecisionNotificationResult {
+  /** Restore this schedule only if the worker stops before invoking the adapter. */
+  readonly previousSchedule?: {
+    readonly status: UnsentDecisionNotificationStatus;
+    readonly nextAttemptAt: string | null;
+    readonly lastAttemptAt: string | null;
+    readonly attemptCount: number;
+  };
+  readonly claimed: DecisionNotificationRecord | null;
+  readonly leaseOwner: string | null;
+  readonly leaseExpiresAt: string | null;
+  readonly skippedCorrupted: readonly CorruptedDecisionNotificationRecord[];
+  readonly skippedIneligible: readonly SkippedIneligibleNotificationRecord[];
+  readonly invalidatedNotificationIds: readonly string[];
+}
+
+interface NotificationLeaseBinding {
+  readonly expectedLeaseExpiresAt: string;
+  readonly expectedChannel: DecisionNotificationChannel;
+}
+
+export interface VerifyClaimedNotificationBeforeSendInput extends NotificationLeaseBinding {
+  readonly notificationId: string;
+  readonly leaseOwner: string;
+  readonly allowedChannels?: readonly DecisionNotificationChannel[];
+  /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
+  readonly now?: () => number;
+}
+
+export type PreSendVerificationResult =
+  | {
+      readonly eligible: true;
+      readonly outcome: "ready";
+      readonly notification: DecisionNotificationRecord;
+      readonly verifiedAt: string;
+    }
+  | {
+      readonly eligible: false;
+      readonly outcome: "invalidated";
+      readonly invalidationReason: DecisionNotificationInvalidationReason;
+      readonly notification: DecisionNotificationRecord;
+      readonly reason: string;
+    }
+  | {
+      readonly eligible: false;
+      readonly outcome: "lease_lost" | "lease_expired";
+      readonly reason: string;
+    }
+  | {
+      readonly eligible: false;
+      readonly outcome: "corrupted";
+      readonly corrupted: CorruptedDecisionNotificationRecord | null;
+      readonly reason: string;
+    }
+  | {
+      readonly eligible: false;
+      readonly outcome: "rejected_needs_inspection" | "released_before_send";
+      readonly notification: DecisionNotificationRecord;
+      readonly reason: string;
+    };
+
+/**
+ * Strictly whitelisted delivery envelope passed to notification adapters.
+ * Contains ONLY the sanitized payload and idempotency metadata—never raw task,
+ * decision, workspace, or model output records.
+ */
+export interface DecisionNotificationDeliveryRequest {
+  readonly notificationId: string;
+  readonly dedupKey: string;
+  readonly idempotencyKey: string;
+  readonly channel: DecisionNotificationChannel;
+  readonly payloadVersion: number;
+  readonly payloadSha256: string;
+  readonly payload: DecisionNotificationPayloadV1;
+  readonly attemptNumber: number;
+  readonly maxAttempts: number;
+}
+
+export interface DecisionNotificationDeliveryContext {
+  readonly signal: AbortSignal;
+  readonly leaseOwner: string;
+  readonly leaseExpiresAt: string;
+}
+
+export type DecisionNotificationDeliveryResult =
+  | {
+      readonly outcome: "sent";
+      readonly deliverySource: NotificationDeliverySource;
+      readonly realDeliveryVerified: boolean;
+      readonly externalMessageId: string;
+      readonly detail?: string;
+    }
+  | {
+      readonly outcome: "failed";
+      readonly deliverySource: NotificationDeliverySource;
+      readonly retryable: boolean;
+      readonly errorCode: string;
+      readonly errorSummary: string;
+    }
+  | {
+      readonly outcome: "timeout";
+      readonly deliverySource: NotificationDeliverySource;
+      readonly errorCode?: string;
+      readonly errorSummary?: string;
+    }
+  | {
+      readonly outcome: "ambiguous";
+      readonly deliverySource: NotificationDeliverySource;
+      readonly errorCode?: string;
+      readonly errorSummary?: string;
+    };
+
+export interface DecisionNotificationAdapter {
+  readonly adapterId: string;
+  readonly deliverySource: NotificationDeliverySource;
+  readonly supportedChannels: readonly DecisionNotificationChannel[];
+  send(
+    request: DecisionNotificationDeliveryRequest,
+    context: DecisionNotificationDeliveryContext,
+  ): Promise<DecisionNotificationDeliveryResult>;
+}
+
+export type NormalizedDeliveryOutcome =
+  | {
+      readonly kind: "sent";
+      readonly deliverySource: NotificationDeliverySource;
+      readonly realDeliveryVerified: boolean;
+      readonly externalMessageId: string;
+    }
+  | {
+      readonly kind: "failed";
+      readonly deliverySource: NotificationDeliverySource;
+      readonly retryable: boolean;
+      readonly errorCode: string;
+      readonly errorSummary: string;
+    }
+  | {
+      readonly kind: "needs_inspection";
+      readonly deliverySource: NotificationDeliverySource;
+      readonly reasonKind: "timeout" | "ambiguous" | "exception" | "invalid_adapter_result";
+      readonly errorCode: string;
+      readonly errorSummary: string;
+    };
+
+export interface CommitDeliveryOutcomeInput extends NotificationLeaseBinding {
+  readonly notificationId: string;
+  readonly leaseOwner: string;
+  readonly outcome: NormalizedDeliveryOutcome;
+  readonly retryDelayMs?: number;
+  /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
+  readonly now?: () => number;
+}
+
+export type CommitDeliveryOutcomeRejectionReason =
+  | "row_missing_or_corrupted"
+  | "status_changed"
+  | "lease_mismatch"
+  | "lease_expired";
+
+export interface CommitDeliveryOutcomeResult {
+  readonly committed: boolean;
+  readonly rejectedReason: CommitDeliveryOutcomeRejectionReason | null;
+  readonly notification: DecisionNotificationRecord | null;
+  readonly finalStatus: DecisionNotificationStatus | null;
+}
+
+export interface DecisionNotificationAttemptAudit {
+  readonly notificationId: string;
+  readonly decisionId: string;
+  readonly dedupKey: string;
+  readonly leaseOwner: string;
+  readonly attemptNumber: number;
+  readonly adapterInvoked: boolean;
+  readonly deliverySource: NotificationDeliverySource;
+  readonly realDeliveryVerified: boolean;
+  readonly preSendOutcome: PreSendVerificationResult["outcome"];
+  readonly finalStatus: DecisionNotificationStatus | null;
+  readonly writebackCommitted: boolean;
+  readonly writebackRejectedReason: CommitDeliveryOutcomeRejectionReason | null;
+  readonly errorCode: string | null;
+}
+
+export interface DecisionNotificationWorkerCycleResult {
+  readonly claimedCount: number;
+  readonly sentCount: number;
+  readonly failedCount: number;
+  readonly retryScheduledCount: number;
+  readonly needsInspectionCount: number;
+  readonly invalidatedCount: number;
+  readonly rejectedWritebackCount: number;
+  readonly skippedCorrupted: readonly CorruptedDecisionNotificationRecord[];
+  readonly skippedIneligible: readonly SkippedIneligibleNotificationRecord[];
+  readonly attempts: readonly DecisionNotificationAttemptAudit[];
+}
+
+export interface DecisionNotificationWorkerHooks {
+  readonly afterClaim?: (notification: DecisionNotificationRecord) => Promise<void> | void;
+  readonly beforeAdapterSend?: (notification: DecisionNotificationRecord) => Promise<void> | void;
+  readonly afterAdapterSend?: (
+    notification: DecisionNotificationRecord,
+    outcome: NormalizedDeliveryOutcome,
+  ) => Promise<void> | void;
+}
+
+export interface DecisionNotificationWorkerOptions {
+  readonly store: SqliteStateStore;
+  readonly adapter: DecisionNotificationAdapter;
+  readonly workerId?: string;
+  readonly channels?: readonly DecisionNotificationChannel[];
+  readonly leaseDurationMs?: number;
+  readonly sendTimeoutMs?: number;
+  readonly retryDelayMs?: number;
+  readonly pollIntervalMs?: number;
+  readonly maxBatchSize?: number;
+  /** Trusted database clock. Send deadlines use monotonic elapsed time. */
+  readonly now?: () => number;
+  readonly onError?: (error: unknown) => void;
+  readonly hooks?: DecisionNotificationWorkerHooks;
+}
+
+export interface DecisionNotificationWorkerStopOptions {
+  readonly timeoutMs?: number;
+  readonly abortInFlight?: boolean;
+}
+
+export interface DecisionNotificationWorkerStopResult {
+  readonly stopped: boolean;
+  readonly wasRunning: boolean;
+  readonly waitedForInFlight: boolean;
+  readonly abortedInFlight: boolean;
+  readonly timedOut: boolean;
 }
