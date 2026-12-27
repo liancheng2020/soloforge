@@ -1,10 +1,12 @@
 import { parseIsolatedProjectConfig } from "../isolatedWorkspace.js";
+import { redactText } from "../redaction.js";
 import type { V02CDecisionRecord, V02CUsageLedgerEntry } from "../v02cTypes.js";
 import { isPidAlive } from "../processExecutor.js";
 import {
   canTransitionNode,
   canTransitionTask,
   type EvidenceIntegrityCheck,
+  type EvidenceRecord,
   type EvidenceType,
   type ExecutionAttemptRecord,
   type ExecutionNodeRecord,
@@ -15,11 +17,45 @@ import {
   type TaskRecord,
   type TaskStatus,
 } from "../stateTypes.js";
-import { isRecord } from "../types.js";
-import { V02C_LIMIT_CEILINGS } from "../v02cPolicies.js";
-import { computeBufferSha256, computeRequirementDigest, hasUnconfirmedExit, ownsWorkspaceLease, validLeaseTime } from "./taskPrimitives.js";
-import { checkEvidenceDiskIntegrity } from "./v02cEvidence.js";
+import { AGENT_ROLES, isRecord } from "../types.js";
+import { createEvidenceValidationContext, validateRegisteredEvidence } from "../workbenchEvidenceValidator.js";
+import { parseStoredRoleLaunchLimits, V02C_LIMIT_CEILINGS } from "../v02cPolicies.js";
+import { computeBufferSha256, computeRequirementDigest, hasUnconfirmedExit, matchesWorkbenchExecutionProfile, ownsWorkspaceLease, validLeaseTime } from "./taskPrimitives.js";
+import { checkEvidenceDiskIntegrity, readJsonRecordSync } from "./v02cEvidence.js";
 import type { V02COrchestrator } from "../v02cOrchestrator.js";
+
+export const MAX_DECISION_NOTE_LENGTH = 500;
+
+const DISALLOWED_DECISION_NOTE_CONTROL = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
+
+export function normalizeDecisionNote(
+  raw: string | null | undefined,
+  sanitize: (text: string) => string = redactText,
+): { readonly ok: true; readonly value: string | null } | { readonly ok: false; readonly reason: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== "string" || DISALLOWED_DECISION_NOTE_CONTROL.test(raw)) {
+    return { ok: false, reason: "Decision supplementary note contains invalid control characters." };
+  }
+  const normalized = raw.replace(/\r\n?/g, "\n").trim();
+  if (normalized.length === 0) {
+    return { ok: true, value: null };
+  }
+  const stored = normalized.length <= MAX_DECISION_NOTE_LENGTH ? sanitize(normalized) : null;
+  if (stored === null || stored.length > MAX_DECISION_NOTE_LENGTH) {
+    return {
+      ok: false,
+      reason: `Decision supplementary note must be at most ${String(MAX_DECISION_NOTE_LENGTH)} characters.`,
+    };
+  }
+  // The CLI, persistence layer and recovery all process this value again.
+  if (stored !== sanitize(stored) || (sanitize !== redactText && stored !== redactText(stored)) ||
+      stored !== Buffer.from(stored).toString("utf8")) {
+    return { ok: false, reason: "Decision supplementary note cannot be persisted consistently." };
+  }
+  return { ok: true, value: stored };
+}
 
 const LIMIT_KEYS = [
   "maxStageMs",
@@ -52,6 +88,17 @@ function auditBudgetPolicyIntegrity(
     }
   }
   const rawV02c = task.configSnapshot["v02c"];
+  const roleLimits = isRecord(rawV02c) ? rawV02c["roleMaxLaunches"] : undefined;
+  const binding = task.configSnapshot["v03b1"];
+  const budgets = isRecord(binding) ? binding["budgets"] : undefined;
+  const boundLimits = isRecord(budgets) ? budgets["roleMaxLaunches"] : undefined;
+  const parsed = parseStoredRoleLaunchLimits(roleLimits);
+  const bound = parseStoredRoleLaunchLimits(boundLimits);
+  const bindingMismatch = boundLimits !== undefined && AGENT_ROLES.some(role =>
+    bound?.[role] === undefined || (parsed !== null && parsed[role] !== bound[role]));
+  if (!matchesWorkbenchExecutionProfile(workflow.store, task) || (roleLimits !== undefined && !parsed) || bindingMismatch) {
+    return { blockers: ["Invalid or conflicting persisted role launch limits."], failureCodes: ["config_snapshot_mismatch"] };
+  }
   const rawLimits = isRecord(rawV02c) ? rawV02c["limits"] : undefined;
   if (isRecord(rawLimits)) {
     for (const key of LIMIT_KEYS) {
@@ -77,23 +124,379 @@ const REQUIRED_EVIDENCE: Record<NodeType, readonly EvidenceType[]> = {
 // Only immutable fields, read back after storage redaction. A legacy request
 // without this binding can be displayed but cannot authorize a new version.
 export function decisionRequestDigest(d: V02CDecisionRecord): string {
-  return computeBufferSha256(JSON.stringify([
+  const fields: unknown[] = [
     d.taskId, d.decisionId, d.issueKey, d.nodeId, d.attemptId, d.candidateId, d.requirementVersion,
     d.question, d.description, d.options, d.recommendedOption, d.evidenceRefs, d.createdAt, d.expiresAt,
-  ]));
+  ];
+  if (d.sourceRole !== null || d.stageType !== null || d.round !== null) {
+    fields.push(d.sourceRole, d.stageType, d.round);
+  }
+  return computeBufferSha256(JSON.stringify(fields));
+}
+
+export function expectedSourceRoleForStage(stageType: NodeType): "designer" | "tester" | "developer" | "reviewer" | null {
+  if (stageType === "design") return "designer";
+  if (stageType === "test_plan") return "tester";
+  if (stageType === "develop") return "developer";
+  if (stageType === "review") return "reviewer";
+  return null;
 }
 
 export function validDecisionDeadline(decision: V02CDecisionRecord): boolean {
   return validLeaseTime(decision.expiresAt);
 }
 
-function validWaitingState(
+export function findCompletedVerifyForReview(
   store: V02COrchestrator["store"],
+  allNodes: readonly ExecutionNodeRecord[],
+  allEvidences: readonly EvidenceRecord[],
+  evidenceBaseDir: string,
+  params: {
+    readonly taskId: string;
+    readonly requirementVersion: number;
+    readonly candidateId: string;
+    readonly candidateDigest: string;
+    readonly verificationPlanVersion: string;
+  },
+): {
+  readonly verifyNode: ExecutionNodeRecord;
+  readonly verifyAttempt: ExecutionAttemptRecord;
+  readonly verificationEv: EvidenceRecord;
+} | null {
+  const verifyNodes = allNodes.filter(
+    (n) =>
+      n.nodeType === "verify" &&
+      n.status === "completed" &&
+      n.taskId === params.taskId &&
+      n.requirementVersion === params.requirementVersion &&
+      n.candidateId === params.candidateId &&
+      n.candidateDigest === params.candidateDigest &&
+      n.verificationPlanVersion === params.verificationPlanVersion,
+  );
+  const verifyNode = verifyNodes.at(-1);
+  if (verifyNode === undefined) return null;
+  const verifyAttempt = store
+    .listAttemptsForNode(verifyNode.nodeId)
+    .find(
+      (a) =>
+        a.attemptNo === verifyNode.latestAttemptNo &&
+        a.status === "completed" &&
+        a.exitConfirmed === true &&
+        a.artifactSealed === true &&
+        a.requirementVersion === params.requirementVersion,
+    );
+  if (verifyAttempt === undefined) return null;
+  const verificationEv = allEvidences
+    .filter(
+      (ev) =>
+        ev.valid &&
+        ev.evidenceType === "verification_report" &&
+        ev.nodeId === verifyNode.nodeId &&
+        ev.attemptId === verifyAttempt.attemptId &&
+        ev.candidateId === params.candidateId &&
+        ev.candidateDigest === params.candidateDigest &&
+        ev.requirementVersion === params.requirementVersion &&
+        ev.verificationPlanVersion === params.verificationPlanVersion,
+    )
+    .at(-1);
+  if (verificationEv === undefined) return null;
+  if (!checkEvidenceDiskIntegrity(evidenceBaseDir, verificationEv).valid) return null;
+  const parsed = readJsonRecordSync(evidenceBaseDir, verificationEv.filePath);
+  if (!parsed.ok) return null;
+  if (
+    parsed.record["passed"] !== true ||
+    parsed.record["candidateDigest"] !== params.candidateDigest ||
+    parsed.record["verificationPlanVersion"] !== params.verificationPlanVersion
+  ) {
+    return null;
+  }
+  return { verifyNode, verifyAttempt, verificationEv };
+}
+
+// V04-A bound the immutable request but did not persist role metadata.
+// Never infer legacy format from a missing digest or a partially stripped event.
+function legacyRequest(todo: V02CDecisionRecord, request: OrchestrationEventRecord): boolean {
+  return todo.sourceRole === null && todo.stageType === null && todo.round === null &&
+    ["sourceRole", "stageType", "round", "userNote"].every(key => !Object.hasOwn(request.payload, key)) &&
+    request.payload["requestDigest"] === decisionRequestDigest(todo);
+}
+
+function matchesDecisionEvent(event: OrchestrationEventRecord, decision: V02CDecisionRecord): boolean {
+  return event.taskId === decision.taskId && event.requirementVersion === decision.requirementVersion &&
+    event.nodeId === decision.nodeId && event.attemptId === decision.attemptId &&
+    event.candidateId === decision.candidateId && event.payload["decisionId"] === decision.decisionId;
+}
+
+function matchesRoleMetadata(event: OrchestrationEventRecord, decision: V02CDecisionRecord): boolean {
+  return event.payload["sourceRole"] === decision.sourceRole &&
+    event.payload["stageType"] === decision.stageType && event.payload["round"] === decision.round;
+}
+
+function validRequestEvent(todo: V02CDecisionRecord, request: OrchestrationEventRecord): boolean {
+  const legacy = legacyRequest(todo, request);
+  return request.eventType === "decision_requested" && request.processingResult === "applied" &&
+    matchesDecisionEvent(request, todo) && request.payload["issueKey"] === todo.issueKey &&
+    request.payload["status"] === "pending" && request.payload["chosenOption"] === null &&
+    request.payload["resultingRequirementVersion"] === null &&
+    request.payload["requestDigest"] === decisionRequestDigest(todo) &&
+    validLeaseTime(todo.createdAt) && validLeaseTime(request.createdAt) &&
+    (legacy
+      ? request.createdAt >= todo.createdAt && request.createdAt < todo.expiresAt &&
+        (todo.resolvedAt === null || request.createdAt <= todo.resolvedAt)
+      : request.createdAt === todo.createdAt && matchesRoleMetadata(request, todo) && request.payload["userNote"] === null);
+}
+
+export function validDecisionBindings(
+  workflow: V02COrchestrator,
+  task: TaskRecord,
+  todo: V02CDecisionRecord,
+  request: OrchestrationEventRecord,
+): boolean {
+  return validRequestEvent(todo, request) && validDecisionSource(workflow, task, todo, legacyRequest(todo, request));
+}
+
+type DecisionSource = Pick<V02CDecisionRecord, "sourceRole" | "stageType" | "round" | "nodeId" |
+  "attemptId" | "candidateId" | "requirementVersion" | "options" | "recommendedOption" | "evidenceRefs">;
+
+export function validDecisionSource(
+  workflow: V02COrchestrator, task: TaskRecord, todo: DecisionSource, legacy = false,
+): boolean {
+  const { store, evidenceBaseDir } = workflow;
+  if (todo.requirementVersion !== task.currentRequirementVersion || todo.options.length === 0) return false;
+  const optionIds = new Set<string>();
+  for (const option of todo.options) {
+    if (!option.option.trim() || optionIds.has(option.option)) return false;
+    optionIds.add(option.option);
+  }
+  if (!optionIds.has(todo.recommendedOption)) return false;
+  if (todo.stageType !== null && expectedSourceRoleForStage(todo.stageType) !== todo.sourceRole) return false;
+  if (todo.stageType === "review" && (todo.candidateId === null || todo.nodeId === null || todo.attemptId === null)) {
+    return false;
+  }
+  if (
+    (todo.stageType === "design" || todo.stageType === "test_plan" || todo.stageType === "develop") &&
+    (todo.nodeId === null || todo.attemptId === null)
+  ) {
+    return false;
+  }
+  // A manual same-version choice cannot create a continuation node by itself.
+  if (todo.nodeId === null && todo.options.some(option => !option.requirementChange) &&
+      !store.listNodes(task.taskId).some(node => node.requirementVersion === task.currentRequirementVersion &&
+        node.status === "ready" && node.activeAttemptId === null)) return false;
+  if (todo.attemptId !== null && todo.nodeId === null) return false;
+  let node: ExecutionNodeRecord | null = null;
+  if (todo.nodeId !== null) {
+    node = store.getNode(todo.nodeId);
+    if (
+      !node ||
+      node.taskId !== task.taskId ||
+      node.requirementVersion !== todo.requirementVersion ||
+      node.activeAttemptId !== null
+    ) {
+      return false;
+    }
+    if (todo.stageType !== null && node.nodeType !== todo.stageType) return false;
+    if (todo.sourceRole !== null && node.role !== todo.sourceRole) return false;
+    if (todo.round !== null && node.round !== todo.round) return false;
+    if (node.nodeType === "review") {
+      if (
+        node.status !== "completed" ||
+        node.candidateId === null ||
+        node.candidateId !== todo.candidateId ||
+        node.candidateDigest === null ||
+        node.verificationPlanVersion === null
+      ) {
+        return false;
+      }
+    } else if (node.nodeType === "design" || node.nodeType === "test_plan" || node.nodeType === "develop") {
+      if (node.status !== "blocked" || todo.candidateId !== null) return false;
+    } else {
+      return false;
+    }
+  }
+  if (todo.attemptId !== null) {
+    const attempt = store.getAttempt(todo.attemptId);
+    if (
+      !attempt ||
+      attempt.taskId !== task.taskId ||
+      attempt.nodeId !== todo.nodeId ||
+      attempt.requirementVersion !== todo.requirementVersion ||
+      attempt.exitConfirmed !== true ||
+      attempt.leaseStatus !== "released" ||
+      attempt.childPid !== null
+    ) {
+      return false;
+    }
+    if (todo.sourceRole !== null && attempt.role !== todo.sourceRole) return false;
+    if (node !== null) {
+      if (attempt.role !== node.role || attempt.round !== node.round || attempt.attemptNo !== node.latestAttemptNo) {
+        return false;
+      }
+      if (node.nodeType === "review" && (attempt.status !== "completed" || !attempt.artifactSealed)) return false;
+      const legacyDesignPause = legacy && node.nodeType === "design" &&
+        attempt.failureCode === "requirement_ambiguous" && todo.options.every(option => option.requirementChange) &&
+        !store.listEvidences(task.taskId).some(ev => ev.attemptId === attempt.attemptId);
+      if (node.nodeType !== "review" && (attempt.status !== "blocked" ||
+          (!attempt.artifactSealed && !legacyDesignPause))) return false;
+    }
+  }
+  const allEvidences = store.listEvidences(task.taskId);
+  const evidenceById = new Map(allEvidences.map((ev) => [ev.evidenceId, ev]));
+  const evidenceByPath = new Map(allEvidences.map((ev) => [ev.filePath, ev]));
+  for (const ref of todo.evidenceRefs) {
+    if (node?.nodeType === "develop") {
+      const refEv = evidenceById.get(ref) ?? evidenceByPath.get(ref);
+      if (
+        refEv?.evidenceType === "test_plan" ||
+        refEv?.evidenceType === "independent_cases" ||
+        /test-plan|independent-cases/i.test(ref)
+      ) {
+        return false;
+      }
+    }
+    if (ref.startsWith("ev-") || evidenceById.has(ref) || evidenceByPath.has(ref)) {
+      const refEv = evidenceById.get(ref) ?? evidenceByPath.get(ref);
+      if (refEv === undefined || !refEv.valid || refEv.requirementVersion !== todo.requirementVersion) {
+        return false;
+      }
+      if (!checkEvidenceDiskIntegrity(evidenceBaseDir, refEv).valid) return false;
+    }
+  }
+  if (node !== null && (node.nodeType === "test_plan" || node.nodeType === "develop" || node.nodeType === "review")) {
+    const designEv = allEvidences
+      .filter((ev) => ev.valid && ev.evidenceType === "design_report" && ev.requirementVersion === todo.requirementVersion)
+      .at(-1);
+    if (designEv === undefined || !checkEvidenceDiskIntegrity(evidenceBaseDir, designEv).valid) return false;
+  }
+  if (todo.candidateId !== null) {
+    const candidate = store.getCandidate(todo.candidateId);
+    // A rejected candidate can only be cited to start a new requirement, never re-approved.
+    const manualUpgrade = node === null && todo.attemptId === null && todo.sourceRole === null &&
+      todo.stageType === null && todo.round === null && todo.options.every(option => option.requirementChange);
+    if (
+      !candidate ||
+      candidate.taskId !== task.taskId ||
+      candidate.requirementVersion !== todo.requirementVersion ||
+      (candidate.status !== "sealed" && !(manualUpgrade && candidate.status === "rejected"))
+    ) {
+      return false;
+    }
+    if (node !== null && node.candidateDigest !== null && candidate.candidateDigest !== node.candidateDigest) {
+      return false;
+    }
+    const diffEv = allEvidences.find(
+      (ev) =>
+        ev.valid &&
+        ev.evidenceType === "candidate_diff" &&
+        ev.candidateId === candidate.candidateId &&
+        ev.candidateDigest === candidate.candidateDigest &&
+        ev.attemptId === candidate.attemptId &&
+        ev.requirementVersion === todo.requirementVersion &&
+        ev.filePath === candidate.diffPath &&
+        ev.contentSha256 === candidate.diffSha256,
+    );
+    const devEv = allEvidences.find(
+      (ev) =>
+        ev.valid &&
+        ev.evidenceType === "developer_report" &&
+        ev.candidateId === candidate.candidateId &&
+        ev.candidateDigest === candidate.candidateDigest &&
+        ev.attemptId === candidate.attemptId &&
+        ev.requirementVersion === todo.requirementVersion &&
+        ev.filePath === candidate.reportPath,
+    );
+    if (
+      diffEv === undefined ||
+      devEv === undefined ||
+      !checkEvidenceDiskIntegrity(evidenceBaseDir, diffEv).valid ||
+      !checkEvidenceDiskIntegrity(evidenceBaseDir, devEv).valid
+    ) {
+      return false;
+    }
+    const detail = workflow.getBaseOrchestrator().getTaskDetail(task.taskId);
+    if (!detail || diffEv.nodeId !== candidate.nodeId) return false;
+    const ctx = createEvidenceValidationContext(task, detail, workflow);
+    if (!validateRegisteredEvidence(ctx, devEv).valid) return false;
+    if (node !== null && node.nodeType === "review") {
+      if (node.verificationPlanVersion === null || node.round !== candidate.round) return false;
+      const planVersion = node.verificationPlanVersion;
+      const planRevisions = store
+        .listV02CPlanRevisions(task.taskId)
+        .filter((rev) => rev.requirementVersion === todo.requirementVersion);
+      const latestPlan = planRevisions.at(-1);
+      if (latestPlan?.verificationPlanVersion !== planVersion) return false;
+      const planEv = allEvidences.find(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "test_plan" &&
+          ev.requirementVersion === todo.requirementVersion &&
+          ev.verificationPlanVersion === planVersion &&
+          ev.evidenceId === latestPlan.planEvidenceId,
+      );
+      const casesEv = allEvidences.find(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "independent_cases" &&
+          ev.requirementVersion === todo.requirementVersion &&
+          ev.verificationPlanVersion === planVersion,
+      );
+      if (
+        planEv === undefined ||
+        casesEv === undefined ||
+        !checkEvidenceDiskIntegrity(evidenceBaseDir, planEv).valid ||
+        !checkEvidenceDiskIntegrity(evidenceBaseDir, casesEv).valid
+      ) {
+        return false;
+      }
+      const parsedPlan = readJsonRecordSync(evidenceBaseDir, planEv.filePath);
+      if (
+        !parsedPlan.ok ||
+        parsedPlan.record["verificationPlanVersion"] !== planVersion ||
+        parsedPlan.record["casesSha256"] !== casesEv.contentSha256
+      ) {
+        return false;
+      }
+      const verifyMatch = findCompletedVerifyForReview(store, store.listNodes(task.taskId), allEvidences, evidenceBaseDir, {
+        taskId: task.taskId,
+        requirementVersion: todo.requirementVersion,
+        candidateId: candidate.candidateId,
+        candidateDigest: candidate.candidateDigest,
+        verificationPlanVersion: planVersion,
+      });
+      if (verifyMatch === null) return false;
+      const deps = store.listDependenciesForNode(node.nodeId);
+      const hasVerifyDep = deps.some(
+        (dep) =>
+          dep.dependencyType === "verification" &&
+          dep.dependsOnNodeId === verifyMatch.verifyNode.nodeId &&
+          dep.requiredStatus === "completed",
+      );
+      if (!hasVerifyDep) return false;
+      const reviewEv = allEvidences.find(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "review_report" &&
+          ev.nodeId === node.nodeId &&
+          ev.attemptId === todo.attemptId &&
+          ev.candidateId === candidate.candidateId &&
+          ev.candidateDigest === candidate.candidateDigest &&
+          ev.requirementVersion === todo.requirementVersion &&
+          ev.verificationPlanVersion === planVersion,
+      );
+      if (reviewEv === undefined || !validateRegisteredEvidence(ctx, reviewEv).valid) return false;
+    }
+  }
+  return true;
+}
+
+function validWaitingState(
+  workflow: V02COrchestrator,
   task: TaskRecord,
   lease: WorkspaceLeaseRecord | null,
   events: readonly OrchestrationEventRecord[],
   now: number,
 ): boolean {
+  const { store } = workflow;
   if (!lease || lease.taskId !== task.taskId || lease.status !== "waiting_decision" ||
       lease.attemptId !== null || lease.nodeId !== null || lease.childPid !== null) return false;
   const decisions = store.listV02CDecisions(task.taskId);
@@ -104,29 +507,487 @@ function validWaitingState(
   if (!todo || !validDecisionDeadline(todo) || request.requirementVersion !== todo.requirementVersion ||
       request.payload["decisionId"] !== todo.decisionId || request.payload["issueKey"] !== todo.issueKey ||
       request.attemptId !== todo.attemptId || request.nodeId !== todo.nodeId || request.candidateId !== todo.candidateId) return false;
+  const requests = events.filter(e => e.eventType === "decision_requested" && e.processingResult === "applied" &&
+    e.payload["decisionId"] === todo.decisionId);
+  if (requests.length !== 1) return false;
   const expires = Date.parse(todo.expiresAt);
-  if (expires <= now) return true; // Preserve the normal expired-decision response.
+  if (expires <= now) {
+    // A displayed expiration cannot authorize a transition.
+    return validDecisionSource(workflow, task, todo, legacyRequest(todo, request));
+  }
+  if (!validDecisionBindings(workflow, task, todo, request)) return false;
   const policy = store.getV02CTaskPolicy(task.taskId);
   return todo.status === "pending" && policy !== null && expires === Date.parse(todo.createdAt) + policy.decisionTtlMs &&
-    request.payload["requestDigest"] === decisionRequestDigest(todo) &&
     !events.some(e => e.seq > request.seq && e.processingResult === "applied" &&
       e.payload["decisionId"] === todo.decisionId &&
       (e.eventType === "decision_expired" || e.eventType === "decision_resolved"));
 }
 
+export interface AuthorizedDecisionContinuation {
+  readonly decision: V02CDecisionRecord;
+  readonly requestEvent: OrchestrationEventRecord;
+  readonly resolvedEvent: OrchestrationEventRecord;
+  readonly continuationNodeId: string;
+  readonly continuationAttemptNo: number;
+  readonly sourceNode: ExecutionNodeRecord;
+  readonly sourceAttempt: ExecutionAttemptRecord;
+}
+
+export interface ResolvedDecisionAuditResult {
+  readonly ok: boolean;
+  readonly blockers: readonly string[];
+  readonly continuationsByTarget: ReadonlyMap<string, AuthorizedDecisionContinuation>;
+  readonly continuationsByDecisionId: ReadonlyMap<string, AuthorizedDecisionContinuation>;
+}
+
+export function continuationTargetKey(nodeId: string, attemptNo: number): string {
+  return `${nodeId}#${String(attemptNo)}`;
+}
+
+function matchesDispatch(node: ExecutionNodeRecord, event: OrchestrationEventRecord): boolean {
+  const role = node.nodeType === "verify" ? "verifier" : expectedSourceRoleForStage(node.nodeType);
+  // Development produces a candidate on completion. Only verify/review receive one at dispatch.
+  const hasCandidateInput = node.nodeType === "verify" || node.nodeType === "review";
+  return event.eventType === (node.nodeType === "design" ? "node_created" : "node_dispatched") &&
+    event.taskId === node.taskId && event.nodeId === node.nodeId && event.round === node.round &&
+    event.requirementVersion === node.requirementVersion && event.payload["nodeType"] === node.nodeType &&
+    node.role === role && event.payload["role"] === role && event.payload["nodeKey"] === node.nodeKey &&
+    node.dispatchDedupKey === node.nodeKey && event.payload["inputVersion"] === node.inputVersion &&
+    event.candidateId === (hasCandidateInput ? node.candidateId : null) &&
+    event.payload["candidateDigest"] === (hasCandidateInput ? node.candidateDigest : null) &&
+    event.payload["verificationPlanVersion"] === node.verificationPlanVersion;
+}
+
+function hasDecisionDependencies(
+  store: V02COrchestrator["store"],
+  node: ExecutionNodeRecord,
+  nodes: ReadonlyMap<string, ExecutionNodeRecord>,
+): boolean {
+  if (node.nodeType === "design") return true;
+  const dependencies = store.listDependenciesForNode(node.nodeId);
+  const requires = (type: "requirement" | "verification" | "candidate" | "test_plan", upstream: NodeType) =>
+    dependencies.some(dep => {
+      const parent = nodes.get(dep.dependsOnNodeId);
+      if (dep.dependencyType !== type || dep.requiredStatus !== "completed" ||
+          parent?.nodeType !== upstream || parent.taskId !== node.taskId ||
+          parent.requirementVersion !== node.requirementVersion || parent.status !== "completed") return false;
+      if (type === "requirement" || type === "test_plan") return true;
+      return parent.candidateId === node.candidateId && parent.candidateDigest === node.candidateDigest &&
+        parent.round === node.round && (type !== "verification" || parent.verificationPlanVersion === node.verificationPlanVersion);
+    });
+  if (node.nodeType === "review") return requires("verification", "verify");
+  if (node.nodeType === "verify") return requires("candidate", "develop") && requires("test_plan", "test_plan");
+  return requires("requirement", "design");
+}
+
+function validResolutionTime(
+  decision: V02CDecisionRecord, resolution: OrchestrationEventRecord, ttl: number | undefined,
+): boolean {
+  const { createdAt, resolvedAt, expiresAt } = decision;
+  if (!resolvedAt || !validLeaseTime(createdAt) || !validLeaseTime(resolvedAt) ||
+      !validLeaseTime(expiresAt) || !validLeaseTime(resolution.createdAt) || ttl === undefined) return false;
+  const effectiveAt = resolution.payload["effectiveAt"];
+  // Older writers timestamped event persistence separately from the decision.
+  return Date.parse(expiresAt) === Date.parse(createdAt) + ttl && createdAt <= resolvedAt &&
+    resolvedAt <= resolution.createdAt && resolution.createdAt < expiresAt &&
+    (effectiveAt === undefined || (effectiveAt === resolvedAt && resolvedAt === resolution.createdAt));
+}
+
+export function auditResolvedDecisions(params: {
+  readonly store: V02COrchestrator["store"];
+  readonly task: TaskRecord;
+  readonly allNodes: readonly ExecutionNodeRecord[];
+  readonly attempts: readonly ExecutionAttemptRecord[];
+  readonly decisions: readonly V02CDecisionRecord[];
+  readonly events: readonly OrchestrationEventRecord[];
+  readonly starts: ReadonlyMap<string | null, OrchestrationEventRecord>;
+  readonly finished: ReadonlyMap<string | null, OrchestrationEventRecord>;
+}): ResolvedDecisionAuditResult {
+  const { store, task, allNodes, attempts, decisions, events, starts, finished } = params;
+  const blockers: string[] = [];
+  const continuationsByTarget = new Map<string, AuthorizedDecisionContinuation>();
+  const continuationsByDecisionId = new Map<string, AuthorizedDecisionContinuation>();
+  const nodeById = new Map(allNodes.map((n) => [n.nodeId, n]));
+  const attemptById = new Map(attempts.map((a) => [a.attemptId, a]));
+  const appliedEvents = events.filter((e) => e.processingResult === "applied");
+
+  const dispatches = new Map<string, OrchestrationEventRecord>();
+  for (const event of appliedEvents) {
+    if (event.eventType !== "node_dispatched" && event.eventType !== "node_created") continue;
+    if (!event.nodeId || !nodeById.has(event.nodeId) || dispatches.has(event.nodeId)) {
+      blockers.push(`Unbound or duplicate node dispatch at event ${event.seq}.`);
+      continue;
+    }
+    dispatches.set(event.nodeId, event);
+  }
+  for (const node of allNodes) {
+    const dispatch = dispatches.get(node.nodeId);
+    if (!dispatch || !matchesDispatch(node, dispatch) ||
+        (node.requirementVersion === task.currentRequirementVersion && !hasDecisionDependencies(store, node, nodeById))) {
+      blockers.push(`Node ${node.nodeId} disagrees with its role, dispatch or required dependencies.`);
+    }
+  }
+  for (const start of starts.values()) {
+    const dispatch = start.nodeId && dispatches.get(start.nodeId);
+    if (!dispatch || dispatch.seq >= start.seq || start.payload["role"] !== dispatch.payload["role"] ||
+        start.payload["nodeKey"] !== dispatch.payload["nodeKey"]) {
+      blockers.push(`Attempt start ${start.seq} does not match its dispatch.`);
+    }
+  }
+
+  // Audit both directions. A removed/cancelled row must not turn an applied
+  // decision into an ordinary requirement upgrade with no human authorization.
+  const byId = new Map(decisions.map(d => [d.decisionId, d]));
+  const resolved = new Map(decisions.filter(d => d.status === "resolved").map(d => [d.decisionId, d]));
+  const upgradeEvents = new Map<string, OrchestrationEventRecord>();
+  for (const event of appliedEvents) {
+    const id = event.payload["decisionId"];
+    if (event.eventType === "decision_requested") {
+      const decision = typeof id === "string" ? byId.get(id) : undefined;
+      if (!decision || !matchesDecisionEvent(event, decision) ||
+          (decision.status === "pending" && decision.requirementVersion !== task.currentRequirementVersion) ||
+          (decision.status === "cancelled" && task.status !== "cancelled" && task.status !== "cancelling") ||
+          (decision.status === "expired" && !appliedEvents.some(e => e.eventType === "decision_expired" &&
+            e.seq > event.seq && matchesDecisionEvent(e, decision)))) {
+        blockers.push(`Decision request ${event.seq} lacks a consistent decision record or outcome.`);
+      }
+      continue;
+    }
+    const sourceId = event.payload["sourceDecisionId"];
+    if (event.eventType === "requirement_superseded" && sourceId !== undefined) {
+      const source = typeof sourceId === "string" ? resolved.get(sourceId) : undefined;
+      if (!source || source.requirementVersion + 1 !== event.requirementVersion ||
+          source.resultingRequirementVersion !== event.requirementVersion) {
+        blockers.push(`Requirement upgrade ${event.seq} lacks its originating decision.`);
+      }
+    }
+    const upgrade = event.eventType === "requirement_superseded" &&
+      (id !== undefined || event.businessDedupKey?.startsWith("v02c:decision-requirement-change:"));
+    if (event.eventType !== "decision_resolved" && !upgrade) continue;
+    const decision = typeof id === "string" ? resolved.get(id) : undefined;
+    if (!decision || !matchesDecisionEvent(event, decision)) {
+      blockers.push(`Applied ${event.eventType} event ${event.seq} lacks a matching resolved decision.`);
+    } else if (upgrade) {
+      if (upgradeEvents.has(decision.decisionId)) blockers.push(`Duplicate upgrade for ${decision.decisionId}.`);
+      upgradeEvents.set(decision.decisionId, event);
+    }
+  }
+
+  const ttl = resolved.size ? store.getV02CTaskPolicy(task.taskId)?.decisionTtlMs : undefined;
+  for (const decision of resolved.values()) {
+    if (decision.taskId !== task.taskId) {
+      blockers.push(`Resolved decision ${decision.decisionId} belongs to a different task.`);
+      continue;
+    }
+    const reqEvents = appliedEvents.filter(
+      (e) => e.eventType === "decision_requested" && e.payload["decisionId"] === decision.decisionId,
+    );
+    const resEvents = appliedEvents.filter(
+      (e) => e.eventType === "decision_resolved" && e.payload["decisionId"] === decision.decisionId,
+    );
+    if (reqEvents.length !== 1 || resEvents.length !== 1) {
+      blockers.push(`Resolved decision ${decision.decisionId} is missing its unique request/resolution audit events.`);
+      continue;
+    }
+    const reqEv = reqEvents[0]!;
+    const resEv = resEvents[0]!;
+    if (resEv.seq <= reqEv.seq || !validResolutionTime(decision, resEv, ttl)) {
+      blockers.push(`Resolved decision ${decision.decisionId} has out-of-order audit events.`);
+      continue;
+    }
+    if (
+      appliedEvents.some(
+        (e) =>
+          e.seq > reqEv.seq &&
+          e.eventType === "decision_expired" &&
+          e.payload["decisionId"] === decision.decisionId,
+      )
+    ) {
+      blockers.push(`Resolved decision ${decision.decisionId} conflicts with an applied decision_expired event.`);
+      continue;
+    }
+    const expectedDigest = decisionRequestDigest(decision);
+    const oldRequest = legacyRequest(decision, reqEv);
+    const oldResolution = oldRequest && decision.userNote === null &&
+      ["requestDigest", "sourceRole", "stageType", "round", "userNote", "requirementVersion",
+        "requirementUpgraded", "continuationNodeId", "continuationAttemptNo"]
+        .every(key => !Object.hasOwn(resEv.payload, key));
+    if (
+      !validRequestEvent(decision, reqEv) || resEv.payload["status"] !== "resolved" ||
+      resEv.payload["issueKey"] !== decision.issueKey ||
+      (!oldResolution && (!matchesRoleMetadata(resEv, decision) || resEv.payload["requestDigest"] !== expectedDigest))
+    ) {
+      blockers.push(`Resolved decision ${decision.decisionId} failed requestDigest or metadata integrity verification.`);
+      continue;
+    }
+    if (decision.chosenOption === null) {
+      blockers.push(`Resolved decision ${decision.decisionId} has no chosenOption.`);
+      continue;
+    }
+    const chosenOpt = decision.options.find((o) => o.option === decision.chosenOption);
+    if (
+      chosenOpt === undefined ||
+      decision.finalDecisionSummary !== redactText(`${chosenOpt.label} — ${chosenOpt.impact}`) ||
+      resEv.payload["changeReason"] !== (chosenOpt.requirementChange?.reason ?? null) ||
+      resEv.payload["option"] !== decision.chosenOption ||
+      resEv.payload["chosenOption"] !== decision.chosenOption
+    ) {
+      blockers.push(`Resolved decision ${decision.decisionId} chosenOption does not match its offered options or audit event.`);
+      continue;
+    }
+    const noteCheck = normalizeDecisionNote(decision.userNote);
+    if (!noteCheck.ok || noteCheck.value !== decision.userNote || (!oldResolution && resEv.payload["userNote"] !== decision.userNote)) {
+      blockers.push(`Resolved decision ${decision.decisionId} supplementary note failed validation or disagrees with audit event.`);
+      continue;
+    }
+    const upgraded = chosenOpt.requirementChange !== undefined;
+    if (
+      resEv.payload["resultingRequirementVersion"] !== decision.resultingRequirementVersion ||
+      upgraded !== upgradeEvents.has(decision.decisionId) ||
+      (oldResolution ? !upgraded : (resEv.payload["requirementVersion"] !== decision.requirementVersion ||
+        resEv.payload["requirementUpgraded"] !== upgraded))
+    ) {
+      blockers.push(`Resolved decision ${decision.decisionId} version or upgrade flags disagree with audit event.`);
+      continue;
+    }
+    const rawContNodeId = resEv.payload["continuationNodeId"];
+    const rawContAttemptNo = resEv.payload["continuationAttemptNo"];
+    const change = chosenOpt.requirementChange;
+    if (change !== undefined) {
+      const previous = decision.requirementVersion;
+      const next = previous + 1;
+      const supersededEv = upgradeEvents.get(decision.decisionId);
+      const before = store.getRequirementVersion(task.taskId, previous);
+      const after = store.getRequirementVersion(task.taskId, next);
+      // R2 may have been frozen again by Designer. Check its original creation event.
+      const created = appliedEvents.find(e => e.eventType === "requirement_superseded" &&
+        e.requirementVersion === next && e.payload["previousVersion"] === previous &&
+        e.payload["newVersion"] === next && e.payload["decisionId"] === undefined);
+      if (
+        decision.resultingRequirementVersion !== next ||
+        (!oldResolution && (rawContNodeId !== null || rawContAttemptNo !== null)) ||
+        !supersededEv || !created || !(reqEv.seq < created.seq && created.seq < supersededEv.seq && supersededEv.seq < resEv.seq) ||
+        (created.payload["sourceDecisionId"] !== undefined && created.payload["sourceDecisionId"] !== decision.decisionId) ||
+        supersededEv.businessDedupKey !== `v02c:decision-requirement-change:${decision.decisionId}` ||
+        supersededEv.payload["chosenOption"] !== decision.chosenOption ||
+        supersededEv.payload["previousVersion"] !== previous || supersededEv.payload["newVersion"] !== next ||
+        before?.status !== "superseded" || after?.parentVersion !== previous ||
+        after.rawRequirement !== (before.rawRequirement.includes(`[人工裁决 ${decision.decisionId}]`)
+          ? before.rawRequirement : before.rawRequirement + change.rawRequirementSuffix) ||
+        created.payload["rawRequirementDigest"] !== computeBufferSha256(after.rawRequirement) ||
+        created.payload["requirementDigest"] !== computeRequirementDigest(change.frozenRequirementSummary, change.acceptanceCriteria)
+      ) {
+        blockers.push(`Upgraded decision ${decision.decisionId} has inconsistent requirement history or continuation binding.`);
+      }
+      continue;
+    }
+    if (decision.resultingRequirementVersion !== decision.requirementVersion) {
+      blockers.push(`Same-version decision ${decision.decisionId} has mismatched resultingRequirementVersion.`);
+      continue;
+    }
+    if (decision.nodeId === null) {
+      if (decision.stageType !== null || decision.attemptId !== null || rawContNodeId !== null || rawContAttemptNo !== null) {
+        blockers.push(`Decision ${decision.decisionId} is missing original node/attempt bindings.`);
+      }
+      continue;
+    }
+    if (
+      decision.attemptId === null ||
+      typeof rawContNodeId !== "string" ||
+      typeof rawContAttemptNo !== "number" ||
+      !Number.isSafeInteger(rawContAttemptNo) ||
+      rawContAttemptNo < 1
+    ) {
+      blockers.push(`Same-version decision ${decision.decisionId} is missing valid continuation node/attempt metadata.`);
+      continue;
+    }
+    const sourceNode = nodeById.get(decision.nodeId);
+    const sourceAttempt = attemptById.get(decision.attemptId);
+    const sourceEnd = finished.get(decision.attemptId);
+    if (
+      sourceNode === undefined ||
+      sourceAttempt === undefined ||
+      sourceEnd === undefined ||
+      sourceEnd.seq >= reqEv.seq ||
+      sourceNode.requirementVersion !== decision.requirementVersion ||
+      sourceAttempt.nodeId !== sourceNode.nodeId ||
+      sourceAttempt.requirementVersion !== decision.requirementVersion ||
+      sourceAttempt.exitConfirmed !== true ||
+      sourceAttempt.leaseStatus !== "released" ||
+      !sourceAttempt.artifactSealed
+    ) {
+      blockers.push(`Same-version decision ${decision.decisionId} source node/attempt or completion event is inconsistent.`);
+      continue;
+    }
+    let validTarget = false;
+    if (sourceNode.nodeType === "review") {
+      const contNode = nodeById.get(rawContNodeId);
+      const dispatchedEv = dispatches.get(rawContNodeId);
+      validTarget =
+        rawContAttemptNo === 1 &&
+        sourceNode.status === "completed" &&
+        sourceAttempt.status === "completed" &&
+        contNode !== undefined &&
+        contNode.nodeId !== sourceNode.nodeId &&
+        contNode.nodeType === "review" &&
+        contNode.round === sourceNode.round &&
+        contNode.requirementVersion === decision.requirementVersion &&
+        decision.candidateId !== null &&
+        contNode.candidateId === decision.candidateId &&
+        sourceNode.candidateId === decision.candidateId &&
+        contNode.candidateDigest === sourceNode.candidateDigest &&
+        contNode.verificationPlanVersion !== null &&
+        contNode.verificationPlanVersion === sourceNode.verificationPlanVersion &&
+        dispatchedEv !== undefined && dispatchedEv.seq > reqEv.seq && dispatchedEv.seq < resEv.seq;
+    } else if (
+      sourceNode.nodeType === "design" ||
+      sourceNode.nodeType === "test_plan" ||
+      sourceNode.nodeType === "develop"
+    ) {
+      validTarget =
+        rawContNodeId === sourceNode.nodeId &&
+        sourceAttempt.status === "blocked" &&
+        rawContAttemptNo === sourceAttempt.attemptNo + 1;
+    }
+    if (!validTarget) {
+      blockers.push(`Same-version decision ${decision.decisionId} continuation target ${rawContNodeId}#${String(rawContAttemptNo)} failed binding checks.`);
+      continue;
+    }
+    const targetKey = continuationTargetKey(rawContNodeId, rawContAttemptNo);
+    if (continuationsByTarget.has(targetKey)) {
+      blockers.push(`Duplicate continuation target ${targetKey} claimed by decision ${decision.decisionId}.`);
+      continue;
+    }
+    const matchingAttempts = attempts.filter(
+      (a) => a.nodeId === rawContNodeId && a.attemptNo === rawContAttemptNo,
+    );
+    if (matchingAttempts.length > 1) {
+      blockers.push(`Duplicate continuation attempts persisted for ${targetKey}.`);
+      continue;
+    }
+    if (matchingAttempts.length === 1) {
+      const contAttempt = matchingAttempts[0]!;
+      const contStart = starts.get(contAttempt.attemptId);
+      const expectedLogicalContinuation = contAttempt.executionMode === "mock";
+      if (
+        contStart === undefined ||
+        contStart.seq <= resEv.seq ||
+        contStart.payload["continuationDecisionId"] !== decision.decisionId ||
+        contStart.payload["decisionContinuation"] !== expectedLogicalContinuation
+      ) {
+        blockers.push(`Continuation attempt ${contAttempt.attemptId} does not match decision ${decision.decisionId} dispatch contract.`);
+        continue;
+      }
+    }
+    const entry: AuthorizedDecisionContinuation = {
+      decision,
+      requestEvent: reqEv,
+      resolvedEvent: resEv,
+      continuationNodeId: rawContNodeId,
+      continuationAttemptNo: rawContAttemptNo,
+      sourceNode,
+      sourceAttempt,
+    };
+    continuationsByTarget.set(targetKey, entry);
+    continuationsByDecisionId.set(decision.decisionId, entry);
+  }
+
+  // Reverse check: no attempt_started event may falsely claim decisionContinuation or continuationDecisionId.
+  for (const attempt of attempts) {
+    const startEv = starts.get(attempt.attemptId);
+    if (startEv === undefined) continue;
+    const claimedDecisionId = startEv.payload["continuationDecisionId"];
+    const claimedContinuation = startEv.payload["decisionContinuation"] === true;
+    if (claimedDecisionId !== undefined || claimedContinuation) {
+      const targetKey = continuationTargetKey(attempt.nodeId, attempt.attemptNo);
+      const entry = continuationsByTarget.get(targetKey);
+      if (
+        entry === undefined ||
+        claimedDecisionId !== entry.decision.decisionId ||
+        claimedContinuation !== (attempt.executionMode === "mock")
+      ) {
+        blockers.push(`Attempt ${attempt.attemptId} claims unauthorized or mismatched decision continuation metadata.`);
+      }
+    }
+  }
+
+  // Reverse check: a second review node for the same candidate & verification plan is only legal via a verified same-version review decision.
+  // Events are read in SQLite seq order. Wall time and random IDs cannot order siblings.
+  const previousReviews = new Map<string, ExecutionNodeRecord>();
+  for (const id of dispatches.keys()) {
+    const node = nodeById.get(id);
+    if (!node || node.nodeType !== "review") continue;
+    const key = JSON.stringify([node.requirementVersion, node.candidateId, node.verificationPlanVersion]);
+    const previous = previousReviews.get(key);
+    const continuation = continuationsByTarget.get(continuationTargetKey(id, 1));
+    if (continuation?.sourceNode.nodeId !== previous?.nodeId) {
+      blockers.push(`Review node ${id} lacks the expected predecessor or continuation decision.`);
+    }
+    previousReviews.set(key, node);
+  }
+
+  return {
+    ok: blockers.length === 0,
+    blockers,
+    continuationsByTarget,
+    continuationsByDecisionId,
+  };
+}
+
+export function findAuthorizedDecisionContinuation(
+  store: V02COrchestrator["store"],
+  task: TaskRecord,
+  node: ExecutionNodeRecord,
+  attemptNo: number,
+  allNodes: readonly ExecutionNodeRecord[],
+  attempts: readonly ExecutionAttemptRecord[],
+  decisions: readonly V02CDecisionRecord[],
+  events: readonly OrchestrationEventRecord[],
+): AuthorizedDecisionContinuation | null {
+  if (node.role === "verifier") return null;
+  const starts = new Map(
+    events
+      .filter((e) => e.processingResult === "applied" && (e.eventType === "attempt_started" || e.eventType === "safe_retry_scheduled"))
+      .map((e) => [e.attemptId, e]),
+  );
+  const finished = new Map(
+    events
+      .filter((e) => e.processingResult === "applied" && (e.eventType === "attempt_completed" || e.eventType === "attempt_failed"))
+      .map((e) => [e.attemptId, e]),
+  );
+  const audit = auditResolvedDecisions({ store, task, allNodes, attempts, decisions, events, starts, finished });
+  if (!audit.ok) return null;
+  return audit.continuationsByTarget.get(continuationTargetKey(node.nodeId, attemptNo)) ?? null;
+}
+
 function usageMatchesAttempts(
   usage: readonly V02CUsageLedgerEntry[],
   attempts: readonly ExecutionAttemptRecord[],
+  allNodes: readonly ExecutionNodeRecord[],
+  continuationsByTarget: ReadonlyMap<string, AuthorizedDecisionContinuation>,
   finished: ReadonlyMap<string | null, OrchestrationEventRecord>,
 ): boolean {
   const charges = new Map(usage.map(row => [row.attemptId, row]));
+  const nodeById = new Map(allNodes.map(n => [n.nodeId, n]));
+  const usedContinuationDecisions = new Set<string>();
   return usage.length === attempts.length && !attempts.some(attempt => {
     const row = charges.get(attempt.attemptId);
     const verifier = attempt.role === "verifier";
     const elapsed = finished.get(attempt.attemptId)?.payload["elapsedMs"];
+    const node = nodeById.get(attempt.nodeId);
+    let expectedUnits = 1;
+    // Only offline mock logical continuation waives a role_start unit.
+    // External CLI launches (fake_cli / real_cli) always spawn a real process and consume 1 unit.
+    if (!verifier && node !== undefined && attempt.executionMode === "mock") {
+      const continuation = continuationsByTarget.get(continuationTargetKey(node.nodeId, attempt.attemptNo));
+      if (continuation !== undefined && !usedContinuationDecisions.has(continuation.decision.decisionId)) {
+        usedContinuationDecisions.add(continuation.decision.decisionId);
+        expectedUnits = 0;
+      }
+    }
     return !row || row.quotaKey !== `attempt:${attempt.attemptId}` ||
       row.nodeId !== attempt.nodeId || row.role !== attempt.role || row.logicalRound !== attempt.round ||
-      row.units !== 1 || row.category !== (verifier ? "programmatic_verify" : "role_start") ||
+      row.units !== expectedUnits || row.category !== (verifier ? "programmatic_verify" : "role_start") ||
       row.safeRetry !== (verifier && attempt.attemptNo > 1) || row.startedAt !== attempt.startedAt ||
       row.finishedAt !== attempt.finishedAt || !Number.isSafeInteger(row.elapsedMs) || row.elapsedMs < 0 ||
       (typeof elapsed === "number" && row.elapsedMs !== Math.floor(elapsed));
@@ -164,12 +1025,16 @@ function requirementMatchesHistory(
 }
 
 function attemptsMatchHistory(
-  task: TaskRecord, attempts: readonly ExecutionAttemptRecord[], nodes: readonly ExecutionNodeRecord[],
+  task: TaskRecord,
+  attempts: readonly ExecutionAttemptRecord[],
+  nodes: readonly ExecutionNodeRecord[],
   starts: ReadonlyMap<string | null, OrchestrationEventRecord>,
   finished: ReadonlyMap<string | null, OrchestrationEventRecord>,
+  continuationsByTarget: ReadonlyMap<string, AuthorizedDecisionContinuation>,
 ): boolean {
   // Reconcile in both directions. A completed attempt cannot become a fresh
-  // ready node. Only a transient verifier failure permits another attempt.
+  // ready node. Only a transient verifier failure or a resolved same-version
+  // decision pause on design/test_plan/develop permits another attempt.
   const current = attempts.filter(a => a.requirementVersion === task.currentRequirementVersion);
   const nodeById = new Map(nodes.map(n => [n.nodeId, n]));
   const counts = new Map<string, number>();
@@ -192,8 +1057,17 @@ function attemptsMatchHistory(
         (!a.artifactSealed || a.exitConfirmed !== true)) return false;
     const retry = node.nodeType === "verify" && a.status === "failed" &&
       (a.failureCode === "verifier_error" || a.failureCode === "clean_replay_failed");
+    const nextCont = continuationsByTarget.get(continuationTargetKey(node.nodeId, a.attemptNo + 1));
+    const decisionUnlocked =
+      (node.nodeType === "design" || node.nodeType === "test_plan" || node.nodeType === "develop") &&
+      a.status === "blocked" &&
+      a.exitConfirmed === true &&
+      a.artifactSealed &&
+      nextCont !== undefined &&
+      nextCont.sourceAttempt.attemptId === a.attemptId &&
+      nextCont.resolvedEvent.seq > end.seq;
     if (a.attemptNo < node.latestAttemptNo || node.status === "ready") {
-      if (!retry) return false;
+      if (!retry && !decisionUnlocked) return false;
       continue;
     }
     const completed = a.status === "completed" ||
@@ -204,7 +1078,7 @@ function attemptsMatchHistory(
 }
 
 export function inspectWorkflowRecovery(
-  workflow: Pick<V02COrchestrator, "store" | "evidenceBaseDir" | "refreshDecisions" | "verifyCandidateAuthorization">,
+  workflow: V02COrchestrator,
   now: () => number,
   setTaskStatus: (taskId: string, target: TaskStatus, reason: string, failureCode: string | null) => TaskRecord,
   taskId: string,
@@ -250,19 +1124,45 @@ export function inspectWorkflowRecovery(
     (e.eventType === "attempt_started" || e.eventType === "safe_retry_scheduled")).map(e => [e.attemptId, e]));
   const finished = new Map(events.filter(e => e.processingResult === "applied" &&
     (e.eventType === "attempt_completed" || e.eventType === "attempt_failed")).map(e => [e.attemptId, e]));
+  const allNodes = workflow.store.listNodes(taskId);
+  const allDecisions = workflow.store.listV02CDecisions(taskId);
+  const resolvedAudit = auditResolvedDecisions({
+    store: workflow.store,
+    task,
+    allNodes,
+    attempts,
+    decisions: allDecisions,
+    events,
+    starts,
+    finished,
+  });
+  if (!resolvedAudit.ok) {
+    blockers.push(...resolvedAudit.blockers);
+    failureCodes.push("decision_state_invalid");
+  }
+  // A queued continuation still depends on the original sealed candidate. Recheck
+  // before reserving usage, but do not demand a sealed candidate after review ends.
+  for (const entry of resolvedAudit.continuationsByTarget.values()) {
+    if (entry.sourceNode.nodeType !== "review" || entry.decision.requirementVersion !== task.currentRequirementVersion) continue;
+    const target = allNodes.find(n => n.nodeId === entry.continuationNodeId);
+    if (target?.status === "ready" && !validDecisionBindings(workflow, task, entry.decision, entry.requestEvent)) {
+      blockers.push("Reviewer continuation no longer matches its candidate, plan or sealed evidence.");
+      failureCodes.push("decision_state_invalid");
+    }
+  }
   const usage = workflow.store.listV02CUsage(taskId);
-  if (!usageMatchesAttempts(usage, attempts, finished)) {
+  if (!usageMatchesAttempts(usage, attempts, allNodes, resolvedAudit.continuationsByTarget, finished)) {
     blockers.push("Usage ledger disagrees with persisted attempts or their completion events.");
     failureCodes.push("budget_ledger_mismatch");
   }
 
-  const nodes = workflow.store.listNodes(taskId).filter(n => n.requirementVersion === task.currentRequirementVersion);
+  const nodes = allNodes.filter(n => n.requirementVersion === task.currentRequirementVersion);
   if (!requirementMatchesHistory(workflow.store, task, events)) {
     blockers.push("Requirement does not match its original or frozen record.");
     failureCodes.push("requirement_snapshot_mismatch");
   }
 
-  if (!attemptsMatchHistory(task, attempts, nodes, starts, finished)) {
+  if (!attemptsMatchHistory(task, attempts, nodes, starts, finished, resolvedAudit.continuationsByTarget)) {
     blockers.push("Node, attempt and committed execution events disagree.");
     failureCodes.push("execution_history_mismatch");
   }
@@ -280,7 +1180,7 @@ export function inspectWorkflowRecovery(
     }
   }
   const waiting = task.status === "waiting_decision";
-  if (waiting && !validWaitingState(workflow.store, task, lease, events, now())) {
+  if (waiting && !validWaitingState(workflow, task, lease, events, now())) {
     blockers.push("Waiting decision, deadline or workspace reservation is missing or inconsistent.");
     failureCodes.push("decision_state_invalid");
   }

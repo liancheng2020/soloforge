@@ -37,7 +37,7 @@ import type {
   V02BVerificationCaseResult,
 } from "./v02bVerifier.js";
 import { V02COrchestrator } from "./v02cOrchestrator.js";
-import { inspectV02CHardChecks } from "./v02cPolicies.js";
+import { inspectV02CHardChecks, sortEvidenceByExecutionOrder } from "./v02cPolicies.js";
 import type {
   V02CDecisionRecord,
   V02CDisagreementRecord,
@@ -827,14 +827,15 @@ export class WorkbenchReviewService {
       }
 
       // 3. Verifications for this candidate via unified validator
-      const candidateVerEvs = detail.evidences
-        .filter(
+      const candidateVerEvs = sortEvidenceByExecutionOrder(
+        this.stateStore,
+        detail.evidences.filter(
           (ev) =>
             ev.evidenceType === "verification_report" &&
             ev.candidateId === candidate.candidateId &&
             ev.requirementVersion === candidate.requirementVersion,
-        )
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.evidenceId.localeCompare(b.evidenceId));
+        ),
+      );
 
       const verifications: ReviewVerificationRun[] = [];
       for (const verEv of candidateVerEvs) {
@@ -957,14 +958,15 @@ export class WorkbenchReviewService {
       }
 
       // 5. Reviews for this candidate via unified validator
-      const candidateReviewEvs = detail.evidences
-        .filter(
+      const candidateReviewEvs = sortEvidenceByExecutionOrder(
+        this.stateStore,
+        detail.evidences.filter(
           (ev) =>
             ev.evidenceType === "review_report" &&
             ev.candidateId === candidate.candidateId &&
             ev.requirementVersion === candidate.requirementVersion,
-        )
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.evidenceId.localeCompare(b.evidenceId));
+        ),
+      );
       const reviews: ReviewReviewerRun[] = [];
       let latestValidCurrentReviewRaw: Readonly<Record<string, unknown>> | null = null;
 

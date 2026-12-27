@@ -46,6 +46,7 @@ import {
   inspectV02CHardChecks,
   isConsecutiveNoProgress,
   limitsFromPolicy,
+  parseStoredRoleLaunchLimits,
   sortEvidenceByExecutionOrder,
   summarizeV02CUsage,
 } from "./v02cPolicies.js";
@@ -66,10 +67,12 @@ import type {
 } from "./v02cTypes.js";
 import { isRecord, type BillingMode, type NumberedAcceptanceCriterion, type UsageDataSource } from "./types.js";
 import { resolveLatestTesterPlan, validateTesterPlanPair } from "./workbenchEvidenceValidator.js";
-import { readJsonRecordSync, evidenceDiskOk } from "./orchestration/v02cEvidence.js";
-import { ownsAttemptLease, ownsWorkspaceLease } from "./orchestration/taskPrimitives.js";
-import { decisionRequestDigest, inspectWorkflowRecovery, repositoryWriterConflict, validDecisionDeadline } from "./orchestration/v02cRecovery.js";
+import { readJsonRecordSync, evidenceDiskOk, checkEvidenceDiskIntegrity } from "./orchestration/v02cEvidence.js";
+import { computeBufferSha256, ownsAttemptLease, ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
+import { decisionRequestDigest, expectedSourceRoleForStage, findAuthorizedDecisionContinuation, findCompletedVerifyForReview, inspectWorkflowRecovery, MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote, repositoryWriterConflict, validDecisionBindings, validDecisionSource, validDecisionDeadline } from "./orchestration/v02cRecovery.js";
 import { authorizeCurrentCandidate, persistedIndependenceFacts } from "./orchestration/v02cAuthorization.js";
+
+export { MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote };
 
 export interface V02CCreateTaskInput {
   readonly taskId: string;
@@ -108,20 +111,7 @@ export type V02CStartAttemptResult =
       readonly quotaDenied: boolean;
     };
 
-type StoredRoleLaunchLimits = Readonly<Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>>>;
-
-function parseStoredRoleLaunchLimits(value: unknown): StoredRoleLaunchLimits | null {
-  if (!isRecord(value)) return null;
-  const result: Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>> = {};
-  for (const role of ["designer", "tester", "developer", "reviewer"] as const) {
-    const item = value[role];
-    if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1 || item > 4) return null;
-    result[role] = item;
-  }
-  return result;
-}
-
-function storedRoleLaunchLimits(task: TaskRecord | null): StoredRoleLaunchLimits | undefined {
+function storedRoleLaunchLimits(task: TaskRecord | null) {
   if (task === null) return undefined;
   const rawV02c = task.configSnapshot["v02c"];
   const fromV02c = isRecord(rawV02c) ? parseStoredRoleLaunchLimits(rawV02c["roleMaxLaunches"]) : null;
@@ -182,14 +172,17 @@ export interface V02CFinishAttemptResult {
   readonly evidences: readonly EvidenceRecord[];
 }
 
+export type V02CDecisionPauseAction =
+  | { readonly kind: "waiting_decision"; readonly decision: V02CDecisionRecord }
+  | { readonly kind: "stopped"; readonly failureCode: string; readonly reason: string };
+
 export type V02CWorkflowAction =
   | { readonly kind: "dispatch_review"; readonly node: ExecutionNodeRecord }
   | { readonly kind: "dispatch_rework"; readonly node: ExecutionNodeRecord }
   | { readonly kind: "dispatch_supplement"; readonly node: ExecutionNodeRecord }
   | { readonly kind: "retry_verify"; readonly node: ExecutionNodeRecord }
-  | { readonly kind: "waiting_decision"; readonly decision: V02CDecisionRecord }
   | { readonly kind: "approved"; readonly candidate: CandidateRecord }
-  | { readonly kind: "stopped"; readonly failureCode: string; readonly reason: string }; 
+  | V02CDecisionPauseAction;
 
 export interface V02CDesignCommitInput {
   readonly node: ExecutionNodeRecord;
@@ -241,6 +234,25 @@ export interface V02CVerificationCommitInput {
   readonly diffText: string;
 }
 
+export interface V02CPauseAttemptForDecisionInput {
+  readonly node: ExecutionNodeRecord;
+  readonly attempt: ExecutionAttemptRecord;
+  readonly elapsedMs: number;
+  readonly exitConfirmed: boolean;
+  readonly issueKey: string;
+  readonly question: string;
+  readonly description: string;
+  readonly options: readonly V02CDecisionOption[];
+  readonly recommendedOption: string;
+  readonly evidenceRefs: readonly string[];
+  readonly failureCode?: string;
+  readonly errorSummary?: string;
+  readonly resultSummary?: string;
+  readonly criterionIds?: readonly string[];
+  readonly requiredEvidenceIds?: readonly string[];
+  readonly beforeCommitHook?: () => void;
+}
+
 export interface V02CReviewCommitInput {
   readonly node: ExecutionNodeRecord;
   readonly attempt: ExecutionAttemptRecord;
@@ -264,6 +276,7 @@ export interface V02CReviewCommitInput {
   };
   readonly requestedCriteriaIds?: readonly string[];
   readonly reviewSessionReason?: string;
+  readonly beforeDecisionPauseCommit?: () => void;
 }
 
 function makeId(prefix: string, nowMs: number): string {
@@ -338,6 +351,7 @@ export class V02COrchestrator {
         evidenceDir: input.evidenceDir,
       });
       const policy = this.store.upsertV02CTaskPolicy({
+        profileBinding: `v1:${computeBufferSha256(JSON.stringify(created.task.configSnapshot))}`,
         taskId: input.taskId,
         maxStageMs: input.limits.maxStageMs,
         maxTaskMs: input.limits.maxTaskMs,
@@ -409,12 +423,17 @@ export class V02COrchestrator {
       payload: {
         decisionId: decision.decisionId,
         issueKey: decision.issueKey,
+        sourceRole: decision.sourceRole,
+        stageType: decision.stageType,
+        round: decision.round,
         status: decision.status,
         chosenOption: decision.chosenOption,
+        userNote: decision.userNote,
         resultingRequirementVersion: decision.resultingRequirementVersion,
         ...payload,
       },
-      createdAt: this.nowIso(),
+      createdAt: eventType === "decision_requested" ? decision.createdAt
+        : eventType === "decision_resolved" && decision.resolvedAt !== null ? decision.resolvedAt : this.nowIso(),
     });
   }
 
@@ -430,13 +449,13 @@ export class V02COrchestrator {
           reason: `Decision request requires an existing four_role_v02c task: ${input.taskId}.`,
         };
       }
-      if (task.status === "cancelled" || task.status === "completed" || task.status === "failed") {
+      if (task.status !== "waiting_decision" && !canTransitionTask(task.status, "waiting_decision")) {
         return {
           ok: false,
           deduplicated: false,
           decision: null,
           failureCode: "invalid_state_transition",
-          reason: `Cannot request a decision for terminal task ${task.taskId} (${task.status}).`,
+          reason: `Cannot request a decision for task ${task.taskId} (${task.status}).`,
         };
       }
       const optionIds = new Set<string>();
@@ -461,31 +480,76 @@ export class V02COrchestrator {
           reason: `Recommended option ${input.recommendedOption} is not one of the offered options.`,
         };
       }
+      const linkedNode = input.nodeId !== undefined && input.nodeId !== null ? this.store.getNode(input.nodeId) : null;
+      const stageType = input.stageType !== undefined ? input.stageType : (linkedNode?.nodeType ?? null);
+      const derivedSourceRole = stageType !== null ? expectedSourceRoleForStage(stageType) : null;
+      const sourceRole = input.sourceRole !== undefined ? input.sourceRole : derivedSourceRole;
+      const round = input.round !== undefined ? input.round : (linkedNode?.round ?? null);
+      if ((stageType !== null && (derivedSourceRole === null || derivedSourceRole !== sourceRole)) ||
+          (stageType === null && sourceRole !== null) ||
+          (linkedNode !== null && (linkedNode.nodeType !== stageType || linkedNode.role !== sourceRole ||
+            linkedNode.round !== round || linkedNode.taskId !== task.taskId ||
+            linkedNode.requirementVersion !== task.currentRequirementVersion)) ||
+          (linkedNode === null && (input.nodeId != null || stageType !== null || round !== null || input.attemptId != null))) {
+        return {
+          ok: false,
+          deduplicated: false,
+          decision: null,
+          failureCode: "decision_invalid_option",
+          reason: `Decision source role ${sourceRole} does not match stage ${stageType}.`,
+        };
+      }
       const nowMs = this.nowMs();
       const nowIso = new Date(nowMs).toISOString();
-      const existing = this.store.getV02CPendingDecision(task.taskId, input.issueKey);
-      if (existing !== null) {
-        if (Date.parse(existing.expiresAt) > nowMs) {
-          return {
-            ok: true,
-            deduplicated: true,
-            decision: existing,
-            failureCode: null,
-            reason: `Issue ${input.issueKey} already has one active pending decision ${existing.decisionId}; no duplicate todo was created.`,
-          };
-        }
-        const expired = this.store.updateV02CDecision({
-          decisionId: existing.decisionId,
-          status: "expired",
-          statusReason: "Decision expired before reprocessing the same issue.",
-        });
-        this.appendDecisionEvent(task, "decision_expired", expired);
+      const targetRequirementVersion = input.requirementVersion ?? task.currentRequirementVersion;
+      const source = {
+        sourceRole, stageType, round, nodeId: input.nodeId ?? null, attemptId: input.attemptId ?? null,
+        requirementVersion: targetRequirementVersion, candidateId: input.candidateId ?? null,
+        options: input.options, recommendedOption: input.recommendedOption, evidenceRefs: input.evidenceRefs,
+      };
+      const decisions = this.store.listV02CDecisions(task.taskId);
+      const pending = decisions.filter(d => d.status === "pending");
+      const existing = pending.find(d => d.issueKey === input.issueKey);
+      if (targetRequirementVersion !== task.currentRequirementVersion || pending.length > 1 ||
+          (pending.length === 1 && !existing) ||
+          (existing && (existing.requirementVersion !== targetRequirementVersion ||
+            (input.nodeId != null && input.nodeId !== existing.nodeId) ||
+            (input.attemptId != null && input.attemptId !== existing.attemptId) ||
+            (input.candidateId != null && input.candidateId !== existing.candidateId)))) {
+        return { ok: false, deduplicated: false, decision: null, failureCode: "decision_conflict",
+          reason: "Decision request conflicts with the current requirement or pending issue." };
+      }
+      if (existing && Date.parse(existing.expiresAt) > nowMs) {
+        return {
+          ok: true,
+          deduplicated: true,
+          decision: existing,
+          failureCode: null,
+          reason: `Issue ${input.issueKey} already has one active pending decision ${existing.decisionId}; no duplicate todo was created.`,
+        };
+      }
+      if (!validDecisionSource(this, task, source)) {
+        return { ok: false, deduplicated: false, decision: null, failureCode: "decision_state_invalid",
+          reason: "Decision source, attempt, candidate or evidence is not valid for the current task." };
+      }
+      const priorResolved = decisions.find(item => item.status === "resolved" &&
+        item.issueKey === input.issueKey && item.requirementVersion === targetRequirementVersion);
+      if (priorResolved !== undefined) {
+        return {
+          ok: false,
+          deduplicated: false,
+          decision: null,
+          failureCode: "decision_issue_repeated",
+          reason: `Issue ${input.issueKey} was already resolved by decision ${priorResolved.decisionId} on requirement v${String(targetRequirementVersion)}; refusing duplicate todo.`,
+        };
       }
       const policy = this.getPolicy(task.taskId);
       // A manual decision requested after a stopped run also needs a durable reservation.
       this.assertWriter(task.taskId);
       const reservation = this.store.getWorkspaceLease(task.workspaceKey);
-      if (reservation && (reservation.taskId !== task.taskId || reservation.status === "blocked_unconfirmed_exit")) {
+      if (reservation && (reservation.taskId !== task.taskId || reservation.status === "blocked_unconfirmed_exit" ||
+          (reservation.status === "active" && (this.writerToken() !== reservation.leaseToken ||
+            reservation.attemptId !== source.attemptId || reservation.nodeId !== source.nodeId || reservation.childPid !== null)))) {
         return { ok: false, deduplicated: false, decision: null, failureCode: "writer_lease_busy", reason: "Cannot reserve this workspace." };
       }
       if (!reservation) {
@@ -494,20 +558,22 @@ export class V02COrchestrator {
           return { ok: false, deduplicated: false, decision: null, failureCode: acquired.failureCode, reason: acquired.reason };
         }
       }
+      if (existing) {
+        const expired = this.store.updateV02CDecision({
+          decisionId: existing.decisionId,
+          status: "expired",
+          statusReason: "Decision expired before reprocessing the same issue.",
+        });
+        this.appendDecisionEvent(task, "decision_expired", expired);
+      }
       const decisionId = makeId("decision", nowMs);
       const decision = this.store.insertV02CDecision({
         decisionId,
         taskId: task.taskId,
         issueKey: input.issueKey,
-        nodeId: input.nodeId ?? null,
-        attemptId: input.attemptId ?? null,
-        requirementVersion: input.requirementVersion ?? task.currentRequirementVersion,
-        candidateId: input.candidateId ?? null,
+        ...source,
         question: input.question,
         description: input.description,
-        options: input.options,
-        recommendedOption: input.recommendedOption,
-        evidenceRefs: input.evidenceRefs,
         createdAt: nowIso,
         expiresAt: new Date(nowMs + policy.decisionTtlMs).toISOString(),
       });
@@ -612,8 +678,19 @@ export class V02COrchestrator {
           resultingRequirementVersion: null,
         };
       };
+      const noteCheck = normalizeDecisionNote(input.note, text => this.store.sanitizeText(text));
+      if (!noteCheck.ok) {
+        return reject("decision_invalid_note", noteCheck.reason);
+      }
+      const normalizedNote = noteCheck.value;
       if (decision.status === "resolved") {
         if (decision.chosenOption === input.option) {
+          if (decision.userNote !== normalizedNote) {
+            return reject(
+              "decision_conflict",
+              `Decision ${decision.decisionId} was already resolved with a different supplementary note; refusing conflicting submission.`,
+            );
+          }
           if (task.status !== "running" || task.currentRequirementVersion !== decision.resultingRequirementVersion) {
             return reject(
               "decision_stale",
@@ -642,8 +719,8 @@ export class V02COrchestrator {
         return reject("decision_cancelled", `Decision ${decision.decisionId} was cancelled with its task.`);
       }
       const nowMs = this.nowMs();
-      if (!validDecisionDeadline(decision)) {
-        return reject("recovery_needs_inspection", "Decision deadline is invalid.");
+      if (!validDecisionDeadline(decision) || !validLeaseTime(decision.createdAt) || nowMs < Date.parse(decision.createdAt)) {
+        return reject("recovery_needs_inspection", "Decision time is invalid or precedes its request.");
       }
       if (Date.parse(decision.expiresAt) <= nowMs) {
         const expired = this.store.updateV02CDecision({
@@ -690,20 +767,41 @@ export class V02COrchestrator {
           recovery.summary,
         );
       }
+      const requestEvent = this.store
+        .listEvents(task.taskId)
+        .findLast(
+          (ev) =>
+            ev.eventType === "decision_requested" &&
+            ev.processingResult === "applied" &&
+            ev.payload["decisionId"] === decision.decisionId,
+        );
+      const expectedRequestDigest = decisionRequestDigest(decision);
+      if (
+        requestEvent === undefined ||
+        !validDecisionBindings(this, task, decision, requestEvent)
+      ) {
+        const anomalyReason = "Decision binding, candidate, verification plan, sealed evidence, or request digest is inconsistent.";
+        this.markNeedsInspection(task.taskId, anomalyReason, "decision_state_invalid");
+        return reject("recovery_needs_inspection", anomalyReason);
+      }
       const nowIso = new Date(nowMs).toISOString();
       let resultingRequirementVersion: number | null = task.currentRequirementVersion;
       let updatedTask = task;
+      let continuationNodeId: string | null = null;
+      let continuationAttemptNo: number | null = null;
       const change = option.requirementChange;
       if (change !== undefined) {
         const currentReq = this.store.getRequirementVersion(task.taskId, task.currentRequirementVersion);
         if (currentReq === null) {
-          return reject("evidence_missing", "Current requirement version is missing.");
+          this.markNeedsInspection(task.taskId, "Current requirement version is missing.", "evidence_missing");
+          return reject("recovery_needs_inspection", "Current requirement version is missing.");
         }
         const alreadySuffixed = currentReq.rawRequirement.includes(`[人工裁决 ${decision.decisionId}]`);
         const nextRaw = alreadySuffixed
           ? currentReq.rawRequirement
           : `${currentReq.rawRequirement}${change.rawRequirementSuffix}`;
         const created = this.base.createNewRequirementVersion({
+          sourceDecisionId: decision.decisionId,
           taskId: task.taskId,
           rawRequirement: nextRaw,
           frozenRequirementSummary: change.frozenRequirementSummary,
@@ -733,6 +831,50 @@ export class V02COrchestrator {
           createdAt: nowIso,
         });
       } else {
+        const linkedNode = decision.nodeId !== null ? this.store.getNode(decision.nodeId) : null;
+        const reviewCandidate =
+          linkedNode !== null && linkedNode.nodeType === "review" && decision.candidateId !== null
+            ? this.store.getCandidate(decision.candidateId)
+            : null;
+        const reviewPlanVersion = linkedNode?.verificationPlanVersion ?? null;
+        if (linkedNode !== null && linkedNode.nodeType === "review") {
+          const reviewVerifyMatch =
+            reviewCandidate !== null && reviewPlanVersion !== null
+              ? findCompletedVerifyForReview(
+                  this.store,
+                  this.store.listNodes(task.taskId),
+                  this.store.listEvidences(task.taskId),
+                  this.evidenceBaseDir,
+                  {
+                    taskId: task.taskId,
+                    requirementVersion: task.currentRequirementVersion,
+                    candidateId: reviewCandidate.candidateId,
+                    candidateDigest: reviewCandidate.candidateDigest,
+                    verificationPlanVersion: reviewPlanVersion,
+                  },
+                )
+              : null;
+          if (
+            reviewCandidate === null ||
+            reviewCandidate.status !== "sealed" ||
+            reviewPlanVersion === null ||
+            linkedNode.candidateDigest !== reviewCandidate.candidateDigest ||
+            reviewVerifyMatch === null
+          ) {
+            const anomalyReason =
+              "Review decision failed pre-continuation cross-verification of candidate digest/status, verification plan, or sealed verification evidence.";
+            this.markNeedsInspection(task.taskId, anomalyReason, "decision_state_invalid");
+            return reject("recovery_needs_inspection", anomalyReason);
+          }
+        } else if (
+          linkedNode !== null &&
+          (linkedNode.nodeType === "design" || linkedNode.nodeType === "test_plan" || linkedNode.nodeType === "develop") &&
+          linkedNode.status !== "blocked"
+        ) {
+          const anomalyReason = `Decision original node ${linkedNode.nodeId} is ${linkedNode.status}, expected blocked.`;
+          this.markNeedsInspection(task.taskId, anomalyReason, "decision_state_invalid");
+          return reject("recovery_needs_inspection", anomalyReason);
+        }
         if (!canTransitionTask(task.status, "running")) {
           return reject(
             "invalid_state_transition",
@@ -755,18 +897,53 @@ export class V02COrchestrator {
           payload: { from: task.status, to: "running", decisionId: decision.decisionId },
           createdAt: nowIso,
         });
+        if (linkedNode !== null) {
+          if (
+            (linkedNode.nodeType === "design" || linkedNode.nodeType === "test_plan" || linkedNode.nodeType === "develop") &&
+            linkedNode.status === "blocked"
+          ) {
+            this.store.updateNode({
+              nodeId: linkedNode.nodeId,
+              status: "ready",
+              activeAttemptId: null,
+              failureCode: null,
+              resultSummary: `Unlocked by decision ${decision.decisionId} (${option.option}); continuing unfinished ${linkedNode.nodeType} stage.`,
+              updatedAt: nowIso,
+            });
+            continuationNodeId = linkedNode.nodeId;
+            continuationAttemptNo = linkedNode.latestAttemptNo + 1;
+          } else if (linkedNode.nodeType === "review" && reviewCandidate !== null && reviewPlanVersion !== null) {
+            const nextReview = this.dispatchReview({
+              taskId: task.taskId,
+              requirementVersion: task.currentRequirementVersion,
+              candidate: reviewCandidate,
+              planVersion: reviewPlanVersion,
+            });
+            continuationNodeId = nextReview.nodeId;
+            continuationAttemptNo = nextReview.latestAttemptNo + 1;
+          }
+        }
       }
       const resolved = this.store.updateV02CDecision({
         decisionId: decision.decisionId,
         status: "resolved",
         resolvedAt: nowIso,
         chosenOption: option.option,
+        userNote: normalizedNote,
         finalDecisionSummary: `${option.label} — ${option.impact}`,
         resultingRequirementVersion,
         statusReason: "Locally adjudicated by human; no automatic approval outside the offered options.",
       });
       this.appendDecisionEvent(updatedTask, "decision_resolved", resolved, {
+        effectiveAt: nowIso,
+        requestDigest: expectedRequestDigest,
+        requirementVersion: resolved.requirementVersion,
+        resultingRequirementVersion,
         option: option.option,
+        userNote: normalizedNote,
+        requirementUpgraded: change !== undefined,
+        continuationNodeId,
+        continuationAttemptNo,
         changeReason: change?.reason ?? null,
       });
       return {
@@ -894,9 +1071,27 @@ export class V02COrchestrator {
         limitsFromPolicy(policy),
         roleMaxLaunches,
       );
+      const attemptNo = node.latestAttemptNo + 1;
       const category = node.role === "verifier" ? "programmatic_verify" : "role_start";
       const previousProgrammatic = charges.filter((entry) => entry.nodeId === node.nodeId && entry.category === "programmatic_verify").length;
       const safeRetry = category === "programmatic_verify" && previousProgrammatic > 0;
+      const continuation =
+        category === "role_start"
+          ? findAuthorizedDecisionContinuation(
+              this.store,
+              task,
+              node,
+              attemptNo,
+              this.store.listNodes(task.taskId),
+              this.store.listAttempts(task.taskId),
+              this.store.listV02CDecisions(task.taskId),
+              this.store.listEvents(task.taskId),
+            )
+          : null;
+      const continuationDecisionId = continuation?.decision.decisionId ?? null;
+      // Only offline mock logical continuation waives a role_start unit.
+      // External CLI launches (fake_cli / real_cli) spawn a new process and MUST obey role and total launch limits.
+      const decisionContinuation = continuationDecisionId !== null && input.executionMode === "mock";
       const denial = checkV02CDispatchQuota({
         category,
         usage,
@@ -906,6 +1101,7 @@ export class V02COrchestrator {
           : {}),
         logicalRound: node.round,
         safeRetry,
+        decisionContinuation,
       });
       if (denial !== null) {
         const nowIso = this.nowIso();
@@ -937,7 +1133,7 @@ export class V02COrchestrator {
           taskId: task.taskId,
           expectedStateVersion: task.stateVersion,
           status: "running",
-          statusReason: `Dispatching ${node.nodeKey} attempt ${String(node.latestAttemptNo + 1)}.`,
+          statusReason: `Dispatching ${node.nodeKey} attempt ${String(attemptNo)}.`,
           failureCode: null,
           updatedAt: nowIso,
         });
@@ -952,7 +1148,6 @@ export class V02COrchestrator {
       }
       const attemptId = makeId(category === "programmatic_verify" ? "att-v02c-verify" : "att-v02c", nowMs);
       const leaseToken = `lease-${randomUUID()}`;
-      const attemptNo = node.latestAttemptNo + 1;
       const attempt = this.store.insertAttempt({
         attemptId,
         taskId: task.taskId,
@@ -996,7 +1191,7 @@ export class V02COrchestrator {
         attemptId,
         role: node.role,
         category,
-        units: 1,
+        units: decisionContinuation ? 0 : 1,
         modelApiRequests: input.executionMode === "real_cli" ? null : 0,
         safeRetry,
         logicalRound: node.round,
@@ -1024,6 +1219,8 @@ export class V02COrchestrator {
           workspaceLeaseDigest: sha256(input.workspaceLeaseToken),
           quotaCategory: category,
           safeRetry,
+          decisionContinuation,
+          ...(continuationDecisionId !== null ? { continuationDecisionId } : {}),
           modelApiRequests: input.executionMode === "real_cli" ? null : 0,
         },
         createdAt: nowIso,
@@ -1333,6 +1530,223 @@ export class V02COrchestrator {
     return this.store.runInTransaction(() => this.finishAttemptInternal(input));
   }
 
+  pauseAttemptForDecision(input: V02CPauseAttemptForDecisionInput): V02CDecisionPauseAction {
+    return this.store.runInTransaction<V02CDecisionPauseAction>(() => {
+      if (
+        input.node.nodeType !== "design" &&
+        input.node.nodeType !== "test_plan" &&
+        input.node.nodeType !== "develop"
+      ) {
+        throw new Error(`pauseAttemptForDecision only supports design/test_plan/develop, got ${input.node.nodeType}.`);
+      }
+      const context = this.assertCommitContext({
+        taskId: input.node.taskId,
+        nodeId: input.node.nodeId,
+        attemptId: input.attempt.attemptId,
+        leaseToken: input.attempt.leaseToken,
+        expectedNodeType: input.node.nodeType,
+      });
+      const { task, node, attempt } = context;
+      if (input.exitConfirmed !== true) {
+        const reason =
+          input.errorSummary ??
+          `Attempt ${attempt.attemptId} exit was not confirmed before pausing for local human decision; manual inspection required.`;
+        this.finishAttemptInternal({
+          taskId: task.taskId,
+          nodeId: node.nodeId,
+          attemptId: attempt.attemptId,
+          leaseToken: input.attempt.leaseToken,
+          outcome: "unconfirmed_exit",
+          failureCode: "exit_unconfirmed",
+          errorSummary: reason,
+          resultSummary: input.resultSummary ?? reason,
+          exitConfirmed: false,
+          artifactSealed: false,
+          elapsedMs: input.elapsedMs,
+        });
+        return { kind: "stopped", failureCode: "exit_unconfirmed", reason };
+      }
+      const priorResolved = this.store
+        .listV02CDecisions(task.taskId)
+        .find(
+          (item) =>
+            item.status === "resolved" &&
+            item.issueKey === input.issueKey &&
+            item.requirementVersion === node.requirementVersion,
+        );
+      if (priorResolved !== undefined) {
+        const reason = `Stage ${node.nodeType} reported recurring ambiguity ${input.issueKey} on requirement v${String(node.requirementVersion)} after decision ${priorResolved.decisionId} (${priorResolved.chosenOption ?? "unknown"}) was already resolved; stopped safely without duplicate todo or infinite continuation.`;
+        this.finishAttemptInternal({
+          taskId: task.taskId,
+          nodeId: node.nodeId,
+          attemptId: attempt.attemptId,
+          leaseToken: input.attempt.leaseToken,
+          outcome: "blocked",
+          failureCode: "decision_issue_repeated",
+          errorSummary: reason,
+          resultSummary: reason,
+          exitConfirmed: true,
+          artifactSealed: false,
+          elapsedMs: input.elapsedMs,
+        });
+        this.recordDisagreement({
+          taskId: task.taskId,
+          requirementVersion: node.requirementVersion,
+          round: node.round,
+          nodeId: node.nodeId,
+          attemptId: attempt.attemptId,
+          candidateId: node.candidateId,
+          candidateDigest: node.candidateDigest,
+          category: "acceptance_ambiguity",
+          reason,
+          ...(input.criterionIds !== undefined ? { criterionIds: input.criterionIds } : {}),
+          evidenceRefs: input.evidenceRefs,
+          failureSignature: null,
+          nextAction: "stop_repeated_decision_issue",
+        });
+        this.setTaskStatus(task.taskId, "blocked", reason, "decision_issue_repeated");
+        return { kind: "stopped", failureCode: "decision_issue_repeated", reason };
+      }
+      const allEvidences = this.store.listEvidences(task.taskId);
+      const evidenceById = new Map(allEvidences.map((ev) => [ev.evidenceId, ev]));
+      const evidenceByPath = new Map(allEvidences.map((ev) => [ev.filePath, ev]));
+      let anomaly: { readonly code: string; readonly reason: string } | null = null;
+      if (node.nodeType === "develop") {
+        const refsToCheck = [...input.evidenceRefs, ...(input.requiredEvidenceIds ?? [])];
+        for (const ref of refsToCheck) {
+          const ev = evidenceById.get(ref) ?? evidenceByPath.get(ref);
+          if (
+            ev?.evidenceType === "test_plan" ||
+            ev?.evidenceType === "independent_cases" ||
+            /test-plan|independent-cases/i.test(ref)
+          ) {
+            anomaly = {
+              code: "developer_isolation_violation",
+              reason: `Developer decision attempted to reference isolated tester artifact (${ref}); moved to needs_inspection.`,
+            };
+            break;
+          }
+        }
+      }
+      if (anomaly === null) {
+        const requiredIds = new Set<string>(input.requiredEvidenceIds ?? []);
+        for (const ref of input.evidenceRefs) {
+          if (ref.startsWith("ev-") || evidenceById.has(ref)) {
+            requiredIds.add(ref);
+          } else {
+            const byPath = evidenceByPath.get(ref);
+            if (byPath !== undefined) requiredIds.add(byPath.evidenceId);
+          }
+        }
+        if (node.nodeType === "test_plan" || node.nodeType === "develop") {
+          const designEv = allEvidences
+            .filter((ev) => ev.evidenceType === "design_report" && ev.requirementVersion === node.requirementVersion)
+            .at(-1);
+          if (designEv === undefined || !designEv.valid) {
+            anomaly = {
+              code: "evidence_missing",
+              reason: `Upstream design_report evidence for requirement v${String(node.requirementVersion)} is missing or invalid before pausing ${node.nodeType}.`,
+            };
+          } else {
+            requiredIds.add(designEv.evidenceId);
+          }
+        }
+        if (anomaly === null) {
+          for (const evidenceId of requiredIds) {
+            const ev = evidenceById.get(evidenceId);
+            if (ev === undefined || !ev.valid || ev.requirementVersion !== node.requirementVersion) {
+              anomaly = {
+                code: "evidence_missing",
+                reason: `Referenced evidence ${evidenceId} is missing or invalid before pausing ${node.nodeType}.`,
+              };
+              break;
+            }
+            const disk = checkEvidenceDiskIntegrity(this.evidenceBaseDir, ev);
+            if (!disk.valid) {
+              anomaly = {
+                code: disk.exists ? "evidence_digest_mismatch" : "evidence_missing",
+                reason: `Evidence ${ev.evidenceId} failed disk integrity check before pausing ${node.nodeType}: ${disk.reason}`,
+              };
+              break;
+            }
+          }
+        }
+      }
+      if (anomaly !== null) {
+        this.finishAttemptInternal({
+          taskId: task.taskId,
+          nodeId: node.nodeId,
+          attemptId: attempt.attemptId,
+          leaseToken: input.attempt.leaseToken,
+          outcome: "failed",
+          failureCode: anomaly.code,
+          errorSummary: anomaly.reason,
+          resultSummary: anomaly.reason,
+          exitConfirmed: true,
+          artifactSealed: false,
+          elapsedMs: input.elapsedMs,
+        });
+        this.setTaskStatus(task.taskId, "needs_inspection", anomaly.reason, anomaly.code);
+        return { kind: "stopped", failureCode: anomaly.code, reason: anomaly.reason };
+      }
+      const sourceRole = expectedSourceRoleForStage(node.nodeType);
+      if (sourceRole === null) {
+        throw new Error(`Unsupported decision stage: ${node.nodeType}`);
+      }
+      this.finishAttemptInternal({
+        taskId: task.taskId,
+        nodeId: node.nodeId,
+        attemptId: attempt.attemptId,
+        leaseToken: input.attempt.leaseToken,
+        outcome: "blocked",
+        failureCode: input.failureCode ?? "decision_pending",
+        errorSummary: input.errorSummary ?? input.question,
+        resultSummary: input.resultSummary ?? input.description,
+        exitConfirmed: true,
+        artifactSealed: true,
+        elapsedMs: input.elapsedMs,
+      });
+      this.recordDisagreement({
+        taskId: task.taskId,
+        requirementVersion: node.requirementVersion,
+        round: node.round,
+        nodeId: node.nodeId,
+        attemptId: attempt.attemptId,
+        candidateId: node.candidateId,
+        candidateDigest: node.candidateDigest,
+        category: "acceptance_ambiguity",
+        reason: input.description,
+        ...(input.criterionIds !== undefined ? { criterionIds: input.criterionIds } : {}),
+        evidenceRefs: input.evidenceRefs,
+        failureSignature: null,
+        nextAction: "waiting_decision",
+      });
+      const decisionRes = this.requestDecision({
+        taskId: task.taskId,
+        issueKey: input.issueKey,
+        sourceRole,
+        stageType: node.nodeType,
+        round: node.round,
+        nodeId: node.nodeId,
+        attemptId: attempt.attemptId,
+        requirementVersion: node.requirementVersion,
+        candidateId: node.candidateId,
+        question: input.question,
+        description: input.description,
+        options: input.options,
+        recommendedOption: input.recommendedOption,
+        evidenceRefs: input.evidenceRefs,
+      });
+      if (!decisionRes.ok || decisionRes.decision === null) {
+        throw new Error(
+          `Decision pause commit rejected (${decisionRes.failureCode ?? "decision_state_invalid"}): ${decisionRes.reason}`,
+        );
+      }
+      input.beforeCommitHook?.();
+      return { kind: "waiting_decision", decision: decisionRes.decision };
+    });
+  }
+
   recordUnconfirmedAttemptExit(input: {
     readonly taskId: string;
     readonly nodeId: string;
@@ -1622,25 +2036,33 @@ export class V02COrchestrator {
     readonly candidate: CandidateRecord;
     readonly planVersion: string;
   }): ExecutionNodeRecord {
-    const existingReviews = this.store
-      .listNodes(input.taskId)
-      .filter(
-        (node) =>
-          node.nodeType === "review" &&
-          node.candidateId === input.candidate.candidateId &&
-          node.verificationPlanVersion === input.planVersion,
+    const allNodes = this.store.listNodes(input.taskId);
+    const allEvidences = this.store.listEvidences(input.taskId);
+    const verifyMatch = findCompletedVerifyForReview(
+      this.store,
+      allNodes,
+      allEvidences,
+      this.evidenceBaseDir,
+      {
+        taskId: input.taskId,
+        requirementVersion: input.requirementVersion,
+        candidateId: input.candidate.candidateId,
+        candidateDigest: input.candidate.candidateDigest,
+        verificationPlanVersion: input.planVersion,
+      },
+    );
+    if (verifyMatch === null) {
+      throw new Error(
+        `Cannot dispatch review node for candidate ${input.candidate.candidateId} under plan ${input.planVersion} without a completed passing verification node and sealed verification_report.`,
       );
+    }
+    const existingReviews = allNodes.filter(
+      (node) =>
+        node.nodeType === "review" &&
+        node.candidateId === input.candidate.candidateId &&
+        node.verificationPlanVersion === input.planVersion,
+    );
     const sequence = existingReviews.length + 1;
-    const completedVerify = this.store
-      .listNodes(input.taskId)
-      .filter(
-        (node) =>
-          node.nodeType === "verify" &&
-          node.status === "completed" &&
-          node.candidateId === input.candidate.candidateId &&
-          node.verificationPlanVersion === input.planVersion,
-      )
-      .at(-1);
     return this.createNode({
       taskId: input.taskId,
       nodeKey: `review:req-v${String(input.requirementVersion)}:cand-${input.candidate.candidateDigest.slice(0, 14)}:plan-${input.planVersion}:s${String(sequence)}`,
@@ -1652,10 +2074,7 @@ export class V02COrchestrator {
       candidateId: input.candidate.candidateId,
       candidateDigest: input.candidate.candidateDigest,
       verificationPlanVersion: input.planVersion,
-      dependencies:
-        completedVerify !== undefined
-          ? [{ dependsOnNodeId: completedVerify.nodeId, dependencyType: "verification" }]
-          : [],
+      dependencies: [{ dependsOnNodeId: verifyMatch.verifyNode.nodeId, dependencyType: "verification" }],
     });
   }
 
@@ -2830,9 +3249,45 @@ export class V02COrchestrator {
           this.setTaskStatus(node.taskId, "blocked", reason, "requirement_ambiguous");
           return { kind: "stopped", failureCode: "requirement_ambiguous", reason };
         }
+        const reviewDecisionEvidenceRefs = [
+          ...(finished.evidences[0] !== undefined ? [finished.evidences[0].evidenceId] : []),
+          verificationEv.evidenceId,
+          ...evidenceRefs,
+        ];
+        const priorResolved = this.store
+          .listV02CDecisions(node.taskId)
+          .find(
+            (item) =>
+              item.status === "resolved" &&
+              item.issueKey === request.issueKey &&
+              item.requirementVersion === node.requirementVersion,
+          );
+        if (priorResolved !== undefined) {
+          const reason = `Reviewer reported recurring ambiguity ${request.issueKey} on requirement v${String(node.requirementVersion)} after local decision ${priorResolved.decisionId} (${priorResolved.chosenOption ?? "unknown"}) was already resolved; stopped safely without creating a duplicate todo, continuing infinitely, or auto-approving.`;
+          this.recordDisagreement({
+            taskId: node.taskId,
+            requirementVersion: node.requirementVersion,
+            round: candidate.round,
+            nodeId: node.nodeId,
+            attemptId: input.attempt.attemptId,
+            candidateId: candidate.candidateId,
+            candidateDigest: candidate.candidateDigest,
+            category: "acceptance_ambiguity",
+            reason,
+            criterionIds: input.requestedCriteriaIds ?? ["AC-3"],
+            evidenceRefs: reviewDecisionEvidenceRefs,
+            failureSignature: null,
+            nextAction: "stop_repeated_decision_issue",
+          });
+          this.setTaskStatus(node.taskId, "blocked", reason, "decision_issue_repeated");
+          return { kind: "stopped", failureCode: "decision_issue_repeated", reason };
+        }
         const decisionRes = this.requestDecision({
           taskId: node.taskId,
           issueKey: request.issueKey,
+          sourceRole: "reviewer",
+          stageType: "review",
+          round: candidate.round,
           nodeId: node.nodeId,
           attemptId: input.attempt.attemptId,
           candidateId: candidate.candidateId,
@@ -2841,12 +3296,12 @@ export class V02COrchestrator {
           description: request.description,
           options: request.options,
           recommendedOption: request.recommendedOption,
-          evidenceRefs,
+          evidenceRefs: reviewDecisionEvidenceRefs,
         });
         if (!decisionRes.ok || decisionRes.decision === null) {
-          const reason = decisionRes.reason;
-          this.setTaskStatus(node.taskId, "blocked", reason, decisionRes.failureCode ?? "requirement_ambiguous");
-          return { kind: "stopped", failureCode: decisionRes.failureCode ?? "requirement_ambiguous", reason };
+          throw new Error(
+            `Completion rejected: failed to persist reviewer decision (${decisionRes.failureCode ?? "requirement_ambiguous"}): ${decisionRes.reason}`,
+          );
         }
         this.recordDisagreement({
           taskId: node.taskId,
@@ -2859,10 +3314,11 @@ export class V02COrchestrator {
           category: "acceptance_ambiguity",
           reason: request.description,
           criterionIds: input.requestedCriteriaIds ?? ["AC-3"],
-          evidenceRefs,
+          evidenceRefs: reviewDecisionEvidenceRefs,
           failureSignature: null,
           nextAction: "waiting_decision",
         });
+        input.beforeDecisionPauseCommit?.();
         return { kind: "waiting_decision", decision: decisionRes.decision };
       }
       if (disposition === "insufficient_evidence") {

@@ -49,13 +49,27 @@ export function hasUnconfirmedExit(attempt: ExecutionAttemptRecord): boolean {
 // Bind the exact persisted (already redacted) snapshot independently of the mutable task row.
 export function matchesWorkbenchExecutionProfile(store: SqliteStateStore, task: TaskRecord): boolean {
   const creation = store.getTaskCreationEvent(task.taskId);
-  if (creation === null) return false;
+  if (creation === null || creation.processingResult !== "applied") return false;
   const expected = creation.payload["executionProfileDigest"];
-  if (expected !== undefined) {
-    return expected === computeBufferSha256(JSON.stringify(task.configSnapshot));
+  const digest = computeBufferSha256(JSON.stringify(task.configSnapshot));
+  const version = creation.payload["policyBindingVersion"];
+  if (task.workflowMode === "four_role_v02c") {
+    const policy = store.getV02CTaskPolicy(task.taskId);
+    if (!policy) return false;
+    if (version !== undefined || policy.profileBinding !== null) {
+      // Both copies are written in the creation transaction. A missing standalone
+      // digest must never downgrade a current per-role budget to legacy defaults.
+      if (version !== 1 || policy.profileBinding !== `v1:${digest}`) return false;
+      if (task.configSnapshot["v03b1"] === undefined && expected === undefined) return false;
+    }
+  }
+  if (expected !== undefined) return expected === digest;
+  const profile = task.configSnapshot["v02c"];
+  // Pre-digest standalone tasks had no independent proof of per-role limits.
+  if (task.configSnapshot["v03b1"] === undefined) {
+    return task.workflowMode === "four_role_v02c" && isRecord(profile) && profile["roleMaxLaunches"] === undefined;
   }
   // Legacy Web creation only supported the normal fixture with no injected faults.
-  const profile = task.configSnapshot["v02c"];
   return isRecord(profile) && profile["scenario"] === "normal" &&
     isRecord(profile["faults"]) && Object.keys(profile["faults"]).length === 0;
 }

@@ -145,8 +145,15 @@ function disagreementCategoryLabel(cat: string): string {
         </div>
         <p class="muted-text">{{ dec.description }}</p>
         <dl class="kv-grid">
+          <dt>发起角色 / 阶段</dt>
+          <dd>
+            {{ dec.sourceRole ? roleLabel(dec.sourceRole) : '历史裁决（未标注角色）' }}
+            · {{ dec.stageType ? nodeTypeLabel(dec.stageType) : '编排阶段' }}
+            <span v-if="dec.round !== null"> · 第 {{ dec.round }} 轮</span>
+          </dd>
           <dt>裁决编号 / 版本</dt><dd><code>{{ dec.decisionId }}</code> · 需求 R{{ dec.requirementVersion }}<span v-if="dec.resultingRequirementVersion"> → R{{ dec.resultingRequirementVersion }}</span></dd>
           <dt>建议选项</dt><dd><code>{{ dec.recommendedOption }}</code><span v-if="dec.chosenOption"> · 已选：<code>{{ dec.chosenOption }}</code></span></dd>
+          <dt v-if="dec.userNote">补充说明（脱敏）</dt><dd v-if="dec.userNote">{{ dec.userNote }}</dd>
           <dt v-if="dec.finalDecisionSummary">裁决结论</dt><dd v-if="dec.finalDecisionSummary">{{ dec.finalDecisionSummary }}</dd>
           <dt>创建时间 / 过期</dt><dd>{{ dateText(dec.createdAt) }} · 过期 {{ dateText(dec.expiresAt) }}</dd>
         </dl>

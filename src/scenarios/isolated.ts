@@ -1,5 +1,6 @@
 import { readRegisteredProjectFromDb, verifyIsolatedSourceRepository, type V03CIsolatedProjectConfig } from "../isolatedWorkspace.js";
-import { runIsolatedPracticeDesign } from "./feedrelay/design.js";
+import { buildIsolatedStageDecisionOptions, runIsolatedPracticeDesign } from "./feedrelay/design.js";
+import { resolveIsolatedPersistenceMode } from "./feedrelay/intent.js";
 import { generateIsolatedPracticeTestPlan } from "./feedrelay/testPlan.js";
 import { runIsolatedPracticeDevelop } from "./feedrelay/developer.js";
 import { runIsolatedPracticeVerification } from "./feedrelay/verification.js";
@@ -17,4 +18,6 @@ export const isolatedScenario = {
   verify: runIsolatedPracticeVerification,
   review: reviewIsolatedPracticeCandidate,
   suggestCommit: deriveIsolatedCommitMessage,
+  resolvePersistence: resolveIsolatedPersistenceMode,
+  stageDecisionOptions: buildIsolatedStageDecisionOptions,
 };

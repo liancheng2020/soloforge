@@ -164,7 +164,15 @@ const review = fieldsOf<TaskReviewBundle>({
   requirementVersions: array(shape({ acceptanceCriteria: criteria })), fallbackCriteriaEvidence: criterionEvidence,
   timeline: shape({
     nodes: array(shape({ dependencies: objects, attempts: array(shape({ evidenceIds: strings })) })),
-    decisions: array(shape({ decisionId: id, evidenceRefs: strings, options: array(shape({ option: text, label: text, impact: text })) })),
+    decisions: array(shape({
+      decisionId: id,
+      sourceRole: nullable(v => v === "designer" || v === "tester" || v === "developer" || v === "reviewer"),
+      stageType: nullable(v => v === "design" || v === "test_plan" || v === "develop" || v === "verify" || v === "review"),
+      round: nullable(count),
+      userNote: nullable(text),
+      evidenceRefs: strings,
+      options: array(shape({ option: text, label: text, impact: text })),
+    })),
     disagreements: array(shape({ criterionIds: strings })),
     planRevisions: array(shape({ caseIds: strings, addedCaseIds: strings, correctedCaseIds: strings })),
     failureObservations: objects, events: objects,
@@ -270,7 +278,7 @@ function validTasks(parts: string[], url: URL, method: string, body: Record<stri
   if (!record(nested) || nested["stateVersion"] !== current["stateVersion"] || nested["status"] !== current["status"]) return false;
   if (section === "decisions") return fieldsOf<Task.TaskDecisionActionResult>({
     task: record, reason: text, decisionId: v => v === ref, accepted: v => v === true, idempotent: flag,
-    selectedOption: nonempty, resultingRequirementVersion: nullable(count), requirementUpgraded: flag,
+    selectedOption: nonempty, userNote: nullable(text), resultingRequirementVersion: nullable(count), requirementUpgraded: flag,
     autoResumed: flag, resumeError: diagnostic,
   })(action) && !(action["autoResumed"] && action["resumeError"]);
   if (section === "resume") return fieldsOf<Task.TaskResumeActionResult>({

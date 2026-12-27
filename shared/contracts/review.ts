@@ -1,3 +1,4 @@
+import type { AgentRole } from "./configuration.js";
 import type { TaskExecutionMode, TaskView } from "./task.js";
 
 export type CriterionReviewStatus =
@@ -101,6 +102,9 @@ export interface ReviewDecisionRecord {
   decisionId: string;
   taskId: string;
   issueKey: string;
+  sourceRole: AgentRole | null;
+  stageType: "design" | "test_plan" | "develop" | "verify" | "review" | null;
+  round: number | null;
   nodeId: string | null;
   attemptId: string | null;
   requirementVersion: number;
@@ -115,6 +119,7 @@ export interface ReviewDecisionRecord {
   expiresAt: string;
   resolvedAt: string | null;
   chosenOption: string | null;
+  userNote: string | null;
   finalDecisionSummary: string | null;
   resultingRequirementVersion: number | null;
   statusReason: string | null;

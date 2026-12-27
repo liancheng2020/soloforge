@@ -21,6 +21,8 @@ const emit = defineEmits<{
 }>();
 
 const selectedOption = ref<string>("");
+const decisionNote = ref<string>("");
+const MAX_DECISION_NOTE_LEN = 500;
 const submittingDecision = ref(false);
 const resumingTask = ref(false);
 const cancellingTask = ref(false);
@@ -100,6 +102,23 @@ function decisionStatusLabel(status: ReviewDecisionRecord["status"]): string {
   return "已取消";
 }
 
+function roleLabel(role: ReviewDecisionRecord["sourceRole"]): string {
+  if (role === "designer") return "设计角色（Designer）";
+  if (role === "tester") return "测试角色（Tester）";
+  if (role === "developer") return "开发角色（Developer）";
+  if (role === "reviewer") return "审阅角色（Reviewer）";
+  return "历史裁决（未标注角色）";
+}
+
+function stageLabel(stage: ReviewDecisionRecord["stageType"]): string {
+  if (stage === "design") return "需求设计";
+  if (stage === "test_plan") return "独立测试方案";
+  if (stage === "develop") return "开发实现";
+  if (stage === "verify") return "程序验证";
+  if (stage === "review") return "独立审阅";
+  return "编排阶段";
+}
+
 function leaseStatusLabel(status: string): string {
   if (status === "active") return "活跃写锁";
   if (status === "waiting_decision") return "等待裁决占位";
@@ -122,6 +141,7 @@ watch(
     cancelReason.value = "";
     actionFeedback.value = null;
     selectedOption.value = "";
+    decisionNote.value = "";
   },
 );
 
@@ -129,6 +149,7 @@ watch(
   () => activePendingDecision.value?.decisionId ?? null,
   () => {
     const current = activePendingDecision.value;
+    decisionNote.value = "";
     if (current === null) {
       selectedOption.value = "";
       return;
@@ -151,23 +172,37 @@ async function submitDecision(autoResume: boolean): Promise<void> {
     actionFeedback.value = { kind: "error", title: "请先选择裁决选项", message: "必须从有效候选选项中选择一项后再提交。" };
     return;
   }
+  const trimmedNote = decisionNote.value.trim();
+  if (trimmedNote.length > MAX_DECISION_NOTE_LEN) {
+    actionFeedback.value = {
+      kind: "error",
+      title: "补充说明超出字数限制",
+      message: `补充说明最多 ${String(MAX_DECISION_NOTE_LEN)} 字符，请精简后再提交。`,
+    };
+    return;
+  }
   const targetTaskId = props.task.taskId;
   submittingDecision.value = true;
   actionFeedback.value = null;
   try {
+    const bodyPayload: Record<string, unknown> = {
+      option,
+      expectedStateVersion: props.task.stateVersion,
+      expectedRequirementVersion: props.task.currentRequirementVersion,
+      autoResume,
+    };
+    if (trimmedNote.length > 0) {
+      bodyPayload.note = trimmedNote;
+    }
     const data = await apiRequest<{ decision: TaskDecisionActionResult; task: TaskView }>(
       `/api/tasks/${encodeURIComponent(targetTaskId)}/decisions/${encodeURIComponent(decision.decisionId)}`,
       {
         method: "POST",
-        body: JSON.stringify({
-          option,
-          expectedStateVersion: props.task.stateVersion,
-          expectedRequirementVersion: props.task.currentRequirementVersion,
-          autoResume,
-        }),
+        body: JSON.stringify(bodyPayload),
       },
     );
     if (props.task.taskId !== targetTaskId) return;
+    decisionNote.value = "";
     emit("taskUpdated", data.task);
     const res = data.decision;
     if (res.resumeError !== null) {
@@ -315,8 +350,8 @@ async function confirmCancel(): Promise<void> {
   <section class="control-panel" aria-label="本地人工裁决、取消与安全恢复控制" data-testid="task-control-panel">
     <div class="control-header">
       <div>
-        <p class="eyebrow">V03-B3 本地人工控制</p>
-        <h3>人工裁决 · 任务取消 · 安全恢复</h3>
+        <p class="eyebrow">本地人工裁决与控制</p>
+        <h3>四角色人工裁决 · 任务取消 · 安全恢复</h3>
       </div>
       <span class="status-chip" :class="verdictClass" data-testid="recovery-verdict-chip">{{ verdictLabel }}</span>
     </div>
@@ -342,6 +377,12 @@ async function confirmCancel(): Promise<void> {
       </div>
 
       <div v-if="activePendingDecision" class="pending-decision" data-testid="pending-decision-card">
+        <div class="decision-source-row">
+          <span class="source-badge role" data-testid="decision-source-role">发起角色：{{ roleLabel(activePendingDecision.sourceRole) }}</span>
+          <span class="source-badge stage" data-testid="decision-source-stage">阶段：{{ stageLabel(activePendingDecision.stageType) }}</span>
+          <span v-if="activePendingDecision.round !== null" class="source-badge muted">第 {{ activePendingDecision.round }} 轮</span>
+          <code v-if="activePendingDecision.candidateId" class="ref-chip">候选 {{ activePendingDecision.candidateId }}</code>
+        </div>
         <div class="decision-question-row">
           <strong>{{ activePendingDecision.question }}</strong>
           <span class="mono-meta">
@@ -388,11 +429,28 @@ async function confirmCancel(): Promise<void> {
                 <code>{{ opt.option }}</code>
                 <span v-if="opt.recommended" class="tag recommend">推荐</span>
                 <span v-if="opt.requirementChange" class="tag upgrade">变更需求版本（作废旧验证/审阅）</span>
+                <span v-else class="tag keep">需求不变（仅继续未完成步骤）</span>
               </div>
-              <p class="option-impact">影响：{{ opt.impact }}</p>
+              <p class="option-impact">影响与代价：{{ opt.impact }}</p>
             </div>
           </label>
         </fieldset>
+
+        <label class="decision-note-field">
+          <span class="note-header">
+            <span>补充说明（可选，仅用于脱敏审计留痕，不改写需求或权限）</span>
+            <span class="note-counter">{{ decisionNote.length }}/{{ MAX_DECISION_NOTE_LEN }}</span>
+          </span>
+          <textarea
+            v-model="decisionNote"
+            class="note-textarea"
+            rows="2"
+            :maxlength="MAX_DECISION_NOTE_LEN"
+            placeholder="可补充人工确认背景或注意事项；密钥类文本会自动脱敏，且不会直接修改需求或放宽仓库权限。"
+            data-testid="decision-note-input"
+            :disabled="anyBusy || !task.controls.canDecide"
+          ></textarea>
+        </label>
 
         <div class="action-row">
           <button
@@ -414,7 +472,7 @@ async function confirmCancel(): Promise<void> {
             {{ submittingDecision ? '处理中...' : '提交裁决并安全恢复' }}
           </button>
         </div>
-        <p class="guard-note">人工裁决仅由后端编排器持久化，不会绕过硬性检查、独立审阅、预算限制或交付授权门禁。</p>
+        <p class="guard-note">人工裁决仅由后端编排器持久化，补充说明仅写入审计记录，不会绕过硬性检查、独立审阅、预算限制或交付授权门禁。</p>
       </div>
 
       <div
@@ -443,10 +501,14 @@ async function confirmCancel(): Promise<void> {
               <span class="chip" :class="item.status === 'resolved' ? 'ok' : 'muted'">{{ decisionStatusLabel(item.status) }}</span>
             </div>
             <p class="history-meta">
-              <code>{{ item.decisionId }}</code>
+              <span>{{ roleLabel(item.sourceRole) }} · {{ stageLabel(item.stageType) }}</span>
+              <span> · <code>{{ item.decisionId }}</code></span>
               <span v-if="item.chosenOption"> · 已选：<code>{{ item.chosenOption }}</code></span>
               <span v-if="item.resultingRequirementVersion !== null"> · 生效需求版本：R{{ item.resultingRequirementVersion }}</span>
               <span v-if="item.resolvedAt"> · 时间：{{ dateText(item.resolvedAt) }}</span>
+            </p>
+            <p v-if="item.userNote" class="history-note" data-testid="decision-history-note">
+              补充说明（已脱敏）：{{ item.userNote }}
             </p>
             <p v-if="item.finalDecisionSummary" class="history-summary">{{ item.finalDecisionSummary }}</p>
             <p v-else-if="item.statusReason" class="history-summary">{{ item.statusReason }}</p>
@@ -780,6 +842,75 @@ async function confirmCancel(): Promise<void> {
 }
 .tag.recommend { background: #dcfce7; color: #166534; }
 .tag.upgrade { background: #fef3c7; color: #92400e; }
+.tag.keep { background: #e0f2fe; color: #075985; }
+
+.decision-source-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.source-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.source-badge.role { background: #e0e7ff; color: #3730a3; border: 1px solid #c7d2fe; }
+.source-badge.stage { background: #ecfeff; color: #155e75; border: 1px solid #a5f3fc; }
+.source-badge.muted { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+
+.decision-note-field {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.note-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: #334155;
+  font-weight: 600;
+}
+.note-counter {
+  font-variant-numeric: tabular-nums;
+  color: #64748b;
+  font-weight: 500;
+}
+.note-textarea {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.45;
+  color: #0f172a;
+  background: #ffffff;
+  resize: vertical;
+}
+.note-textarea:focus {
+  outline: 2px solid #2563eb;
+  outline-offset: 1px;
+}
+.history-note {
+  margin: 0;
+  padding: 4px 8px;
+  border-left: 3px solid #94a3b8;
+  background: #f1f5f9;
+  color: #334155;
+  border-radius: 0 4px 4px 0;
+  overflow-wrap: anywhere;
+}
 
 .inline-alert.bad {
   display: grid;

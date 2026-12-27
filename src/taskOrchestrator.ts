@@ -153,9 +153,10 @@ export class TaskOrchestrator {
           workflowMode,
           workspaceKey,
           baselineRef,
-          ...(task.configSnapshot["v03b1"] !== undefined
+          ...(workflowMode === "four_role_v02c" || task.configSnapshot["v03b1"] !== undefined
             ? { executionProfileDigest: computeBufferSha256(JSON.stringify(task.configSnapshot)) }
             : {}),
+          ...(workflowMode === "four_role_v02c" ? { policyBindingVersion: 1 } : {}),
           collabId: input.collabId ?? null,
         },
         createdAt: now,
@@ -232,6 +233,7 @@ export class TaskOrchestrator {
   }
 
   createNewRequirementVersion(input: {
+    readonly sourceDecisionId?: string;
     readonly taskId: string;
     readonly rawRequirement: string;
     readonly frozenRequirementSummary?: string;
@@ -335,6 +337,7 @@ export class TaskOrchestrator {
           previousVersion: prevVersion,
           newVersion: nextVersion,
           ...(task.workflowMode === "four_role_v02c" ? {
+            ...(input.sourceDecisionId !== undefined ? { sourceDecisionId: input.sourceDecisionId } : {}),
             rawRequirementDigest: computeBufferSha256(reqRecord.rawRequirement),
             requirementDigest: reqRecord.requirementDigest,
           } : {}),

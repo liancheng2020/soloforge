@@ -30,7 +30,7 @@ V03-B3 在现有 Vue 3 + TypeScript 本地工作台与回环 HTTP 服务上，�
 | 方法 | 路径 | 请求体白名单 | 用途 |
 | --- | --- | --- | --- |
 | GET | `/api/tasks/:taskId/recovery` | 无（只读） | 读取任务恢复检查结论、阻断项、租约状态与控制可用性 |
-| POST | `/api/tasks/:taskId/decisions/:decisionId` | `option`、`expectedStateVersion`、`expectedRequirementVersion`、`autoResume` | 提交本地人工裁决；支持同选项幂等重放、异选项冲突拒绝（409）、跨任务拒绝（403）与过期拒绝（409） |
+| POST | `/api/tasks/:taskId/decisions/:decisionId` | `option`、`note`（V04-B1 起可选）、`expectedStateVersion`、`expectedRequirementVersion`、`autoResume` | 提交本地人工裁决；支持同选项和相同脱敏说明的幂等重放、异选项冲突拒绝（409）、跨任务拒绝（403）与过期拒绝（409） |
 | POST | `/api/tasks/:taskId/cancel` | `reason`、`expectedStateVersion`、`waitForExitMs` | 取消符合条件的 `queued` / `running` / `waiting_decision` / `cancelling` 任务，中止在途执行并如实返回退出确认状态 |
 | POST | `/api/tasks/:taskId/resume` | `expectedStateVersion` | 经安全恢复检查后按原冻结配置、剩余预算与已验证证据手动恢复执行；运行中重复触发幂等返回 `alreadyRunning: true` |
 
@@ -63,3 +63,17 @@ V03-B3 在现有 Vue 3 + TypeScript 本地工作台与回环 HTTP 服务上，�
 ## V04-A 后台续跑与重启核查延伸
 
 服务启动核查（`reconcileOnStartup`）、关页续跑、跨阶段持有租约、终审补报告、单行损坏隔离及四类 `SIGKILL` 重启回归详见 [V04-A 后台续跑与服务重启恢复说明](v04a-recovery.md)。
+
+<a id="v04-b1"></a>
+## V04-B1 四角色本地裁决
+
+设计、测试方案、开发和独立审阅都可以暂停并发起本地裁决。工作台展示发起角色、阶段、问题、建议、选项影响和证据。等待期间释放计算槽，保留仓库占用。重启不会重置原期限。
+
+- 可以仅提交，也可以提交并安全恢复。CLI 的 `task decide` 支持可选参数 `--note`。说明仅作脱敏审计记录，不能修改需求、授予权限或绕过预算。按 JavaScript 字符串长度计，规范化输入和脱敏结果均不得超过 500。说明超限时保留原待办，精简后再提交。
+- 同版裁决只恢复未完成步骤。离线模拟中的逻辑续跑不重复扣额，启动新的外部 CLI 进程仍受总量及角色额度限制。换版会作废旧证据和授权，重新设计、出题、开发、验证和审阅。
+- 每个任务同时最多一条待处理裁决。同一问题在有效期内重复请求返回已有待办。发起前检查任务状态、版本、候选和尝试。提交前检查请求事件唯一性、来源、状态、时间与摘要。记录异常时停止，核查后再处理。
+- 新任务在 SQLite 预算策略保存独立的版本化执行配置摘要。老库采用增量迁移，不回填无法证明的历史额度。非工作台旧任务若声明了角色限额却缺少可核验的创建摘要，禁止自动续跑。
+
+本轮离线独立复验通过。全量测试 407/407，四角色专项 15/15，跨进程恢复 11/11，V04-A 历史库 6/6。复验覆盖当前版本的审批与执行依据，不保证检测已作废版本的全部元数据变更。
+
+离线回归见 [四角色裁决测试](../test/v04b1FourRoleDecision.test.ts) 和 [C05、C06、C16](../test/v02c.test.ts)。离线通过不授权真实交付。异步通知和飞书接入分别归入 V04-B2、V04-B3。

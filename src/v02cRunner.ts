@@ -61,13 +61,16 @@ import {
 } from "./v02bVerifier.js";
 import {
   buildV02CAmbiguityOptions,
+  buildV02CDeveloperDecisionOptions,
+  buildV02CTesterDecisionOptions,
   forbiddenCandidateMarkers,
+  parseStoredRoleLaunchLimits,
   resolveV02CScenarioProfile,
   resolveV02CLimits,
   sortEvidenceByExecutionOrder,
 } from "./v02cPolicies.js";
 import { ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
-import { V02COrchestrator } from "./v02cOrchestrator.js";
+import { V02COrchestrator, type V02CDecisionPauseAction } from "./v02cOrchestrator.js";
 import { readV02CReport } from "./v02cReport.js";
 import {
   V02C_LIMIT_CEILINGS,
@@ -81,12 +84,14 @@ import type {
   V02CFourRoleReport,
   V02CHardCheckResult,
   V02CLimits,
+  V02CResolvedDecisionConclusion,
   V02CRunOptions,
   V02CRunResult,
   V02CScenario,
   V02CUsageSummary,
 } from "./v02cTypes.js";
 import {
+  AGENT_ROLES,
   isCrossModelIndependenceReport,
   isIndependencePolicy,
   isRecord,
@@ -151,7 +156,7 @@ function isPathWithin(parentPath: string, childPath: string): boolean {
 function parsePersistedV02CFaults(value: unknown): V02CFaults | null {
   if (!isRecord(value)) return null;
   const result: {
-    ambiguityAt?: "design" | "review";
+    ambiguityAt?: "design" | "test_plan" | "develop" | "review";
     verifierTransientFailures?: number;
     environmentFailureKind?: "environment_error" | "permission_denied" | "tool_missing";
     stageDurationsMs?: Partial<Record<"design" | "test_plan" | "develop" | "verify" | "review", number>>;
@@ -163,7 +168,14 @@ function parsePersistedV02CFaults(value: unknown): V02CFaults | null {
     verifierWorkDelayMs?: number;
   } = {};
   if (value["ambiguityAt"] !== undefined) {
-    if (value["ambiguityAt"] !== "design" && value["ambiguityAt"] !== "review") return null;
+    if (
+      value["ambiguityAt"] !== "design" &&
+      value["ambiguityAt"] !== "test_plan" &&
+      value["ambiguityAt"] !== "develop" &&
+      value["ambiguityAt"] !== "review"
+    ) {
+      return null;
+    }
     result.ambiguityAt = value["ambiguityAt"];
   }
   if (value["verifierTransientFailures"] !== undefined) {
@@ -347,6 +359,8 @@ function candidateSourceFor(scenario: V02CScenario, round: number): string {
   if (
     scenario === "supplement_correct" ||
     scenario === "human_ambiguity" ||
+    scenario === "human_ambiguity_test_plan" ||
+    scenario === "human_ambiguity_develop" ||
     scenario === "human_ambiguity_review" ||
     scenario === "human_wait" ||
     scenario === "environment_error" ||
@@ -547,6 +561,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
 
   const mode = !options.external ? "mock" : options.external.testHooks ? "fake_cli" : "real_cli";
   const source = { executionMode: mode, simulated: mode !== "real_cli" } as const;
+  if (options.roleMaxLaunches !== undefined && parseStoredRoleLaunchLimits(options.roleMaxLaunches) === null) {
+    throw new Error("roleMaxLaunches must specify only known roles with integer limits from 1 to 4.");
+  }
   if (options.external && (options.clock || options.faults || options.scenario || options.repoPath))
     throw new Error("External execution rejects scenarios, injected faults, clocks and repository paths.");
   if (options.resumeOnly === true) {
@@ -950,8 +967,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           writeReport: true,
           preserveTaskReportPointer: true,
         });
-      if (existing.configSnapshot["v03b1"] !== undefined && !matchesWorkbenchExecutionProfile(store, existing)) {
-        return await resumeConfigConflict("Workbench execution profile no longer matches the frozen task creation record.");
+      if (!matchesWorkbenchExecutionProfile(store, existing)) {
+        return await resumeConfigConflict("Execution profile no longer matches the frozen task creation record.");
       }
       if (existing.configSnapshot["v03cPractice"] !== undefined) {
         isolatedProjectConfig = parseIsolatedProjectConfig(existing.configSnapshot);
@@ -1021,6 +1038,13 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         maxSafeRetries: policy.maxSafeRetries,
         decisionTtlMs: policy.decisionTtlMs,
       };
+      if (options.roleMaxLaunches !== undefined) {
+        const frozen = orchestrator.getUsage(activeTaskId).roleLaunchLimits;
+        const requested = options.roleMaxLaunches;
+        if (AGENT_ROLES.some(role => requested[role] !== undefined && requested[role] !== frozen[role])) {
+          return await resumeConfigConflict("Resume role launch limits conflict with the frozen task budget.");
+        }
+      }
       if (options.limits !== undefined) {
         const merged = resolveV02CLimits({ ...persistedLimits, ...options.limits });
         if (!merged.ok || JSON.stringify(merged.limits) !== JSON.stringify(persistedLimits)) {
@@ -1704,9 +1728,96 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           });
           assertNotCancelled(`${node.nodeType} real execution delay`);
         }
+        const hasResolvedDecisionForIssue = (issueKey: string, requirementVersion: number): boolean =>
+          store
+            .listV02CDecisions(activeTaskId)
+            .some(
+              (item) =>
+                item.status === "resolved" &&
+                item.issueKey === issueKey &&
+                item.requirementVersion === requirementVersion &&
+                item.resultingRequirementVersion === requirementVersion,
+            );
+        const effectiveResolvedDecisions = (requirementVersion: number): readonly V02CResolvedDecisionConclusion[] =>
+          store
+            .listV02CDecisions(activeTaskId)
+            .filter(
+              (item) =>
+                item.status === "resolved" &&
+                item.chosenOption !== null &&
+                item.resultingRequirementVersion === requirementVersion,
+            )
+            .map((item) => {
+              const chosen = item.options.find((opt) => opt.option === item.chosenOption);
+              if (!chosen) throw new Error("Resolved decision is missing its offered option.");
+              // Only project the bound choice. Free-form audit fields stay in local storage.
+              return {
+                decisionId: item.decisionId,
+                issueKey: item.issueKey,
+                sourceRole: item.sourceRole,
+                stageType: item.stageType,
+                round: item.round,
+                requirementVersion: item.requirementVersion,
+                resultingRequirementVersion: item.resultingRequirementVersion,
+                chosenOption: chosen.option,
+                chosenLabel: chosen.label,
+                chosenImpact: chosen.impact,
+                requirementUpgraded: chosen.requirementChange !== undefined,
+              };
+            });
+        const finalizeDecisionPause = async (
+          pauseAction: V02CDecisionPauseAction,
+          waiting: { readonly stopReason: string; readonly orchestratorDecision: (decisionId: string) => string },
+        ) => {
+          switch (pauseAction.kind) {
+            case "waiting_decision":
+              stagesExecuted += 1;
+              return await finalizeReport({
+                status: "waiting_decision",
+                deliveryEligible: false,
+                failureCode: "decision_pending",
+                stopReason: waiting.stopReason,
+                orchestratorDecision: waiting.orchestratorDecision(pauseAction.decision.decisionId),
+                writeReport: true,
+              });
+            case "stopped": {
+              const current = store.getTask(activeTaskId);
+              return await finalizeReport({
+                status: current?.status === "failed" ? "failed" : "blocked",
+                deliveryEligible: false,
+                failureCode: pauseAction.failureCode,
+                stopReason: pauseAction.reason,
+                orchestratorDecision: pauseAction.reason,
+                writeReport: true,
+              });
+            }
+            default: {
+              const exhaustivePause: never = pauseAction;
+              throw new Error(`Unhandled decision pause action: ${String(exhaustivePause)}`);
+            }
+          }
+        };
+        const latestDesignEvidence = (requirementVersion: number) =>
+          store
+            .listEvidences(activeTaskId)
+            .filter((ev) => ev.evidenceType === "design_report" && ev.requirementVersion === requirementVersion && ev.valid)
+            .at(-1);
+        const resolveIsolatedStageMeta = (reqRecord: ReturnType<typeof store.getRequirementVersion>) => {
+          if (isolatedProjectConfig === null || reqRecord === null) return null;
+          const persistenceRes = isolatedScenario.resolvePersistence(reqRecord, store.listV02CDecisions(activeTaskId));
+          if (persistenceRes.kind !== "resolved") return null;
+          const designEv = latestDesignEvidence(reqRecord.version);
+          const entryFileRaw = designEv?.summary["entryFile"];
+          const entryFile =
+            typeof entryFileRaw === "string" && entryFileRaw.length > 0
+              ? entryFileRaw
+              : (isolatedProjectConfig.allowedPaths[0] ?? "web/src/App.vue");
+          return { persistence: persistenceRes.mode, entryFile, designEv };
+        };
         if (node.nodeType === "design") {
           const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
           if (!req) throw new Error("Requirement version missing for design.");
+          const designIssueKey = `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`;
           if (isolatedProjectConfig !== null) {
             const preTimeoutIso = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
             if (preTimeoutIso !== null) return preTimeoutIso;
@@ -1734,28 +1845,30 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               }
               if (isoDesign.kind === "needs_decision") {
                 assertNotCancelled("isolated requirement ambiguity persistence");
-                orchestrator.abortAttempt({
-                  taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
-                  outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: isoDesign.question, resultSummary: isoDesign.description, exitConfirmed: true, artifactSealed: false, elapsedMs: settled.elapsedMs,
-                });
-                const decision = orchestrator.requestDecision({
-                  taskId: activeTaskId,
-                  issueKey: `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`,
-                  nodeId: node.nodeId,
-                  attemptId: attempt.attemptId,
-                  requirementVersion: taskBefore.currentRequirementVersion,
+                const pauseAction = orchestrator.pauseAttemptForDecision({
+                  node,
+                  attempt,
+                  elapsedMs: settled.elapsedMs,
+                  exitConfirmed: true,
+                  issueKey: designIssueKey,
                   question: isoDesign.question,
                   description: isoDesign.description,
                   options: isoDesign.options,
                   recommendedOption: isoDesign.recommendedOption,
                   evidenceRefs: [...isoDesign.evidenceRefs, node.nodeId],
+                  failureCode: "requirement_ambiguous",
+                  errorSummary: isoDesign.question,
+                  resultSummary: isoDesign.description,
+                  beforeCommitHook: () => options.testHooks?.beforeDecisionPauseCommit?.(stageHookInfo),
                 });
-                if (!decision.ok || decision.decision === null) throw new Error(decision.reason);
-                stagesExecuted += 1;
-                return await finalizeReport({
-                  status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "requirement_ambiguity_waiting_for_human", orchestratorDecision: `Local decision ${decision.decision.decisionId} persisted for ${isoDesign.entryFile}; task paused before developer dispatch with zero model polling.`, writeReport: true,
+                return await finalizeDecisionPause(pauseAction, {
+                  stopReason: "requirement_ambiguity_waiting_for_human",
+                  orchestratorDecision: (decisionId) =>
+                    `Local decision ${decisionId} persisted for ${isoDesign.entryFile}; task paused before developer dispatch with zero model polling.`,
                 });
               }
+              const exhaustiveIsoDesign: never = isoDesign;
+              throw new Error(`Unhandled non-ready isolated design state: ${String(exhaustiveIsoDesign)}`);
             }
             const designId = makeId("v02c-design", clock.now());
             const dirAbs = path.join(reportEvidenceBaseDir, designId);
@@ -1776,11 +1889,13 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             });
           } else {
           const design = runtime ? await runRole({ requirement: req.rawRequirement, mandatory: V02B_FROZEN_ACCEPTANCE_CRITERIA }) : null;
-          const triggerAmbiguity = design?.data["ambiguous"] === true || (taskBefore.currentRequirementVersion === 1) && (
-            effectiveScenario === "human_ambiguity" ||
-            effectiveScenario === "human_wait" ||
-            effectiveFaults.ambiguityAt === "design"
-          );
+          const triggerAmbiguity =
+            design?.data["ambiguous"] === true ||
+            (!hasResolvedDecisionForIssue(designIssueKey, node.requirementVersion) &&
+              taskBefore.currentRequirementVersion === 1 &&
+              (effectiveScenario === "human_ambiguity" ||
+                effectiveScenario === "human_wait" ||
+                effectiveFaults.ambiguityAt === "design"));
           const preTimeout = await timeoutIfPlannedExceeds({
             node,
             attempt,
@@ -1796,26 +1911,26 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               plannedMs: effectiveScenario === "human_wait" && !runtime ? 0 : plannedMs,
             });
             if (budget.timedOut) return budget.result;
-            orchestrator.abortAttempt({
-              taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken,
-              outcome: "blocked", failureCode: "requirement_ambiguous", errorSummary: "Designer cannot uniquely resolve clear-filter semantics for legacy cached state.", resultSummary: "Requirement ambiguity requires local human adjudication; no code was changed.", exitConfirmed: true, artifactSealed: false, elapsedMs: budget.elapsedMs,
-            });
-            const decision = orchestrator.requestDecision({
-              taskId: activeTaskId,
-              issueKey: `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`,
-              nodeId: node.nodeId,
-              attemptId: attempt.attemptId,
-              requirementVersion: taskBefore.currentRequirementVersion,
+            const pauseAction = orchestrator.pauseAttemptForDecision({
+              node,
+              attempt,
+              elapsedMs: budget.elapsedMs,
+              exitConfirmed: true,
+              issueKey: designIssueKey,
               question: "清除筛选后，旧本地存储中的 uncertain 是否还能恢复筛选？",
               description: "冻结需求要求清除后刷新显示全部，但没有说明旧本地缓存与 URL 冲突时的优先级。需要本地人工裁决后再继续，不调用模型查询进度。",
-              options: buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: taskBefore.configSnapshot["v02c"] !== undefined ? V02B_DEFAULT_RAW_REQUIREMENT : V02B_DEFAULT_RAW_REQUIREMENT }),
+              options: buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: V02B_DEFAULT_RAW_REQUIREMENT }),
               recommendedOption: "url_only",
               evidenceRefs: [`requirement:v${String(taskBefore.currentRequirementVersion)}`, node.nodeId],
+              failureCode: "requirement_ambiguous",
+              errorSummary: "Designer cannot uniquely resolve clear-filter semantics for legacy cached state.",
+              resultSummary: "Requirement ambiguity requires local human adjudication; no code was changed.",
+              beforeCommitHook: () => options.testHooks?.beforeDecisionPauseCommit?.(stageHookInfo),
             });
-            if (!decision.ok || decision.decision === null) throw new Error(decision.reason);
-            stagesExecuted += 1;
-            return await finalizeReport({
-              status: "waiting_decision", deliveryEligible: false, failureCode: "decision_pending", stopReason: "requirement_ambiguity_waiting_for_human", orchestratorDecision: `Local decision ${decision.decision.decisionId} persisted; task paused before freezing ambiguous requirement, compute slot released.`, writeReport: true,
+            return await finalizeDecisionPause(pauseAction, {
+              stopReason: "requirement_ambiguity_waiting_for_human",
+              orchestratorDecision: (decisionId) =>
+                `Local decision ${decisionId} persisted; task paused before freezing ambiguous requirement, compute slot released.`,
             });
           }
           const frozen = design ? parseDesign(design.data) : null;
@@ -1846,6 +1961,56 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           if (req === null || req.status !== "frozen") throw new Error("Frozen requirement missing for Tester.");
           const previous = orchestrator.latestPlanArtifacts(activeTaskId, node.requirementVersion);
           const revision = node.round;
+          const testPlanIssueKey = `ambiguity:req-v${String(node.requirementVersion)}:test_plan`;
+          const triggerTestPlanAmbiguity =
+            node.requirementVersion === 1 &&
+            revision === 1 &&
+            (effectiveScenario === "human_ambiguity_test_plan" || effectiveFaults.ambiguityAt === "test_plan") &&
+            !hasResolvedDecisionForIssue(testPlanIssueKey, node.requirementVersion);
+          if (triggerTestPlanAmbiguity) {
+            assertNotCancelled("test plan ambiguity persistence");
+            const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+            if (settled.timedOut) return settled.result;
+            const designEv = latestDesignEvidence(node.requirementVersion);
+            const isoMeta = resolveIsolatedStageMeta(req);
+            const optionsList = isoMeta !== null && isolatedProjectConfig !== null
+              ? isolatedScenario.stageDecisionOptions({
+                  stage: "test_plan",
+                  entryFile: isoMeta.entryFile,
+                  baselineRef: isolatedProjectConfig.headSha,
+                  requirement: req,
+                  persistence: isoMeta.persistence,
+                })
+              : buildV02CTesterDecisionOptions({ decisionId: "待本地裁决" });
+            const recommendedOption = isoMeta !== null ? "keep_current_requirement" : "keep_url_and_memory_scope";
+            const evidenceRefs = [
+              ...(designEv !== undefined ? [designEv.evidenceId] : []),
+              `requirement:v${String(node.requirementVersion)}`,
+              node.nodeId,
+            ];
+            const pauseAction = orchestrator.pauseAttemptForDecision({
+              node,
+              attempt,
+              elapsedMs: settled.elapsedMs,
+              exitConfirmed: true,
+              issueKey: testPlanIssueKey,
+              question: "独立测试方案是否只需覆盖当前冻结的刷新边界，还是需要升级需求禁止历史缓存回写？",
+              description: "测试角色在编制独立验收用例时发现刷新恢复边界存在两种解释。确认边界前不生成最终测试方案、不派发开发、不轮询模型，请本地裁决后继续。",
+              options: optionsList,
+              recommendedOption,
+              evidenceRefs,
+              criterionIds: ["AC-2"],
+              failureCode: "requirement_ambiguous",
+              errorSummary: "Tester requires local human clarification on refresh persistence scope before sealing the test plan.",
+              resultSummary: "Tester paused for local human decision before sealing the independent test plan.",
+              beforeCommitHook: () => options.testHooks?.beforeDecisionPauseCommit?.(stageHookInfo),
+            });
+            return await finalizeDecisionPause(pauseAction, {
+              stopReason: "tester_decision_waiting_for_human",
+              orchestratorDecision: (decisionId) =>
+                `Local decision ${decisionId} persisted at test_plan; compute slot released while repository mutex retained.`,
+            });
+          }
           const supplementalCases: readonly V02CSupplementalCase[] = revision > 1 ? [V02C_SUPPLEMENTAL_CASE_SET_FILTER_NULL] : [];
           const previousPlanVersion = previous?.plan.verificationPlanVersion ?? null;
           const supplementRequest = runtime && revision > 1 ? store.listV02CDisagreements(activeTaskId)
@@ -1895,6 +2060,57 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           if (preTimeout !== null) return preTimeout;
           const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
           if (req === null || req.sourceDesignId === null) throw new Error("Design binding missing for Developer.");
+          const developIssueKey = `ambiguity:req-v${String(node.requirementVersion)}:develop`;
+          const triggerDevelopAmbiguity =
+            node.requirementVersion === 1 &&
+            node.round === 1 &&
+            (effectiveScenario === "human_ambiguity_develop" || effectiveFaults.ambiguityAt === "develop") &&
+            !hasResolvedDecisionForIssue(developIssueKey, node.requirementVersion);
+          if (triggerDevelopAmbiguity) {
+            assertNotCancelled("developer ambiguity persistence");
+            const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+            if (settled.timedOut) return settled.result;
+            const designEv = latestDesignEvidence(node.requirementVersion);
+            const isoMeta = resolveIsolatedStageMeta(req);
+            const optionsList = isoMeta !== null && isolatedProjectConfig !== null
+              ? isolatedScenario.stageDecisionOptions({
+                  stage: "develop",
+                  entryFile: isoMeta.entryFile,
+                  baselineRef: isolatedProjectConfig.headSha,
+                  requirement: req,
+                  persistence: isoMeta.persistence,
+                })
+              : buildV02CDeveloperDecisionOptions({ decisionId: "待本地裁决" });
+            const recommendedOption = isoMeta !== null ? "keep_current_requirement" : "reuse_existing_filter_module";
+            // Developer remains strictly isolated from Tester test_plan and independent_cases.
+            const evidenceRefs = [
+              ...(designEv !== undefined ? [designEv.evidenceId] : []),
+              `requirement:v${String(node.requirementVersion)}`,
+              node.nodeId,
+            ];
+            const pauseAction = orchestrator.pauseAttemptForDecision({
+              node,
+              attempt,
+              elapsedMs: settled.elapsedMs,
+              exitConfirmed: true,
+              issueKey: developIssueKey,
+              question: "开发实现应沿用现有筛选模块最小改动，还是升级需求强制显式清理全部历史状态？",
+              description: "开发角色仅依据冻结设计与需求评估改动范围，未读取独立测试方案。继续修改前需本地确认实现边界，等待期间不写入目标仓、不轮询模型。",
+              options: optionsList,
+              recommendedOption,
+              evidenceRefs,
+              criterionIds: ["AC-3"],
+              failureCode: "requirement_ambiguous",
+              errorSummary: "Developer requires local human decision on implementation scope before generating a candidate.",
+              resultSummary: "Developer paused for local human decision before generating a candidate.",
+              beforeCommitHook: () => options.testHooks?.beforeDecisionPauseCommit?.(stageHookInfo),
+            });
+            return await finalizeDecisionPause(pauseAction, {
+              stopReason: "developer_decision_waiting_for_human",
+              orchestratorDecision: (decisionId) =>
+                `Local decision ${decisionId} persisted at develop; no candidate generated and compute slot released.`,
+            });
+          }
           const handoff = orchestrator.resolveReworkHandoff(activeTaskId, node.requirementVersion, node.round);
           const devRunId = makeId(`dev-v02c-r${String(node.round)}`, clock.now());
           const developerSessionId = runtime ? attempt.attemptId : makeId(`sess-dev-v02c-r${String(node.round)}`, clock.now());
@@ -2171,19 +2387,22 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             : buildMockParticipantSummary("developer", devReport.developerSessionId);
           if (!devParticipant || devParticipant.runId !== devReport.developerSessionId) throw new Error("Developer identity mismatch.");
           const boundCandidateDiff = await readBound(candidate.diffPath, candidate.diffSha256);
+          const resolvedDecisions = effectiveResolvedDecisions(node.requirementVersion);
           const reviewed = runtime ? await runRole({
             requirement: req.rawRequirement, criteria: req.acceptanceCriteria, summary: req.frozenRequirementSummary,
             diff: boundCandidateDiff,
             candidateDigest: candidate.candidateDigest, cases: verReport.cases,
+            resolvedDecisions,
           }) : null;
           const judgement = reviewed ? parseReview(reviewed.data) : null;
           const reviewerSessionId = reviewed?.participant.runId ?? makeId(`sess-reviewer-v02c-r${String(candidate.round)}`, clock.now());
           const revParticipant = reviewed?.participant ?? buildMockParticipantSummary("reviewer", reviewerSessionId);
           const independence = evaluateCrossModelIndependence(devParticipant, revParticipant, effectiveIndependencePolicy);
           const planRevision = planArtifacts.plan.planRevision ?? 1;
+          const reviewIssueKey = `ambiguity:req-v${String(node.requirementVersion)}:review`;
           const triggerAmbiguity = (node.requirementVersion === 1) && (
             effectiveScenario === "human_ambiguity_review" || effectiveFaults.ambiguityAt === "review"
-          );
+          ) && !hasResolvedDecisionForIssue(reviewIssueKey, node.requirementVersion);
           const triggerSupplement = planRevision === 1 && (
             effectiveScenario === "supplement_defect" || effectiveScenario === "supplement_correct"
           );
@@ -2192,6 +2411,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
                 config: isolatedProjectConfig,
                 requirement: req,
                 decisions: store.listV02CDecisions(activeTaskId),
+                resolvedDecisions,
                 candidate,
                 diffText: boundCandidateDiff,
                 verificationReport: verReport,
@@ -2217,7 +2437,13 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
                   : judgement?.verdict ?? "approve";
           const verCases = new Map(verReport.cases.map((item) => [item.criterionId, item]));
           const criteriaResults = isoReviewAudit !== null
-            ? isoReviewAudit.criteriaResults
+            ? (disposition === "requirement_ambiguous"
+                ? isoReviewAudit.criteriaResults.map((item) =>
+                    item.id === "AC-3"
+                      ? { id: item.id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves clear-filter boundary ambiguous; local human adjudication required." }
+                      : item,
+                  )
+                : isoReviewAudit.criteriaResults)
             : judgement?.results ?? req.acceptanceCriteria.map((ac) => {
                 const id = ac.id.trim(); const vc = verCases.get(id);
                 if (disposition === "insufficient_evidence" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Reviewer requires supplemental evidence for setFilter(null) clearing and persisted-state isolation." };
@@ -2229,9 +2455,12 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const reviewStatus = disposition === "approve" && deliveryEligible ? "passed" : "blocked";
           const reviewVerdict = disposition === "approve" ? "approve" : disposition === "implementation_defect" ? "request_changes" : "blocked";
           const reviewFailureCode = disposition === "approve" ? null : disposition === "requirement_ambiguous" ? "design_needs_clarification" : disposition === "independence_blocked" ? (independence.failureCode ?? "cross_model_unverified") : "review_changes_requested";
-          const reviewSummary = isoReviewAudit !== null && independence.passed
+          const appliedDecisionSuffix = resolvedDecisions.length > 0
+            ? ` Applied resolved decisions: ${resolvedDecisions.map((d) => `${d.decisionId}=${d.chosenOption}`).join(", ")}.`
+            : "";
+          const reviewSummary = isoReviewAudit !== null && independence.passed && disposition !== "requirement_ambiguous"
             ? isoReviewAudit.summary
-            : judgement && independence.passed ? judgement.summary : disposition === "approve" ? `Fresh-session Reviewer (${reviewerSessionId}) approved candidate ${candidate.candidateId} under plan ${planArtifacts.plan.verificationPlanVersion} (${effectiveIndependencePolicy}).` : disposition === "insufficient_evidence" ? `Reviewer (${reviewerSessionId}) requests supplemental evidence for AC-3; candidate remains unchanged for Tester follow-up.` : disposition === "requirement_ambiguous" ? `Reviewer (${reviewerSessionId}) found AC-3 requirement ambiguity requiring local human adjudication.` : disposition === "independence_blocked" ? `Independent review blocked by policy ${effectiveIndependencePolicy}: ${independence.reason}` : reviewFailureCode ?? "Reviewer requested changes.";
+            : judgement && independence.passed && disposition !== "requirement_ambiguous" ? judgement.summary : disposition === "approve" ? `Fresh-session Reviewer (${reviewerSessionId}) approved candidate ${candidate.candidateId} under plan ${planArtifacts.plan.verificationPlanVersion} (${effectiveIndependencePolicy}).${appliedDecisionSuffix}` : disposition === "insufficient_evidence" ? `Reviewer (${reviewerSessionId}) requests supplemental evidence for AC-3; candidate remains unchanged for Tester follow-up.` : disposition === "requirement_ambiguous" ? `Reviewer (${reviewerSessionId}) found AC-3 requirement ambiguity requiring local human adjudication.` : disposition === "independence_blocked" ? `Independent review blocked by policy ${effectiveIndependencePolicy}: ${independence.reason}` : reviewFailureCode ?? "Reviewer requested changes.";
           const reviewId = makeId(`review-v02c-r${String(candidate.round)}`, clock.now());
           const rel = toRelativeEvidencePath(reviewId, "report.json");
           const dir = path.join(reportEvidenceBaseDir, reviewId);
@@ -2255,9 +2484,29 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           if (settled.timedOut) return settled.result;
           assertNotCancelled("review completion commit");
           const isoFailedIds = isoReviewAudit !== null ? isoReviewAudit.criteriaResults.filter((r) => r.status !== "pass").map((r) => r.id) : [];
+          const isoReviewMeta = disposition === "requirement_ambiguous" ? resolveIsolatedStageMeta(req) : null;
+          const reviewDecisionOptions = isoReviewMeta !== null && isolatedProjectConfig !== null
+            ? isolatedScenario.stageDecisionOptions({
+                stage: "review",
+                entryFile: isoReviewMeta.entryFile,
+                baselineRef: isolatedProjectConfig.headSha,
+                requirement: req,
+                persistence: isoReviewMeta.persistence,
+              })
+            : buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: req.rawRequirement });
+          const reviewRecommendedOption = isoReviewMeta !== null ? "keep_current_requirement" : "url_only";
           const action = orchestrator.commitReview({
             node, attempt, elapsedMs: settled.elapsedMs, candidate, report: reviewReport, reportRelPath: rel, reportSha256: sha256(reviewJson), disposition, requestedCriteriaIds: isoReviewAudit !== null ? (isoFailedIds.length > 0 ? isoFailedIds : ["AC-4"]) : judgement ? judgement.results.filter(r => r.status !== "pass").map(r => r.id) : ["AC-3"], reviewSessionReason: isoReviewAudit !== null ? (isoReviewAudit.findings.join(" ; ") || isoReviewAudit.summary) : judgement?.summary ?? "reviewer_evidence_insufficient_set_filter_null",
-            ...(disposition === "requirement_ambiguous" ? { decisionRequest: { issueKey: `ambiguity:req-v${String(node.requirementVersion)}:review`, question: "清除筛选后，旧本地存储中的 uncertain 是否还能恢复筛选？", description: "Reviewer 发现冻结验收单 AC-3 没有明确旧缓存恢复规则，不能由模型多数同意或人工口头批准绕过；需选择澄清后的需求版本，旧测试、审查和授权将全部失效。", options: buildV02CAmbiguityOptions({ decisionId: "待本地裁决", baseRawRequirement: req.rawRequirement }), recommendedOption: "url_only" } } : {}),
+            ...(disposition === "requirement_ambiguous" ? {
+              decisionRequest: {
+                issueKey: reviewIssueKey,
+                question: "清除筛选后，旧本地存储中的 uncertain 是否还能恢复筛选？",
+                description: "Reviewer 发现冻结验收单 AC-3 没有明确旧缓存恢复规则，不能由模型多数同意或人工口头批准绕过；可维持当前冻结需求继续复核，或选择升级需求版本使旧测试、审查与授权失效重跑。",
+                options: reviewDecisionOptions,
+                recommendedOption: reviewRecommendedOption,
+              },
+              beforeDecisionPauseCommit: () => options.testHooks?.beforeDecisionPauseCommit?.(stageHookInfo),
+            } : {}),
           });
           if (action.kind === "approved") {
             await options.testHooks?.afterStageCommitted?.(stageHookInfo);

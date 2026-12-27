@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildV02CConfigSnapshot, resumeV02CFourRoleTask, runV02CFourRoleTask } from "./v02cRunner.js";
 import { ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
-import { V02COrchestrator } from "./v02cOrchestrator.js";
+import { MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote, V02COrchestrator } from "./v02cOrchestrator.js";
 import { matchesWorkbenchExecutionProfile } from "./taskOrchestrator.js";
 import { resolveV02CLimits } from "./v02cPolicies.js";
 import { V02C_LIMIT_DEFAULTS, V02C_SCENARIOS, type V02CDecisionRecord, type V02CLimits, type V02CRunTestHooks, type V02CScenario, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
@@ -284,6 +284,7 @@ interface InFlightTaskEntry {
 
 interface CleanDecisionActionInput {
   readonly option: string;
+  readonly note: string | null;
   readonly expectedStateVersion?: number;
   readonly expectedRequirementVersion?: number;
   readonly autoResume: boolean;
@@ -301,6 +302,7 @@ interface CleanResumeActionInput {
 
 const DECISION_ACTION_KEYS = new Set([
   "option",
+  "note",
   "expectedStateVersion",
   "expectedRequirementVersion",
   "autoResume",
@@ -333,6 +335,18 @@ function cleanDecisionActionInput(raw: unknown): CleanDecisionActionInput {
   if (option.length === 0 || option.length > 80 || /[\u0000-\u001f\u007f]/.test(option)) {
     throw new WorkbenchTaskError(400, "validation_error", "option 必须是 1-80 位有效选项标识。");
   }
+  const rawNote = raw["note"];
+  if (rawNote !== undefined && rawNote !== null && typeof rawNote !== "string") {
+    throw new WorkbenchTaskError(400, "validation_error", "note 必须是字符串或 null。");
+  }
+  const noteCheck = normalizeDecisionNote(rawNote);
+  if (!noteCheck.ok) {
+    throw new WorkbenchTaskError(
+      400,
+      "validation_error",
+      `补充说明无效（最多 ${String(MAX_DECISION_NOTE_LENGTH)} 字符，禁止控制字符）：${noteCheck.reason}`,
+    );
+  }
   const expectedStateVersion = parseOptionalPositiveInt(raw["expectedStateVersion"], "expectedStateVersion");
   const expectedRequirementVersion = parseOptionalPositiveInt(raw["expectedRequirementVersion"], "expectedRequirementVersion");
   const rawAutoResume = raw["autoResume"];
@@ -341,6 +355,7 @@ function cleanDecisionActionInput(raw: unknown): CleanDecisionActionInput {
   }
   return {
     option,
+    note: noteCheck.value,
     autoResume: rawAutoResume === true,
     ...(expectedStateVersion !== undefined ? { expectedStateVersion } : {}),
     ...(expectedRequirementVersion !== undefined ? { expectedRequirementVersion } : {}),
@@ -1755,6 +1770,7 @@ export class WorkbenchTaskService {
       !inFlight &&
       task.status === "waiting_decision" &&
       recoveryInspection?.verdict === "waiting_decision" &&
+      recoveryInspection.failureCodes.includes("decision_pending") &&
       activePendingDecisions.length > 0;
     let canCancel = false;
     let cancelDisabledReason: string | null = null;
@@ -2242,9 +2258,14 @@ export class WorkbenchTaskService {
     const execution = Promise.resolve()
       .then(async () => {
         const runHooks = this.testHooks !== undefined &&
-          (this.testHooks.onStageStarted !== undefined || this.testHooks.afterStageCommitted !== undefined)
+          (this.testHooks.onStageStarted !== undefined ||
+            this.testHooks.beforeDecisionPauseCommit !== undefined ||
+            this.testHooks.afterStageCommitted !== undefined)
           ? {
               ...(this.testHooks.onStageStarted !== undefined ? { onStageStarted: this.testHooks.onStageStarted } : {}),
+              ...(this.testHooks.beforeDecisionPauseCommit !== undefined
+                ? { beforeDecisionPauseCommit: this.testHooks.beforeDecisionPauseCommit }
+                : {}),
               ...(this.testHooks.afterStageCommitted !== undefined ? { afterStageCommitted: this.testHooks.afterStageCommitted } : {}),
             }
           : undefined;
@@ -2538,6 +2559,7 @@ export class WorkbenchTaskService {
         existingDecision.taskId === taskId &&
         existingDecision.status === "resolved" &&
         existingDecision.chosenOption === input.option &&
+        existingDecision.userNote === input.note &&
         (input.expectedRequirementVersion === undefined ||
           input.expectedRequirementVersion === existingDecision.requirementVersion);
       if (!isIdempotentSameOption && existingDecision !== null && existingDecision.taskId === taskId) {
@@ -2571,12 +2593,13 @@ export class WorkbenchTaskService {
         taskId,
         decisionId: normalizedDecisionId,
         option: input.option,
+        note: input.note,
       });
       if (!outcome.accepted) {
         const code = outcome.failureCode ?? "decision_rejected";
         const statusCode = code === "decision_cross_task"
           ? 403
-          : code === "decision_invalid_option"
+          : code === "decision_invalid_option" || code === "decision_invalid_note"
             ? 400
             : 409;
         return {
@@ -2621,6 +2644,7 @@ export class WorkbenchTaskService {
       idempotent: outcome.idempotent,
       decisionId: normalizedDecisionId,
       selectedOption: input.option,
+      userNote: outcome.decision?.userNote ?? input.note,
       resultingRequirementVersion: outcome.resultingRequirementVersion,
       requirementUpgraded,
       reason: outcome.reason,

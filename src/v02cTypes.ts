@@ -10,6 +10,7 @@ import type {
   TaskStatus,
 } from "./stateTypes.js";
 import type {
+  AgentRole,
   CrossModelIndependenceReport,
   IndependencePolicy,
   NumberedAcceptanceCriterion,
@@ -23,6 +24,8 @@ export const V02C_SCENARIOS = [
   "supplement_defect",
   "supplement_correct",
   "human_ambiguity",
+  "human_ambiguity_test_plan",
+  "human_ambiguity_develop",
   "human_ambiguity_review",
   "no_progress",
   "different_defects",
@@ -59,6 +62,7 @@ export const V02C_DECISION_STATUSES = [
 export type V02CDecisionStatus = (typeof V02C_DECISION_STATUSES)[number];
 
 export interface V02CTaskPolicy extends V02CLimits {
+  readonly profileBinding: string | null;
   readonly taskId: string;
   readonly createdAt: string;
   readonly updatedAt: string;
@@ -83,6 +87,9 @@ export interface V02CDecisionRecord {
   readonly decisionId: string;
   readonly taskId: string;
   readonly issueKey: string;
+  readonly sourceRole: AgentRole | null;
+  readonly stageType: NodeType | null;
+  readonly round: number | null;
   readonly nodeId: string | null;
   readonly attemptId: string | null;
   readonly requirementVersion: number;
@@ -97,14 +104,32 @@ export interface V02CDecisionRecord {
   readonly expiresAt: string;
   readonly resolvedAt: string | null;
   readonly chosenOption: string | null;
+  readonly userNote: string | null;
   readonly finalDecisionSummary: string | null;
   readonly resultingRequirementVersion: number | null;
   readonly statusReason: string | null;
 }
 
+export interface V02CResolvedDecisionConclusion {
+  readonly decisionId: string;
+  readonly issueKey: string;
+  readonly sourceRole: AgentRole | null;
+  readonly stageType: NodeType | null;
+  readonly round: number | null;
+  readonly requirementVersion: number;
+  readonly resultingRequirementVersion: number | null;
+  readonly chosenOption: string;
+  readonly chosenLabel: string;
+  readonly chosenImpact: string;
+  readonly requirementUpgraded: boolean;
+}
+
 export interface V02CDecisionRequestInput {
   readonly taskId: string;
   readonly issueKey: string;
+  readonly sourceRole?: AgentRole | null;
+  readonly stageType?: NodeType | null;
+  readonly round?: number | null;
   readonly nodeId?: string | null;
   readonly attemptId?: string | null;
   readonly candidateId?: string | null;
@@ -128,6 +153,7 @@ export interface V02CDecideInput {
   readonly taskId: string;
   readonly decisionId: string;
   readonly option: string;
+  readonly note?: string | null;
 }
 
 export interface V02CDecideResult {
@@ -236,7 +262,7 @@ export interface V02CFailureObservation {
 }
 
 export interface V02CFaults {
-  readonly ambiguityAt?: "design" | "review";
+  readonly ambiguityAt?: "design" | "test_plan" | "develop" | "review";
   readonly verifierTransientFailures?: number;
   readonly environmentFailureKind?: "environment_error" | "permission_denied" | "tool_missing";
   readonly stageDurationsMs?: Partial<Record<"design" | "test_plan" | "develop" | "verify" | "review", number>>;
@@ -303,6 +329,7 @@ export interface V02CStageHookInfo {
 
 export interface V02CRunTestHooks {
   readonly onStageStarted?: (info: V02CStageHookInfo) => void | Promise<void>;
+  readonly beforeDecisionPauseCommit?: (info: V02CStageHookInfo) => void;
   readonly afterStageCommitted?: (info: V02CStageHookInfo) => void | Promise<void>;
 }
 

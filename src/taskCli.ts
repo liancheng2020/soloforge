@@ -84,6 +84,7 @@ export interface TaskCliFlags {
   readonly v02cScenario?: V02CScenario;
   readonly decisionId?: string;
   readonly decisionOption?: string;
+  readonly decisionNote?: string;
   readonly maxStageMs?: number;
   readonly maxTaskMs?: number;
   readonly maxReworkRounds?: number;
@@ -1414,8 +1415,11 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       else {
         const lines = [`Task ${taskId}: ${String(decisions.length)} decision(s), pending=${pending?.decisionId ?? "(none)"}`];
         for (const item of decisions) {
+          const sourceMeta = [item.sourceRole, item.stageType, item.round !== null ? `r${String(item.round)}` : null]
+            .filter((part): part is string => part !== null)
+            .join("/");
           lines.push(
-            `- ${item.decisionId} [${item.status}] req=v${String(item.requirementVersion)} candidate=${item.candidateId ?? "(none)"} expires=${item.expiresAt} chosen=${item.chosenOption ?? "(none)"} resultingReq=${item.resultingRequirementVersion === null ? "(none)" : `v${String(item.resultingRequirementVersion)}`}`,
+            `- ${item.decisionId} [${item.status}]${sourceMeta.length > 0 ? ` source=${sourceMeta}` : ""} req=v${String(item.requirementVersion)} candidate=${item.candidateId ?? "(none)"} expires=${item.expiresAt} chosen=${item.chosenOption ?? "(none)"} resultingReq=${item.resultingRequirementVersion === null ? "(none)" : `v${String(item.resultingRequirementVersion)}`}${item.userNote !== null ? ` note=${redactText(item.userNote)}` : ""}`,
           );
           if (item.status === "pending") {
             lines.push(`  Q: ${redactText(item.question)}`);
@@ -1444,7 +1448,12 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
       const task = store.getTask(taskId);
       const evidenceDir = task !== null ? path.resolve(task.evidenceDir) : path.resolve(flags.evidenceBaseDir);
       const orchestrator = new V02COrchestrator(store, evidenceDir);
-      const result = orchestrator.decide({ taskId, decisionId: flags.decisionId, option: flags.decisionOption });
+      const result = orchestrator.decide({
+        taskId,
+        decisionId: flags.decisionId,
+        option: flags.decisionOption,
+        ...(flags.decisionNote !== undefined ? { note: flags.decisionNote } : {}),
+      });
       if (flags.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       else {
         process.stdout.write(

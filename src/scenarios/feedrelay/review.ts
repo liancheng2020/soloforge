@@ -1,7 +1,7 @@
 import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../pathPolicy.js";
 import type { CandidateRecord, RequirementVersionRecord } from "../../stateTypes.js";
 import type { V02BVerificationReport } from "../../v02bVerifier.js";
-import type { V02CDecisionRecord, V02CHardCheckResult } from "../../v02cTypes.js";
+import type { V02CDecisionRecord, V02CHardCheckResult, V02CResolvedDecisionConclusion } from "../../v02cTypes.js";
 import type { V03CIsolatedProjectConfig } from "../../isolatedWorkspace.js";
 import { resolveIsolatedPersistenceMode } from "./intent.js";
 
@@ -33,6 +33,7 @@ export function reviewIsolatedPracticeCandidate(params: {
   readonly config: V03CIsolatedProjectConfig;
   readonly requirement: RequirementVersionRecord;
   readonly decisions: readonly V02CDecisionRecord[];
+  readonly resolvedDecisions?: readonly V02CResolvedDecisionConclusion[];
   readonly candidate: CandidateRecord;
   readonly diffText: string;
   readonly verificationReport: V02BVerificationReport;
@@ -163,6 +164,9 @@ export function reviewIsolatedPracticeCandidate(params: {
     };
   });
 
+  const appliedDecisionSummary = (params.resolvedDecisions ?? []).length > 0
+    ? ` Applied resolved decisions: ${(params.resolvedDecisions ?? []).map((item) => `${item.decisionId}=${item.chosenOption}`).join(", ")}.`
+    : "";
   const approved = findings.length === 0 && criteriaResults.every((item) => item.status === "pass");
   return {
     approved,
@@ -170,8 +174,8 @@ export function reviewIsolatedPracticeCandidate(params: {
     findings,
     criteriaResults,
     summary: approved
-      ? `Fresh-session Reviewer (${params.reviewerSessionId}) verified diff, constraints, frozen decision (${persistenceRes.kind === "resolved" ? persistenceRes.mode : "unknown"}), hard checks, and programmatic evidence for candidate ${params.candidate.candidateId} under plan ${params.verificationPlanVersion} (${params.independencePolicy}).`
-      : `Fresh-session Reviewer (${params.reviewerSessionId}) rejected candidate ${params.candidate.candidateId} (green tests cannot override violations): ${findings.join(" ; ")}`,
+      ? `Fresh-session Reviewer (${params.reviewerSessionId}) verified diff, constraints, frozen decision (${persistenceRes.kind === "resolved" ? persistenceRes.mode : "unknown"}), hard checks, and programmatic evidence for candidate ${params.candidate.candidateId} under plan ${params.verificationPlanVersion} (${params.independencePolicy}).${appliedDecisionSummary}`
+      : `Fresh-session Reviewer (${params.reviewerSessionId}) rejected candidate ${params.candidate.candidateId} (green tests cannot override violations): ${findings.join(" ; ")}${appliedDecisionSummary}`,
   };
 }
 

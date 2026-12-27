@@ -212,8 +212,8 @@ describe("SoloForge V02-C offline disagreements, local adjudication and executio
     await withTempDir(async (tmpDir) => {
       const evidenceDir = path.join(tmpDir, "runs");
       const dbPath = path.join(tmpDir, "state.sqlite");
-      const clock = createManualV02CClock(1_800_000_000_000);
-      const paused = await runV02CFourRoleTask({ evidenceBaseDir: evidenceDir, stateDbPath: dbPath, scenario: "human_ambiguity_review", clock });
+      // The separate CLI that submits the decision uses the system clock too.
+      const paused = await runV02CFourRoleTask({ evidenceBaseDir: evidenceDir, stateDbPath: dbPath, scenario: "human_ambiguity_review" });
       const pausedReport = requireReport(paused);
       assert.equal(pausedReport.pendingDecisionId !== null, true);
       const oldCandidateId = pausedReport.candidates[0]!.candidateId;
@@ -728,7 +728,7 @@ describe("SoloForge V02-C offline disagreements, local adjudication and executio
       const hardStore = new SqliteStateStore({ dbPath: hardDb });
       try {
         const orch = new V02COrchestrator(hardStore, hardDir);
-        const requested = orch.requestDecision({
+        const request = {
           taskId: blocked.taskId,
           issueKey: "manual-review:req-v1:hard-check",
           candidateId: blockedReport.candidates[0]!.candidateId,
@@ -737,7 +737,30 @@ describe("SoloForge V02-C offline disagreements, local adjudication and executio
           options: [{ option: "waive", label: "Attempt waiver", impact: "Creates R2 and re-evaluates all hard checks; cannot grant delivery by itself.", recommended: false, requirementChange: { reason: "Counterexample waiver attempt", rawRequirementSuffix: "\n[人工裁决] Counterexample waiver attempt.", frozenRequirementSummary: `${blockedReport.baselineRef} waiver attempt`, acceptanceCriteria: V02B_FROZEN_ACCEPTANCE_CRITERIA } }],
           recommendedOption: "waive",
           evidenceRefs: [blockedReport.candidates[0]!.diffPath],
-        });
+        };
+        const task = hardStore.getTask(blocked.taskId)!;
+        assert.equal(hardStore.getWorkspaceLease(task.workspaceKey), null);
+        const invalid = orch.requestDecision({ ...request, stageType: "design", sourceRole: "developer" });
+        assert.equal(invalid.failureCode, "decision_invalid_option");
+        assert.equal(hardStore.getWorkspaceLease(task.workspaceKey), null);
+        assert.equal(hardStore.listV02CDecisions(blocked.taskId).length, 0);
+        assert.deepEqual(hardStore.getTask(blocked.taskId), task);
+        const design = hardStore.listNodes(blocked.taskId).find(n => n.nodeType === "design")!;
+        const other = hardStore.listAttempts(blocked.taskId).find(a => a.nodeId !== design.nodeId)!;
+        const events = hardStore.listEvents(blocked.taskId);
+        for (const fields of [
+          { requirementVersion: 2 }, { candidateId: "missing" }, { nodeId: design.nodeId, candidateId: null },
+          { nodeId: design.nodeId, attemptId: other.attemptId, candidateId: null },
+          { candidateId: null, options: [{ option: "waive", label: "Invalid", impact: "No ready node", recommended: true }] },
+          { options: [{ option: "waive", label: "Invalid", impact: "Keep rejected candidate", recommended: true }] },
+        ]) {
+          assert.equal(orch.requestDecision({ ...request, ...fields }).ok, false);
+          assert.equal(hardStore.getWorkspaceLease(task.workspaceKey), null);
+          assert.deepEqual(hardStore.getTask(blocked.taskId), task);
+          assert.deepEqual(hardStore.listEvents(blocked.taskId), events);
+          assert.equal(hardStore.listV02CDecisions(blocked.taskId).length, 0);
+        }
+        const requested = orch.requestDecision(request);
         assert.equal(requested.ok, true);
         const decided = orch.decide({ taskId: blocked.taskId, decisionId: requested.decision!.decisionId, option: "waive" });
         assert.equal(decided.accepted, true);

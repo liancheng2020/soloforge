@@ -21,7 +21,22 @@ import {
 } from "./v02cTypes.js";
 import type { CandidateRecord, EvidenceRecord, NodeRole } from "./stateTypes.js";
 import type { SqliteStateStore } from "./stateStore.js";
-import type { FailureCode } from "./types.js";
+import { AGENT_ROLES, type AgentRole, isRecord, type FailureCode } from "./types.js";
+
+type StoredRoleLaunchLimits = Readonly<Partial<Record<AgentRole, number>>>;
+
+export function parseStoredRoleLaunchLimits(value: unknown): StoredRoleLaunchLimits | null {
+  if (!isRecord(value)) return null;
+  const result: Partial<Record<AgentRole, number>> = {};
+  if (Object.keys(value).some((key) => !AGENT_ROLES.some((role) => role === key))) return null;
+  for (const role of AGENT_ROLES) {
+    if (!Object.hasOwn(value, role)) continue;
+    const item = value[role];
+    if (typeof item !== "number" || !Number.isSafeInteger(item) || item < 1 || item > 4) return null;
+    result[role] = item;
+  }
+  return result;
+}
 
 export const V02C_LIMIT_CEILINGS = {
   maxStageMs: 15 * 60 * 1000,
@@ -216,6 +231,7 @@ export function checkV02CDispatchQuota(params: {
   readonly roleLimit?: number | null;
   readonly logicalRound?: number;
   readonly safeRetry: boolean;
+  readonly decisionContinuation?: boolean;
 }): V02CDispatchQuotaDenial | null {
   const { usage } = params;
   if (usage.elapsedExecutionMs >= usage.limits.maxTaskMs) {
@@ -224,7 +240,7 @@ export function checkV02CDispatchQuota(params: {
       reason: `Task cumulative execution time ${String(usage.elapsedExecutionMs)}ms exhausted the persisted limit ${String(usage.limits.maxTaskMs)}ms.`,
     };
   }
-  if (params.category === "role_start") {
+  if (params.category === "role_start" && params.decisionContinuation !== true) {
     if (usage.roleStarts >= usage.limits.maxRoleStarts) {
       return {
         failureCode: "execution_limit_exceeded",
@@ -514,6 +530,89 @@ export function buildV02CAmbiguityOptions(params: {
         rawRequirementSuffix: `${suffix} 选项 local_cache_cleared：允许本地筛选缓存，但显式清除必须清掉 URL、内存与缓存中的旧值。`,
         frozenRequirementSummary: `${V02B_FROZEN_REQUIREMENT_SUMMARY} 人工裁决明确：允许本地筛选缓存，但显式清除必须清掉 URL、内存与缓存中的旧值。`,
         acceptanceCriteria: localFallbackCriteria,
+      },
+    },
+    {
+      option: "keep_current_requirement",
+      label: "维持当前冻结需求，仅按既有边界继续",
+      impact:
+        "不升级需求版本；仅继续未完成步骤，不重复扣除已结算配额，也不失效当前版本已有证据与候选。",
+      recommended: false,
+    },
+  ];
+}
+
+export function buildV02CTesterDecisionOptions(params: {
+  readonly decisionId: string;
+}): readonly V02CDecisionOption[] {
+  const baseCriteria = V02B_FROZEN_ACCEPTANCE_CRITERIA;
+  const tightenedCriteria = baseCriteria.map((item) =>
+    item.id === "AC-2"
+      ? {
+          ...item,
+          description:
+            "人工裁决明确：刷新后仅从 URL 参数恢复 uncertain 筛选，禁止静默读取历史本地缓存。",
+        }
+      : item,
+  );
+  const suffix = `\n\n[人工裁决 ${params.decisionId}]`;
+  return [
+    {
+      option: "keep_url_and_memory_scope",
+      label: "按当前冻结需求覆盖 URL 与刷新边界（建议）",
+      impact:
+        "不升级需求版本；保留既有设计冻结，继续生成独立测试方案并执行开发、验证与审阅。",
+      recommended: true,
+    },
+    {
+      option: "tighten_legacy_cache_rule",
+      label: "收紧需求：明确禁止历史缓存静默恢复",
+      impact:
+        "升级需求版本并失效旧版本设计、测试方案、候选与授权，从设计阶段重新冻结并重跑。",
+      recommended: false,
+      requirementChange: {
+        reason: "人工裁决：测试方案阶段收紧缓存边界，禁止刷新后静默读取历史本地缓存。",
+        rawRequirementSuffix: `${suffix} 选项 tighten_legacy_cache_rule：刷新后仅从 URL 参数恢复筛选，禁止静默读取历史本地缓存。`,
+        frozenRequirementSummary: `${V02B_FROZEN_REQUIREMENT_SUMMARY} 人工裁决明确：刷新后仅从 URL 参数恢复筛选，禁止静默读取历史本地缓存。`,
+        acceptanceCriteria: tightenedCriteria,
+      },
+    },
+  ];
+}
+
+export function buildV02CDeveloperDecisionOptions(params: {
+  readonly decisionId: string;
+}): readonly V02CDecisionOption[] {
+  const baseCriteria = V02B_FROZEN_ACCEPTANCE_CRITERIA;
+  const explicitClearCriteria = baseCriteria.map((item) =>
+    item.id === "AC-3"
+      ? {
+          ...item,
+          description:
+            "人工裁决明确：显式清除筛选必须同步清理 URL 参数与全部历史状态，刷新后保持展示全部记录。",
+        }
+      : item,
+  );
+  const suffix = `\n\n[人工裁决 ${params.decisionId}]`;
+  return [
+    {
+      option: "reuse_existing_filter_module",
+      label: "按当前冻结需求在现有筛选模块内最小改动（建议）",
+      impact:
+        "不升级需求版本；保留当前设计冻结与独立测试方案，直接继续开发、程序验证与审阅，不重复生成候选。",
+      recommended: true,
+    },
+    {
+      option: "upgrade_contract_for_cache_clearing",
+      label: "升级需求：强制显式清理全部历史筛选状态",
+      impact:
+        "升级需求版本并失效旧版本设计、测试方案、候选与授权，从设计阶段重新冻结并重跑。",
+      recommended: false,
+      requirementChange: {
+        reason: "人工裁决：开发阶段升级清除语义，显式清除必须同步清理全部历史筛选状态。",
+        rawRequirementSuffix: `${suffix} 选项 upgrade_contract_for_cache_clearing：显式清除筛选必须同步清理 URL 与历史状态。`,
+        frozenRequirementSummary: `${V02B_FROZEN_REQUIREMENT_SUMMARY} 人工裁决明确：显式清除筛选必须同步清理 URL 与全部历史状态。`,
+        acceptanceCriteria: explicitClearCriteria,
       },
     },
   ];

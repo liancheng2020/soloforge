@@ -55,6 +55,7 @@ import {
   isNumberedAcceptanceCriterion,
   isRecord,
   isUsageDataSource,
+  type AgentRole,
   type BillingMode,
   type CandidateDigestVersion,
   type ExecutionMode,
@@ -331,6 +332,7 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
           max_role_starts INTEGER NOT NULL,
           max_safe_retries INTEGER NOT NULL,
           decision_ttl_ms INTEGER NOT NULL,
+          profile_binding TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL
         );
@@ -362,6 +364,9 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
           decision_id TEXT PRIMARY KEY,
           task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE RESTRICT,
           issue_key TEXT NOT NULL,
+          source_role TEXT,
+          stage_type TEXT,
+          round INTEGER,
           node_id TEXT,
           attempt_id TEXT,
           requirement_version INTEGER NOT NULL,
@@ -376,6 +381,7 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
           expires_at TEXT NOT NULL,
           resolved_at TEXT,
           chosen_option TEXT,
+          user_note TEXT,
           final_decision_summary TEXT,
           resulting_requirement_version INTEGER,
           status_reason TEXT
@@ -444,6 +450,25 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
         CREATE INDEX IF NOT EXISTS idx_v02c_failures_task
           ON v02c_failure_observations(task_id, requirement_version, id);
       `);
+      // Historical policies stay unbound. Never infer a frozen budget from a mutable snapshot.
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('v02c_task_policies') WHERE name='profile_binding'").get()) {
+        db.exec("ALTER TABLE v02c_task_policies ADD COLUMN profile_binding TEXT;");
+      }
+      const decisionColumns = new Set(
+        (db.prepare("PRAGMA table_info(v02c_decisions)").all() as SqlRow[]).map((row) => asString(row, "name")),
+      );
+      if (!decisionColumns.has("source_role")) {
+        db.exec("ALTER TABLE v02c_decisions ADD COLUMN source_role TEXT;");
+      }
+      if (!decisionColumns.has("stage_type")) {
+        db.exec("ALTER TABLE v02c_decisions ADD COLUMN stage_type TEXT;");
+      }
+      if (!decisionColumns.has("round")) {
+        db.exec("ALTER TABLE v02c_decisions ADD COLUMN round INTEGER;");
+      }
+      if (!decisionColumns.has("user_note")) {
+        db.exec("ALTER TABLE v02c_decisions ADD COLUMN user_note TEXT;");
+      }
     },
   },
 ];
@@ -949,15 +974,34 @@ function parseDecisionOptions(raw: string): readonly V02CDecisionOption[] {
   return options;
 }
 
+function isDecisionSourceRole(value: string): value is AgentRole {
+  return value === "designer" || value === "tester" || value === "developer" || value === "reviewer";
+}
+
 function parseV02CDecisionRow(row: SqlRow): V02CDecisionRecord {
   const status = asString(row, "status");
   if (status !== "pending" && status !== "resolved" && status !== "expired" && status !== "cancelled") {
     throw new Error(`StateStore invalid v02c decision status: ${status}`);
   }
+  const sourceRoleRaw = asNullableString(row, "source_role");
+  if (sourceRoleRaw !== null && !isDecisionSourceRole(sourceRoleRaw)) {
+    throw new Error(`StateStore invalid v02c decision source_role: ${sourceRoleRaw}`);
+  }
+  const stageTypeRaw = asNullableString(row, "stage_type");
+  if (stageTypeRaw !== null && !isNodeType(stageTypeRaw)) {
+    throw new Error(`StateStore invalid v02c decision stage_type: ${stageTypeRaw}`);
+  }
+  const roundRaw = asNullableNumber(row, "round");
+  if (roundRaw !== null && (!Number.isInteger(roundRaw) || roundRaw < 1)) {
+    throw new Error(`StateStore invalid v02c decision round: ${String(roundRaw)}`);
+  }
   return {
     decisionId: asString(row, "decision_id"),
     taskId: asString(row, "task_id"),
     issueKey: asString(row, "issue_key"),
+    sourceRole: sourceRoleRaw,
+    stageType: stageTypeRaw,
+    round: roundRaw,
     nodeId: asNullableString(row, "node_id"),
     attemptId: asNullableString(row, "attempt_id"),
     requirementVersion: asNumber(row, "requirement_version"),
@@ -972,6 +1016,7 @@ function parseV02CDecisionRow(row: SqlRow): V02CDecisionRecord {
     expiresAt: asString(row, "expires_at"),
     resolvedAt: asNullableString(row, "resolved_at"),
     chosenOption: asNullableString(row, "chosen_option"),
+    userNote: asNullableString(row, "user_note"),
     finalDecisionSummary: asNullableString(row, "final_decision_summary"),
     resultingRequirementVersion: asNullableNumber(row, "resulting_requirement_version"),
     statusReason: asNullableString(row, "status_reason"),
@@ -1189,7 +1234,7 @@ export class SqliteStateStore {
     }
   }
 
-  private sanitizeText(value: string): string {
+  sanitizeText(value: string): string {
     return redactText(value, this.extraSecrets);
   }
 
@@ -2526,6 +2571,7 @@ export class SqliteStateStore {
   // ---------------------------------------------------------------------------
 
   upsertV02CTaskPolicy(input: {
+    readonly profileBinding: string;
     readonly taskId: string;
     readonly maxStageMs: number;
     readonly maxTaskMs: number;
@@ -2543,8 +2589,8 @@ export class SqliteStateStore {
       .prepare(
         `INSERT INTO v02c_task_policies (
           task_id, max_stage_ms, max_task_ms, max_rework_rounds, max_role_starts,
-          max_safe_retries, decision_ttl_ms, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_safe_retries, decision_ttl_ms, profile_binding, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(task_id) DO UPDATE SET
           max_stage_ms = excluded.max_stage_ms,
           max_task_ms = excluded.max_task_ms,
@@ -2562,6 +2608,7 @@ export class SqliteStateStore {
         input.maxRoleStarts,
         input.maxSafeRetries,
         input.decisionTtlMs,
+        input.profileBinding,
         createdAt,
         now,
       );
@@ -2586,6 +2633,7 @@ export class SqliteStateStore {
       maxRoleStarts: asNumber(row, "max_role_starts"),
       maxSafeRetries: asNumber(row, "max_safe_retries"),
       decisionTtlMs: asNumber(row, "decision_ttl_ms"),
+      profileBinding: asNullableString(row, "profile_binding"),
       createdAt: asString(row, "created_at"),
       updatedAt: asString(row, "updated_at"),
     };
@@ -2673,6 +2721,9 @@ export class SqliteStateStore {
     readonly decisionId: string;
     readonly taskId: string;
     readonly issueKey: string;
+    readonly sourceRole?: AgentRole | null;
+    readonly stageType?: NodeType | null;
+    readonly round?: number | null;
     readonly nodeId?: string | null;
     readonly attemptId?: string | null;
     readonly requirementVersion: number;
@@ -2689,15 +2740,18 @@ export class SqliteStateStore {
     this.db
       .prepare(
         `INSERT INTO v02c_decisions (
-          decision_id, task_id, issue_key, node_id, attempt_id, requirement_version,
+          decision_id, task_id, issue_key, source_role, stage_type, round, node_id, attempt_id, requirement_version,
           candidate_id, status, question, description, options_json, recommended_option,
           evidence_refs_json, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.decisionId,
         input.taskId,
         input.issueKey,
+        input.sourceRole ?? null,
+        input.stageType ?? null,
+        input.round ?? null,
         input.nodeId ?? null,
         input.attemptId ?? null,
         input.requirementVersion,
@@ -2750,6 +2804,7 @@ export class SqliteStateStore {
     readonly status: V02CDecisionStatus;
     readonly resolvedAt?: string | null;
     readonly chosenOption?: string | null;
+    readonly userNote?: string | null;
     readonly finalDecisionSummary?: string | null;
     readonly resultingRequirementVersion?: number | null;
     readonly statusReason?: string | null;
@@ -2762,7 +2817,7 @@ export class SqliteStateStore {
     this.db
       .prepare(
         `UPDATE v02c_decisions
-         SET status = ?, resolved_at = ?, chosen_option = ?, final_decision_summary = ?,
+         SET status = ?, resolved_at = ?, chosen_option = ?, user_note = ?, final_decision_summary = ?,
              resulting_requirement_version = ?, status_reason = ?
          WHERE decision_id = ?`,
       )
@@ -2770,6 +2825,9 @@ export class SqliteStateStore {
         input.status,
         input.resolvedAt !== undefined ? input.resolvedAt : current.resolvedAt,
         input.chosenOption !== undefined ? input.chosenOption : current.chosenOption,
+        input.userNote !== undefined
+          ? this.sanitizeNullableText(input.userNote)
+          : current.userNote,
         input.finalDecisionSummary !== undefined
           ? this.sanitizeNullableText(input.finalDecisionSummary)
           : current.finalDecisionSummary,

@@ -63,7 +63,7 @@ export function resolveIsolatedPersistenceMode(
   const intent = parseOriginal(original ?? "");
   if (intent.kind === "unsupported") return intent;
   const matches = decisions?.filter((d) => d.taskId === requirement.taskId &&
-    d.status === "resolved" && d.resultingRequirementVersion === requirement.version);
+    d.status === "resolved" && d.requirementVersion < requirement.version && d.resultingRequirementVersion === requirement.version);
   if (matches && matches.length > 1) return unsupported("同一版需求存在多条裁决。");
   const decision = matches?.[0];
   if (suffix === undefined) return decision ? unsupported("冻结需求缺少裁决内容。") : intent;

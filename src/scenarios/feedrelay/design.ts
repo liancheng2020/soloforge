@@ -77,6 +77,56 @@ export function buildIsolatedPersistenceDecisionOptions(params: {
   ];
 }
 
+export function buildIsolatedStageDecisionOptions(params: {
+  readonly stage: "test_plan" | "develop" | "review";
+  readonly entryFile: string;
+  readonly baselineRef: string;
+  readonly requirement: RequirementVersionRecord;
+  readonly persistence: IsolatedPersistenceMode;
+}): readonly V02CDecisionOption[] {
+  const stageLabel =
+    params.stage === "test_plan"
+      ? "测试方案"
+      : params.stage === "develop"
+        ? "开发实现"
+        : "最终审阅";
+  const canUpgrade = params.requirement.version === 1 && !params.requirement.rawRequirement.includes("\n\n[人工裁决]");
+  const upgradeOption: V02CDecisionOption = canUpgrade
+    ? {
+        option: params.persistence,
+        label:
+          params.persistence === "url_only"
+            ? "升级需求版本并再次明确仅 URL 持久化边界"
+            : "升级需求版本并再次明确仅本地存储持久化边界",
+        impact: `升级需求至 R${String(params.requirement.version + 1)} 并失效旧版本设计/测试方案/候选/授权，从设计阶段重新冻结后完整重跑。`,
+        recommended: false,
+        requirementChange: {
+          reason: `本地人工裁决（${stageLabel}阶段）：明确 ${params.persistence} 持久化与清除边界并升级需求版本。`,
+          rawRequirementSuffix:
+            params.persistence === "url_only"
+              ? "\n\n[人工裁决] 选项 url_only：筛选条件仅保留在 URL（可分享链接），刷新与新窗口打开均保留；清除后从 URL 移除该条件，刷新显示全部记录，不改变消息发送行为。"
+              : "\n\n[人工裁决] 选项 local_storage：筛选条件仅保留在浏览器本地存储，不写入 URL、不跨独立浏览器上下文；清除时清空本地存储，刷新显示全部记录，不改变消息发送行为。",
+          frozenRequirementSummary: `在隔离副本基线 ${params.baselineRef.slice(0, 12)} 的 ${params.entryFile} 中增加‘只看结果不确定’筛选（仅保留 status=unknown，排除 sent 与 failed）；经 ${stageLabel}阶段人工裁决明确采用 ${params.persistence} 持久化并在清除后恢复全部记录，不修改后端发送逻辑。`,
+          acceptanceCriteria: buildIsolatedCriteria(params.entryFile, params.persistence),
+        },
+      }
+    : {
+        option: "strict_scope_current_version",
+        label: "按当前版本严格收敛改动与断言边界",
+        impact: "不升级需求版本；仅在当前版本约束内继续未完成步骤，不重复扣除已结算配额。",
+        recommended: false,
+      };
+  return [
+    {
+      option: "keep_current_requirement",
+      label: `按当前冻结需求继续${stageLabel}（建议）`,
+      impact: "不升级需求版本；保留当前版本已冻结设计与证据，仅继续未完成步骤，不重复扣除已结算配额或重复生成候选。",
+      recommended: true,
+    },
+    upgradeOption,
+  ];
+}
+
 export type IsolatedDesignOutcome =
   | {
       readonly kind: "needs_decision";

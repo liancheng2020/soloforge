@@ -153,6 +153,7 @@ interface ParsedFlags {
   readonly v02cScenario?: V02CScenario;
   readonly decisionId?: string;
   readonly decisionOption?: string;
+  readonly decisionNote?: string;
   readonly maxStageMs?: number;
   readonly maxTaskMs?: number;
   readonly maxReworkRounds?: number;
@@ -197,6 +198,7 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
   let v02cScenario: V02CScenario | undefined;
   let decisionId: string | undefined;
   let decisionOption: string | undefined;
+  let decisionNote: string | undefined;
   let maxStageMs: number | undefined;
   let maxTaskMs: number | undefined;
   let maxReworkRounds: number | undefined;
@@ -299,6 +301,8 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
           "supplement_defect",
           "supplement_correct",
           "human_ambiguity",
+          "human_ambiguity_test_plan",
+          "human_ambiguity_develop",
           "human_ambiguity_review",
           "no_progress",
           "different_defects",
@@ -329,6 +333,8 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
           "supplement_defect",
           "supplement_correct",
           "human_ambiguity",
+          "human_ambiguity_test_plan",
+          "human_ambiguity_develop",
           "human_ambiguity_review",
           "no_progress",
           "different_defects",
@@ -351,6 +357,10 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
     } else if (token === "--option") {
       if (next === undefined || next.trim().length === 0) throw new Error("Missing value for --option.");
       decisionOption = next;
+      i += 1;
+    } else if (token === "--note") {
+      if (next === undefined) throw new Error("Missing value for --note.");
+      decisionNote = next;
       i += 1;
     } else if (token === "--evidence-dir") {
       if (next === undefined || next.trim().length === 0) {
@@ -484,6 +494,7 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
     ...(v02cScenario !== undefined ? { v02cScenario } : {}),
     ...(decisionId !== undefined ? { decisionId } : {}),
     ...(decisionOption !== undefined ? { decisionOption } : {}),
+    ...(decisionNote !== undefined ? { decisionNote } : {}),
     ...(maxStageMs !== undefined ? { maxStageMs } : {}),
     ...(maxTaskMs !== undefined ? { maxTaskMs } : {}),
     ...(maxReworkRounds !== undefined ? { maxReworkRounds } : {}),
@@ -1091,6 +1102,7 @@ async function main(): Promise<void> {
         ...(taskFlags.v02cScenario !== undefined ? { v02cScenario: taskFlags.v02cScenario } : {}),
         ...(taskFlags.decisionId !== undefined ? { decisionId: taskFlags.decisionId } : {}),
         ...(taskFlags.decisionOption !== undefined ? { decisionOption: taskFlags.decisionOption } : {}),
+        ...(taskFlags.decisionNote !== undefined ? { decisionNote: taskFlags.decisionNote } : {}),
         ...(taskFlags.maxStageMs !== undefined ? { maxStageMs: taskFlags.maxStageMs } : {}),
         ...(taskFlags.maxTaskMs !== undefined ? { maxTaskMs: taskFlags.maxTaskMs } : {}),
         ...(taskFlags.maxReworkRounds !== undefined ? { maxReworkRounds: taskFlags.maxReworkRounds } : {}),

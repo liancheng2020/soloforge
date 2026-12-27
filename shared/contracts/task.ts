@@ -260,6 +260,7 @@ export interface TaskDecisionActionResult<TTask = TaskView> {
   idempotent: boolean;
   decisionId: string;
   selectedOption: string;
+  userNote: string | null;
   resultingRequirementVersion: number | null;
   requirementUpgraded: boolean;
   reason: string;

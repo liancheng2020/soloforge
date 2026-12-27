@@ -1,15 +1,17 @@
 import { startWorkbenchServer, type WorkbenchServerHandle } from "../src/workbench.js";
 import type { NodeType } from "../src/stateTypes.js";
 
-type CrashMode = "none" | "mid_stage" | "after_commit";
+type CrashMode = "none" | "mid_stage" | "after_commit" | "before_decision_commit";
 
 async function main(): Promise<void> {
   const [dbPath, evidenceBaseDir, webDistDir, rawCrashMode = "none", rawTargetStage = ""] = process.argv.slice(2);
   if (dbPath === undefined || evidenceBaseDir === undefined || webDistDir === undefined) {
-    throw new Error("Usage: v04aServerWorker <dbPath> <evidenceBaseDir> <webDistDir> [none|mid_stage|after_commit] [stage]");
+    throw new Error("Usage: v04aServerWorker <dbPath> <evidenceBaseDir> <webDistDir> [none|mid_stage|after_commit|before_decision_commit] [stage]");
   }
   const crashMode: CrashMode =
-    rawCrashMode === "mid_stage" || rawCrashMode === "after_commit" ? rawCrashMode : "none";
+    rawCrashMode === "mid_stage" || rawCrashMode === "after_commit" || rawCrashMode === "before_decision_commit"
+      ? rawCrashMode
+      : "none";
   const targetStage = rawTargetStage.trim() as NodeType | "";
   const matchesTarget = (nodeType: NodeType): boolean => targetStage === "" || targetStage === nodeType;
 
@@ -39,7 +41,17 @@ async function main(): Promise<void> {
               },
             },
           }
-        : {}),
+        : crashMode === "before_decision_commit"
+          ? {
+              taskTestHooks: {
+                beforeDecisionPauseCommit: (info) => {
+                  if (matchesTarget(info.nodeType)) {
+                    process.kill(process.pid, "SIGKILL");
+                  }
+                },
+              },
+            }
+          : {}),
   });
 
   let closing = false;
