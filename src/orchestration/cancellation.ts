@@ -1,3 +1,4 @@
+import { invalidateDecisionNotificationsForTask } from "../notifications/index.js";
 import { isPidAlive } from "../processExecutor.js";
 import { SqliteStateStore } from "../stateStore.js";
 import { canTransitionCandidate, canTransitionNode, canTransitionTask } from "../stateTypes.js";
@@ -270,6 +271,7 @@ export function cancelTask(
         },
         createdAt: now,
       });
+      invalidateDecisionNotificationsForTask(store, taskId, "decision_cancelled", now);
       return {
         cancelled: false,
         alreadyCancelled: false,
@@ -393,6 +395,7 @@ export function cancelTask(
       },
       createdAt: now,
     });
+    invalidateDecisionNotificationsForTask(store, taskId, "decision_cancelled", now);
 
     return {
       cancelled: true,

@@ -2,6 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { resolveEvidencePath } from "./redaction.js";
+import {
+  enqueueDecisionNotification,
+  invalidateDecisionNotificationsForDecision,
+  invalidateDecisionNotificationsForTask,
+} from "./notifications/index.js";
 import { SqliteStateStore } from "./stateStore.js";
 import {
   canTransitionCandidate,
@@ -458,9 +463,18 @@ export class V02COrchestrator {
           reason: `Cannot request a decision for task ${task.taskId} (${task.status}).`,
         };
       }
+      // Scalar IDs must survive the same redaction as event and option JSON.
+      const stableId = (id: string) =>
+        id.trim().length > 0 && !/[\0\p{Surrogate}]/u.test(id) && this.store.sanitizeText(id) === id;
+      if (!stableId(input.issueKey) || input.options.some(item => !stableId(item.option))) {
+        return {
+          ok: false, deduplicated: false, decision: null, failureCode: "decision_invalid_option",
+          reason: "Decision identifiers must be valid Unicode, non-empty and preserved by audit redaction.",
+        };
+      }
       const optionIds = new Set<string>();
       for (const option of input.options) {
-        if (!option.option.trim() || optionIds.has(option.option)) {
+        if (optionIds.has(option.option)) {
           return {
             ok: false,
             deduplicated: false,
@@ -477,7 +491,7 @@ export class V02COrchestrator {
           deduplicated: false,
           decision: null,
           failureCode: "decision_invalid_option",
-          reason: `Recommended option ${input.recommendedOption} is not one of the offered options.`,
+          reason: "Recommended option is not one of the offered options.",
         };
       }
       const linkedNode = input.nodeId !== undefined && input.nodeId !== null ? this.store.getNode(input.nodeId) : null;
@@ -565,6 +579,7 @@ export class V02COrchestrator {
           statusReason: "Decision expired before reprocessing the same issue.",
         });
         this.appendDecisionEvent(task, "decision_expired", expired);
+        invalidateDecisionNotificationsForDecision(this.store, expired.decisionId, "decision_expired", nowIso);
       }
       const decisionId = makeId("decision", nowMs);
       const decision = this.store.insertV02CDecision({
@@ -608,6 +623,12 @@ export class V02COrchestrator {
           reason: `Task ${task.taskId} released its compute slot while waiting for ${decision.decisionId}; repository mutex remains reserved.`,
         });
       }
+      enqueueDecisionNotification(this.store, {
+        decision,
+        createdAt: nowIso,
+        now: () => this.nowMs(),
+      });
+      input.beforeCommitHook?.();
       return {
         ok: true,
         deduplicated: false,
@@ -624,13 +645,15 @@ export class V02COrchestrator {
       if (task === null) {
         throw new Error(`Task not found: ${taskId}`);
       }
+      const nowIso = this.nowIso();
       const expired = this.store.expirePendingV02CDecisions(
         taskId,
-        this.nowIso(),
+        nowIso,
         "Decision validity deadline passed; no automatic approval was granted.",
       );
       for (const decision of expired) {
         this.appendDecisionEvent(task, "decision_expired", decision);
+        invalidateDecisionNotificationsForDecision(this.store, decision.decisionId, "decision_expired", nowIso);
       }
       return this.store.listV02CDecisions(taskId);
     });
@@ -729,6 +752,12 @@ export class V02COrchestrator {
           statusReason: "Decision validity deadline passed before submission.",
         });
         this.appendDecisionEvent(task, "decision_expired", expired);
+        invalidateDecisionNotificationsForDecision(
+          this.store,
+          expired.decisionId,
+          "decision_expired",
+          new Date(nowMs).toISOString(),
+        );
         return {
           accepted: false,
           idempotent: false,
@@ -946,6 +975,12 @@ export class V02COrchestrator {
         continuationAttemptNo,
         changeReason: change?.reason ?? null,
       });
+      invalidateDecisionNotificationsForDecision(
+        this.store,
+        resolved.decisionId,
+        "decision_resolved",
+        nowIso,
+      );
       return {
         accepted: true,
         idempotent: false,
@@ -979,7 +1014,19 @@ export class V02COrchestrator {
             resolvedAt: now,
             statusReason: reason,
           });
+          invalidateDecisionNotificationsForDecision(
+            this.store,
+            decision.decisionId,
+            "decision_cancelled",
+            now,
+          );
         }
+        invalidateDecisionNotificationsForTask(
+          this.store,
+          taskId,
+          "decision_cancelled",
+          now,
+        );
       };
       if (taskBefore.status === "waiting_decision") {
         const attempts = this.store.listAttempts(taskId);

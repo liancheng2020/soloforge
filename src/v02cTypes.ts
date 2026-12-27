@@ -139,6 +139,7 @@ export interface V02CDecisionRequestInput {
   readonly options: readonly V02CDecisionOption[];
   readonly recommendedOption: string;
   readonly evidenceRefs: readonly string[];
+  readonly beforeCommitHook?: () => void;
 }
 
 export interface V02CDecisionRequestResult {

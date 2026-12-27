@@ -2134,6 +2134,7 @@ export class WorkbenchTaskService {
       reviewer: params.resolution.roles.reviewer.config.maxLaunches,
     };
     const base = buildV02CConfigSnapshot({
+      customTaskId: false,
       workspaceKey: params.workspaceKey,
       evidenceDir: params.taskEvidenceDir,
       independencePolicy: "independent_session",

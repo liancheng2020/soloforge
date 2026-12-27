@@ -296,6 +296,7 @@ function makeRoleSnapshot(role: "designer" | "tester" | "developer" | "reviewer"
 
 export function buildV02CConfigSnapshot(params: {
   readonly workspaceKey: string;
+  readonly customTaskId?: boolean;
   readonly evidenceDir: string;
   readonly independencePolicy: IndependencePolicy;
   readonly timeoutMs: number;
@@ -310,6 +311,7 @@ export function buildV02CConfigSnapshot(params: {
   return {
     workflowMode: "four_role_v02c",
     fixtureKind: "fictional_delivery_records",
+    customTaskId: params.customTaskId ?? true,
     simulated: true,
     workspaceKey: params.workspaceKey,
     evidenceDir: path.resolve(params.evidenceDir),
@@ -1106,6 +1108,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       effectiveFaults = profileRes.faults;
       const baselineRef = computeDeliveryRecordsBaselineRef();
       const configSnapshot = buildV02CConfigSnapshot({
+        customTaskId: options.taskId !== undefined,
         workspaceKey: effectiveWorkspaceKey,
         evidenceDir: evidenceBaseDir,
         independencePolicy: effectiveIndependencePolicy,

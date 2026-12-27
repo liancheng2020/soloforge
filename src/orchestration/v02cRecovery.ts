@@ -232,7 +232,7 @@ function matchesRoleMetadata(event: OrchestrationEventRecord, decision: V02CDeci
     event.payload["stageType"] === decision.stageType && event.payload["round"] === decision.round;
 }
 
-function validRequestEvent(todo: V02CDecisionRecord, request: OrchestrationEventRecord): boolean {
+export function validRequestEvent(todo: V02CDecisionRecord, request: OrchestrationEventRecord): boolean {
   const legacy = legacyRequest(todo, request);
   return request.eventType === "decision_requested" && request.processingResult === "applied" &&
     matchesDecisionEvent(request, todo) && request.payload["issueKey"] === todo.issueKey &&

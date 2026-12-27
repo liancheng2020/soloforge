@@ -915,6 +915,7 @@ export async function handleTaskCliCommand(flags: TaskCliFlags): Promise<number>
             : "independent_session";
       const baselineRef = computeDeliveryRecordsBaselineRef();
       const configSnapshot = buildV02CConfigSnapshot({
+        customTaskId: flags.taskId !== undefined,
         workspaceKey,
         evidenceDir: resolvedEvidenceDir,
         independencePolicy,

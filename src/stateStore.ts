@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { applyDecisionNotificationOutboxMigration } from "./notifications/outboxSchema.js";
 import { isPidAlive } from "./processExecutor.js";
 import { redactText, redactUnknown } from "./redaction.js";
 import {
@@ -1297,6 +1298,8 @@ export class SqliteStateStore {
         throw new Error("Missing V02-C additive schema definition.");
       }
       v02cAddon.up(this.db);
+      // V04-B2-1 additive Transactional Outbox migration: idempotent and never backfills historical decisions.
+      applyDecisionNotificationOutboxMigration(this.db);
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS addon_migrations (
           name TEXT PRIMARY KEY,
@@ -1341,6 +1344,15 @@ export class SqliteStateStore {
       version: asNumber(row, "version"),
       appliedAt: asString(row, "applied_at"),
     }));
+  }
+
+  /**
+   * Exposes this store's open SQLite connection for modular read-only queries
+   * (works for both readOnly and read-write stores). Callers must not retain the connection.
+   */
+  withReadConnection<T>(fn: (connection: DatabaseSync) => T): T {
+    this.ensureOpen();
+    return fn(this.db);
   }
 
   runInTransaction<T>(

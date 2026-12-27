@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { invalidateDecisionNotificationsForTask } from "./notifications/index.js";
 import { SqliteStateStore, type AcquireWorkspaceLeaseResult } from "./stateStore.js";
 import {
   canTransitionCandidate,
@@ -298,6 +299,9 @@ export class TaskOrchestrator {
         }
       }
       this.store.invalidateEvidencesForRequirement(task.taskId, prevVersion);
+      invalidateDecisionNotificationsForTask(this.store, task.taskId, "requirement_superseded", now, {
+        maxRequirementVersion: prevVersion,
+      });
 
       const isFrozen =
         input.frozenRequirementSummary !== undefined && input.acceptanceCriteria !== undefined;
