@@ -1,4 +1,4 @@
-import { validWorkbenchResponse } from "./workbenchResponses.js";
+import { normalizeWorkbenchResponse, validWorkbenchResponse } from "./workbenchResponses.js";
 
 export class ApiRequestError extends Error {
   constructor(message: string, readonly status: number, readonly code: string | null) {
@@ -54,7 +54,7 @@ export async function apiRequest<T>(url: string, init: RequestInit = {}, timeout
       throw new ApiRequestError(message + writeWarning, 502, "invalid_response");
     }
     controller.signal.throwIfAborted();
-    return payload as T;
+    return normalizeWorkbenchResponse(url, method, payload) as T;
   } catch (error) {
     if (controller.signal.reason?.name === "TimeoutError") {
       throw new ApiRequestError("请求超时。" + writeWarning, 504, "request_timeout");

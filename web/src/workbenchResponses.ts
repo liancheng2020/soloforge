@@ -1,5 +1,11 @@
 import type * as Task from "../../shared/contracts/task.js";
-import type { TaskReviewBundle, ReviewDeliverySummary, ReviewCandidateDetail, ReviewCriterionEvidenceItem } from "../../shared/contracts/review.js";
+import type {
+  TaskReviewBundle,
+  ReviewDeliverySummary,
+  ReviewCandidateDetail,
+  ReviewCriterionEvidenceItem,
+  ReviewDecisionNotificationSummary,
+} from "../../shared/contracts/review.js";
 
 // Validate data used for rendering and decisions before it enters reactive state.
 type Check = (value: unknown) => boolean;
@@ -158,6 +164,277 @@ const candidate = fieldsOf<ReviewCandidateDetail>({
     changedFilesComparison: shape({ presentInBoth: strings, addedInCurrent: strings, removedFromPrevious: strings }) })),
   criteriaEvidence: criterionEvidence,
 });
+const notificationPresence: Check = v => v === "present" || v === "missing" || v === "corrupted";
+const notificationStatus: Check = v =>
+  v === "pending" || v === "sending" || v === "sent" || v === "retry_scheduled" ||
+  v === "stopped" || v === "failed" || v === "needs_inspection" || v === "invalidated";
+const notificationChannel: Check = v => v === "local_outbox" || v === "feishu";
+const notificationDeliveryMode: Check = v => v === "simulated_mock" || v === "real_verified" || v === "unverified";
+const notificationInvalidationReason: Check = v =>
+  v === "decision_resolved" || v === "decision_expired" || v === "decision_cancelled" || v === "requirement_superseded";
+const positiveCount: Check = v => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+const isoTimestamp: Check = v => {
+  if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(v)) return false;
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === v;
+};
+const decisionStatus: Check = v => v === "pending" || v === "resolved" || v === "expired" || v === "cancelled";
+const ALLOWED_NOTIFICATION_KEYS = new Set<string>([
+  "presence",
+  "status",
+  "channel",
+  "deliveryMode",
+  "realDeliveryVerified",
+  "attemptCount",
+  "maxAttempts",
+  "nextAttemptAt",
+  "lastAttemptAt",
+  "sentAt",
+  "invalidatedAt",
+  "invalidationReason",
+  "reasonCode",
+  "reasonSummary",
+  "updatedAt",
+]);
+const decisionNotificationShape = fieldsOf<ReviewDecisionNotificationSummary>({
+  presence: notificationPresence,
+  status: nullable(notificationStatus),
+  channel: nullable(notificationChannel),
+  deliveryMode: notificationDeliveryMode,
+  realDeliveryVerified: flag,
+  attemptCount: nullable(count),
+  maxAttempts: nullable(positiveCount),
+  nextAttemptAt: nullable(isoTimestamp),
+  lastAttemptAt: nullable(isoTimestamp),
+  sentAt: nullable(isoTimestamp),
+  invalidatedAt: nullable(isoTimestamp),
+  invalidationReason: nullable(notificationInvalidationReason),
+  reasonCode: nullable(text),
+  reasonSummary: nullable(text),
+  updatedAt: nullable(isoTimestamp),
+});
+
+export function isValidDecisionNotificationSummary(v: unknown): v is ReviewDecisionNotificationSummary {
+  if (!record(v)) return false;
+  const keys = Object.keys(v);
+  if (keys.length !== ALLOWED_NOTIFICATION_KEYS.size || !keys.every((key) => ALLOWED_NOTIFICATION_KEYS.has(key))) {
+    return false;
+  }
+  if (!decisionNotificationShape(v)) return false;
+  const summary = v as unknown as ReviewDecisionNotificationSummary;
+  // Current stage lacks a trusted persisted receipt contract; never accept unbacked real_verified claims.
+  if (summary.realDeliveryVerified !== false || summary.deliveryMode === "real_verified") return false;
+  if (summary.presence !== "present") {
+    return (
+      summary.status === null &&
+      summary.channel === null &&
+      summary.deliveryMode === "unverified" &&
+      summary.realDeliveryVerified === false &&
+      summary.attemptCount === null &&
+      summary.maxAttempts === null &&
+      summary.nextAttemptAt === null &&
+      summary.lastAttemptAt === null &&
+      summary.sentAt === null &&
+      summary.invalidatedAt === null &&
+      summary.invalidationReason === null &&
+      summary.updatedAt === null
+    );
+  }
+  if (
+    summary.status === null ||
+    summary.channel === null ||
+    summary.attemptCount === null ||
+    summary.maxAttempts === null ||
+    summary.updatedAt === null
+  ) {
+    return false;
+  }
+  if (summary.attemptCount > summary.maxAttempts) return false;
+  if (summary.channel === "local_outbox" && summary.deliveryMode !== "simulated_mock") return false;
+  if (summary.status !== "sent" && summary.channel === "feishu" && summary.deliveryMode !== "unverified") {
+    return false;
+  }
+  const updatedMs = Date.parse(summary.updatedAt);
+  switch (summary.status) {
+    case "pending":
+      return (
+        summary.attemptCount === 0 &&
+        summary.lastAttemptAt === null &&
+        summary.nextAttemptAt === null &&
+        summary.sentAt === null &&
+        summary.invalidatedAt === null &&
+        summary.invalidationReason === null &&
+        summary.reasonCode === null
+      );
+    case "sending":
+      return (
+        summary.attemptCount >= 1 &&
+        summary.lastAttemptAt !== null &&
+        Date.parse(summary.lastAttemptAt) <= updatedMs &&
+        summary.nextAttemptAt === null &&
+        summary.sentAt === null &&
+        summary.invalidatedAt === null &&
+        summary.invalidationReason === null &&
+        summary.reasonCode === null
+      );
+    case "stopped":
+      return (
+        summary.attemptCount < summary.maxAttempts &&
+        (summary.attemptCount === 0
+          ? summary.lastAttemptAt === null
+          : summary.lastAttemptAt !== null && Date.parse(summary.lastAttemptAt) <= updatedMs) &&
+        summary.nextAttemptAt === null &&
+        summary.sentAt === null &&
+        summary.invalidatedAt === null &&
+        summary.invalidationReason === null &&
+        summary.reasonCode === "notification_invalidation_pending"
+      );
+    case "retry_scheduled":
+      return (
+        summary.attemptCount >= 1 &&
+        summary.attemptCount < summary.maxAttempts &&
+        summary.lastAttemptAt !== null &&
+        summary.nextAttemptAt !== null &&
+        Date.parse(summary.lastAttemptAt) <= updatedMs &&
+        Date.parse(summary.nextAttemptAt) >= Date.parse(summary.lastAttemptAt) &&
+        summary.sentAt === null &&
+        summary.invalidatedAt === null &&
+        summary.invalidationReason === null &&
+        summary.reasonCode !== null &&
+        summary.reasonCode.trim().length > 0
+      );
+    case "sent":
+      return (
+        summary.attemptCount >= 1 &&
+        summary.lastAttemptAt !== null &&
+        summary.sentAt !== null &&
+        Date.parse(summary.sentAt) >= Date.parse(summary.lastAttemptAt) &&
+        Date.parse(summary.sentAt) <= updatedMs &&
+        summary.nextAttemptAt === null &&
+        summary.invalidatedAt === null &&
+        summary.invalidationReason === null &&
+        summary.reasonCode === null
+      );
+    case "failed":
+    case "needs_inspection":
+      return (
+        summary.attemptCount >= 1 &&
+        summary.lastAttemptAt !== null &&
+        Date.parse(summary.lastAttemptAt) <= updatedMs &&
+        summary.nextAttemptAt === null &&
+        summary.sentAt === null &&
+        summary.invalidatedAt === null &&
+        summary.invalidationReason === null &&
+        summary.reasonCode !== null &&
+        summary.reasonCode.trim().length > 0
+      );
+    case "invalidated":
+      return (
+        summary.invalidatedAt !== null &&
+        Date.parse(summary.invalidatedAt) <= updatedMs &&
+        summary.invalidationReason !== null &&
+        summary.nextAttemptAt === null &&
+        summary.sentAt === null &&
+        summary.reasonCode !== null &&
+        summary.reasonCode.trim().length > 0 &&
+        (summary.attemptCount === 0
+          ? summary.lastAttemptAt === null
+          : summary.lastAttemptAt !== null && Date.parse(summary.lastAttemptAt) <= Date.parse(summary.invalidatedAt))
+      );
+  }
+}
+
+export function sanitizeDecisionNotificationSummary(value: unknown): ReviewDecisionNotificationSummary {
+  if (value === undefined) {
+    return {
+      presence: "missing",
+      status: null,
+      channel: null,
+      deliveryMode: "unverified",
+      realDeliveryVerified: false,
+      attemptCount: null,
+      maxAttempts: null,
+      nextAttemptAt: null,
+      lastAttemptAt: null,
+      sentAt: null,
+      invalidatedAt: null,
+      invalidationReason: null,
+      reasonCode: "notification_missing",
+      reasonSummary: "响应未包含通知摘要（兼容旧响应），不影响本地人工裁决。",
+      updatedAt: null,
+    };
+  }
+  if (isValidDecisionNotificationSummary(value)) {
+    return {
+      presence: value.presence,
+      status: value.status,
+      channel: value.channel,
+      deliveryMode: value.deliveryMode,
+      realDeliveryVerified: value.realDeliveryVerified,
+      attemptCount: value.attemptCount,
+      maxAttempts: value.maxAttempts,
+      nextAttemptAt: value.nextAttemptAt,
+      lastAttemptAt: value.lastAttemptAt,
+      sentAt: value.sentAt,
+      invalidatedAt: value.invalidatedAt,
+      invalidationReason: value.invalidationReason,
+      reasonCode: value.reasonCode,
+      reasonSummary: value.reasonSummary,
+      updatedAt: value.updatedAt,
+    };
+  }
+  // Compatibility with legacy erroneous responses that inferred real_verified from external ID prefix:
+  // never display verified real delivery; downgrade clean feishu sent records to unverified.
+  if (
+    record(value) &&
+    Object.keys(value).length === ALLOWED_NOTIFICATION_KEYS.size &&
+    Object.keys(value).every((key) => ALLOWED_NOTIFICATION_KEYS.has(key)) &&
+    value["presence"] === "present" &&
+    value["status"] === "sent" &&
+    value["channel"] === "feishu" &&
+    value["deliveryMode"] === "real_verified" &&
+    value["realDeliveryVerified"] === true
+  ) {
+    const downgraded: Record<string, unknown> = {
+      presence: value["presence"],
+      status: value["status"],
+      channel: value["channel"],
+      deliveryMode: "unverified",
+      realDeliveryVerified: false,
+      attemptCount: value["attemptCount"],
+      maxAttempts: value["maxAttempts"],
+      nextAttemptAt: value["nextAttemptAt"],
+      lastAttemptAt: value["lastAttemptAt"],
+      sentAt: value["sentAt"],
+      invalidatedAt: value["invalidatedAt"],
+      invalidationReason: value["invalidationReason"],
+      reasonCode: value["reasonCode"],
+      reasonSummary: "已记录发送完成，但缺少可信持久化回执，送达未核实；仍需回到本机工作台完成裁决。",
+      updatedAt: value["updatedAt"],
+    };
+    if (isValidDecisionNotificationSummary(downgraded)) {
+      return downgraded;
+    }
+  }
+  return {
+    presence: "corrupted",
+    status: null,
+    channel: null,
+    deliveryMode: "unverified",
+    realDeliveryVerified: false,
+    attemptCount: null,
+    maxAttempts: null,
+    nextAttemptAt: null,
+    lastAttemptAt: null,
+    sentAt: null,
+    invalidatedAt: null,
+    invalidationReason: null,
+    reasonCode: "notification_summary_invalid",
+    reasonSummary: "通知摘要格式或字段校验未通过，已隔离处理，不影响本地人工裁决。",
+    updatedAt: null,
+  };
+}
+
 const review = fieldsOf<TaskReviewBundle>({
   schemaVersion: v => v === "v03b2.task-review.1", task, header: shape({ executionProvenance: record,
     activeBlockers: strings, currentRequirementVersion: count, finalCandidateId: nullable(id) }),
@@ -166,10 +443,19 @@ const review = fieldsOf<TaskReviewBundle>({
     nodes: array(shape({ dependencies: objects, attempts: array(shape({ evidenceIds: strings })) })),
     decisions: array(shape({
       decisionId: id,
+      taskId: id,
+      requirementVersion: positiveCount,
+      status: decisionStatus,
       sourceRole: nullable(v => v === "designer" || v === "tester" || v === "developer" || v === "reviewer"),
       stageType: nullable(v => v === "design" || v === "test_plan" || v === "develop" || v === "verify" || v === "review"),
       round: nullable(count),
+      question: text,
+      description: text,
+      recommendedOption: text,
+      createdAt: text,
+      expiresAt: text,
       userNote: nullable(text),
+      resultingRequirementVersion: nullable(positiveCount),
       evidenceRefs: strings,
       options: array(shape({ option: text, label: text, impact: text })),
     })),
@@ -228,7 +514,16 @@ function consistentDelivery(bundle: TaskReviewBundle): boolean {
 }
 
 function isReview(value: unknown, taskId: string): value is TaskReviewBundle {
-  return record(value) && review(value) && matchesTask(value["task"], taskId);
+  if (!record(value) || !review(value) || !matchesTask(value["task"], taskId)) return false;
+  const bundle = value as unknown as TaskReviewBundle;
+  if (bundle.header.currentRequirementVersion !== bundle.task.currentRequirementVersion) return false;
+  return bundle.timeline.decisions.every(
+    (decision) =>
+      decision.taskId === taskId &&
+      decision.requirementVersion <= bundle.task.currentRequirementVersion &&
+      (decision.resultingRequirementVersion === null ||
+        decision.resultingRequirementVersion <= bundle.task.currentRequirementVersion),
+  );
 }
 
 function matchesTask(value: unknown, taskId?: string): boolean {
@@ -318,4 +613,33 @@ export function validWorkbenchResponse(path: string, method: string, body: unkno
     if (key === "connections") return connection(body["connection"]) && (method !== "PATCH" || objects(body["affectedReferences"]));
   }
   return false;
+}
+
+export function normalizeWorkbenchResponse(path: string, method: string, body: unknown): unknown {
+  if (method.toUpperCase() !== "GET" || !record(body)) return body;
+  const url = new URL(path, "http://localhost");
+  const parts = url.pathname.split("/").map(decodeURIComponent);
+  const [, , group, taskId, section] = parts;
+  if (group !== "tasks" || !taskId || section !== "review") return body;
+  const reviewObj = body["review"];
+  if (!record(reviewObj)) return body;
+  const timelineObj = reviewObj["timeline"];
+  if (!record(timelineObj) || !Array.isArray(timelineObj["decisions"])) return body;
+  const decisions = timelineObj["decisions"].map((item) => {
+    if (!record(item)) return item;
+    return {
+      ...item,
+      notification: sanitizeDecisionNotificationSummary(item["notification"]),
+    };
+  });
+  return {
+    ...body,
+    review: {
+      ...reviewObj,
+      timeline: {
+        ...timelineObj,
+        decisions,
+      },
+    },
+  };
 }

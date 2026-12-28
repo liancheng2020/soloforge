@@ -98,6 +98,72 @@ export interface ReviewDecisionOption {
   };
 }
 
+export type ReviewDecisionNotificationStatus =
+  | "pending"
+  | "sending"
+  | "sent"
+  | "retry_scheduled"
+  | "stopped" // Read-only projection while the stale outbox row awaits invalidation.
+  | "failed"
+  | "needs_inspection"
+  | "invalidated";
+
+export type ReviewDecisionNotificationPresence = "present" | "missing" | "corrupted";
+
+export type ReviewDecisionNotificationChannel = "local_outbox" | "feishu";
+
+export type ReviewDecisionNotificationDeliveryMode =
+  | "simulated_mock"
+  | "real_verified"
+  | "unverified";
+
+export type ReviewDecisionNotificationInvalidationReason =
+  | "decision_resolved"
+  | "decision_expired"
+  | "decision_cancelled"
+  | "requirement_superseded";
+
+export interface ReviewDecisionNotificationSummary {
+  presence: ReviewDecisionNotificationPresence;
+  status: ReviewDecisionNotificationStatus | null;
+  channel: ReviewDecisionNotificationChannel | null;
+  deliveryMode: ReviewDecisionNotificationDeliveryMode;
+  realDeliveryVerified: boolean;
+  attemptCount: number | null;
+  maxAttempts: number | null;
+  nextAttemptAt: string | null;
+  lastAttemptAt: string | null;
+  sentAt: string | null;
+  invalidatedAt: string | null;
+  invalidationReason: ReviewDecisionNotificationInvalidationReason | null;
+  reasonCode: string | null;
+  reasonSummary: string | null;
+  updatedAt: string | null;
+}
+
+/** Never project an executable plan for a decision that can no longer be acted on. */
+export function projectNotificationSchedule(
+  summary: ReviewDecisionNotificationSummary,
+  task: Pick<TaskView, "status" | "currentRequirementVersion">,
+  decision: Pick<ReviewDecisionRecord, "status" | "requirementVersion" | "expiresAt">,
+  nowMs: number,
+): ReviewDecisionNotificationSummary {
+  if (summary.status !== "pending" && summary.status !== "retry_scheduled") return summary;
+  if (
+    task.status === "waiting_decision" &&
+    task.currentRequirementVersion === decision.requirementVersion &&
+    decision.status === "pending" &&
+    Date.parse(decision.expiresAt) > nowMs
+  ) return summary;
+  return {
+    ...summary,
+    status: "stopped",
+    nextAttemptAt: null,
+    reasonCode: "notification_invalidation_pending",
+    reasonSummary: "该裁决已不再等待处理，通知作废状态待同步。",
+  };
+}
+
 export interface ReviewDecisionRecord {
   decisionId: string;
   taskId: string;
@@ -123,6 +189,7 @@ export interface ReviewDecisionRecord {
   finalDecisionSummary: string | null;
   resultingRequirementVersion: number | null;
   statusReason: string | null;
+  notification: ReviewDecisionNotificationSummary;
 }
 
 export interface ReviewDisagreementRecord {

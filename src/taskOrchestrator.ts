@@ -301,6 +301,7 @@ export class TaskOrchestrator {
       this.store.invalidateEvidencesForRequirement(task.taskId, prevVersion);
       invalidateDecisionNotificationsForTask(this.store, task.taskId, "requirement_superseded", now, {
         maxRequirementVersion: prevVersion,
+        isolateOutboxWriteError: true,
       });
 
       const isFrozen =

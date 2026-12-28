@@ -196,9 +196,20 @@ export interface EnqueueDecisionNotificationResult {
   readonly notification: DecisionNotificationRecord;
 }
 
+export interface InvalidateDecisionNotificationsIsolatedFailure {
+  readonly code: string;
+  readonly reason: string;
+}
+
+export interface InvalidateDecisionNotificationsOptions {
+  readonly maxRequirementVersion?: number;
+  readonly isolateOutboxWriteError?: boolean;
+}
+
 export interface InvalidateDecisionNotificationsResult {
   readonly invalidatedCount: number;
   readonly invalidatedNotificationIds: readonly string[];
+  readonly isolatedFailure?: InvalidateDecisionNotificationsIsolatedFailure | null;
 }
 
 export interface ListDecisionNotificationsFilter {
@@ -243,6 +254,8 @@ export interface SkippedIneligibleNotificationRecord {
 }
 
 export interface ClaimDecisionNotificationInput {
+  /** Ineligible rows already examined during this worker batch. */
+  readonly skipNotificationIds?: ReadonlySet<string>;
   readonly workerId: string;
   readonly channels?: readonly DecisionNotificationChannel[];
   readonly leaseDurationMs?: number;

@@ -271,7 +271,7 @@ export function cancelTask(
         },
         createdAt: now,
       });
-      invalidateDecisionNotificationsForTask(store, taskId, "decision_cancelled", now);
+      invalidateDecisionNotificationsForTask(store, taskId, "decision_cancelled", now, { isolateOutboxWriteError: true });
       return {
         cancelled: false,
         alreadyCancelled: false,
@@ -395,7 +395,7 @@ export function cancelTask(
       },
       createdAt: now,
     });
-    invalidateDecisionNotificationsForTask(store, taskId, "decision_cancelled", now);
+    invalidateDecisionNotificationsForTask(store, taskId, "decision_cancelled", now, { isolateOutboxWriteError: true });
 
     return {
       cancelled: true,

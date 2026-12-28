@@ -1,13 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { apiRequest } from "../workbenchApi";
+import { sanitizeDecisionNotificationSummary } from "../workbenchResponses";
 import type {
   TaskCancelActionResult,
   TaskDecisionActionResult,
   TaskResumeActionResult,
   TaskView,
 } from "../taskTypes";
-import type { EvidenceInspectRequest, ReviewDecisionRecord } from "../reviewTypes";
+import { projectNotificationSchedule } from "../reviewTypes";
+import type {
+  EvidenceInspectRequest,
+  ReviewDecisionNotificationSummary,
+  ReviewDecisionRecord,
+} from "../reviewTypes";
 
 const props = defineProps<{
   task: TaskView;
@@ -32,9 +38,15 @@ const cancelReason = ref("");
 const actionFeedback = ref<{ kind: "ok" | "warn" | "error"; title: string; message: string } | null>(null);
 
 const nowMs = ref(Date.now());
-const pendingDecisions = computed(() => props.decisions.filter((item) => item.status === "pending"));
+const normalizedDecisions = computed<ReviewDecisionRecord[]>(() =>
+  props.decisions.map((item) => ({
+    ...item,
+    notification: projectNotificationSchedule(safeNotification(item.notification), props.task, item, nowMs.value),
+  })),
+);
+const pendingDecisions = computed(() => normalizedDecisions.value.filter((item) => item.status === "pending"));
 watch(
-  () => pendingDecisions.value.map((item) => Date.parse(item.expiresAt)),
+  () => props.decisions.filter((item) => item.status === "pending").map((item) => Date.parse(item.expiresAt)),
   (deadlines, _, onCleanup) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     function scheduleExpiry(): void {
@@ -57,16 +69,16 @@ const expiredPendingDecisions = computed(() =>
   pendingDecisions.value.filter((item) => Date.parse(item.expiresAt) <= nowMs.value),
 );
 const persistedExpiredDecisions = computed(() =>
-  props.decisions.filter((item) => item.status === "expired"),
+  normalizedDecisions.value.filter((item) => item.status === "expired"),
 );
 const visibleExpiredDecisions = computed(() =>
   expiredPendingDecisions.value.length > 0
     ? expiredPendingDecisions.value
     : (props.task.status === "waiting_decision" && activePendingDecision.value === null ? persistedExpiredDecisions.value : []),
 );
-const historicalDecisions = computed(() => props.decisions.filter((item) => item.status !== "pending"));
+const historicalDecisions = computed(() => normalizedDecisions.value.filter((item) => item.status !== "pending"));
 const showDecisionSection = computed(
-  () => props.task.status === "waiting_decision" || props.decisions.length > 0,
+  () => props.task.status === "waiting_decision" || normalizedDecisions.value.length > 0,
 );
 
 const anyBusy = computed(() => submittingDecision.value || resumingTask.value || cancellingTask.value);
@@ -124,6 +136,70 @@ function leaseStatusLabel(status: string): string {
   if (status === "waiting_decision") return "等待裁决占位";
   if (status === "blocked_unconfirmed_exit") return "未确认退出阻断";
   return status;
+}
+
+function safeNotification(
+  notif: ReviewDecisionNotificationSummary | undefined,
+): ReviewDecisionNotificationSummary {
+  return sanitizeDecisionNotificationSummary(notif);
+}
+
+function notificationStatusLabel(notifRaw: ReviewDecisionNotificationSummary | undefined): string {
+  const notif = safeNotification(notifRaw);
+  if (notif.presence === "missing") return "通知缺失";
+  if (notif.presence === "corrupted") return "通知异常（已隔离）";
+  if (notif.status === "pending") return "待发送";
+  if (notif.status === "sending") return "发送中";
+  if (notif.status === "sent") {
+    if (notif.deliveryMode === "simulated_mock") return "已发送（模拟发送）";
+    return "已发送（送达未核实）";
+  }
+  if (notif.status === "retry_scheduled") return "等待重试";
+  if (notif.status === "stopped") return "已停止发送";
+  if (notif.status === "failed") return "发送失败";
+  if (notif.status === "needs_inspection") return "结果不明 · 待核查";
+  if (notif.status === "invalidated") return "已作废";
+  return "未知";
+}
+
+function notificationStatusTone(notifRaw: ReviewDecisionNotificationSummary | undefined): string {
+  const notif = safeNotification(notifRaw);
+  if (notif.presence === "missing") return "muted";
+  if (notif.presence === "corrupted") return "bad";
+  if (notif.status === "sent") {
+    if (notif.deliveryMode === "simulated_mock") return "sim";
+    return "warn";
+  }
+  if (notif.status === "pending" || notif.status === "sending") return "info";
+  if (notif.status === "retry_scheduled") return "warn";
+  if (notif.status === "failed" || notif.status === "needs_inspection") return "bad";
+  return "muted";
+}
+
+function notificationDeliveryLabel(notifRaw: ReviewDecisionNotificationSummary | undefined): string {
+  const notif = safeNotification(notifRaw);
+  if (notif.presence === "missing") return "送达未核实（无发送记录）";
+  if (notif.presence === "corrupted") return "送达未核实（记录异常）";
+  if (notif.deliveryMode === "simulated_mock") return "模拟发送（本地替身，非真实送达）";
+  return "送达未核实";
+}
+
+function notificationDeliveryTone(notifRaw: ReviewDecisionNotificationSummary | undefined): string {
+  const notif = safeNotification(notifRaw);
+  if (notif.deliveryMode === "simulated_mock") return "sim";
+  return "muted";
+}
+
+function notificationChannelLabel(channel: ReviewDecisionNotificationSummary["channel"]): string {
+  if (channel === "local_outbox") return "本地模拟通道（local_outbox）";
+  if (channel === "feishu") return "飞书通道（feishu）";
+  return "无";
+}
+
+function notificationAttemptsText(notifRaw: ReviewDecisionNotificationSummary | undefined): string {
+  const notif = safeNotification(notifRaw);
+  if (notif.attemptCount === null || notif.maxAttempts === null) return "无";
+  return `已尝试 ${String(notif.attemptCount)} / ${String(notif.maxAttempts)} 次`;
 }
 
 function isInspectableEvidenceId(refText: string): boolean {
@@ -393,6 +469,68 @@ async function confirmCancel(): Promise<void> {
         </div>
         <p class="decision-desc">{{ activePendingDecision.description }}</p>
 
+        <div
+          class="notification-status-box"
+          :class="notificationStatusTone(activePendingDecision.notification)"
+          data-testid="decision-notification-status"
+          :data-notification-presence="activePendingDecision.notification.presence"
+          :data-notification-status="activePendingDecision.notification.status ?? activePendingDecision.notification.presence"
+          :data-notification-delivery-mode="activePendingDecision.notification.deliveryMode"
+        >
+          <div class="notification-head">
+            <strong class="notification-title">通知状态（只读）</strong>
+            <div class="notification-badges">
+              <span
+                class="notif-badge"
+                :class="notificationStatusTone(activePendingDecision.notification)"
+                data-testid="decision-notification-status-badge"
+              >
+                {{ notificationStatusLabel(activePendingDecision.notification) }}
+              </span>
+              <span
+                class="notif-badge"
+                :class="notificationDeliveryTone(activePendingDecision.notification)"
+                data-testid="decision-notification-delivery-badge"
+              >
+                {{ notificationDeliveryLabel(activePendingDecision.notification) }}
+              </span>
+            </div>
+          </div>
+          <dl
+            v-if="activePendingDecision.notification.presence === 'present'"
+            class="notification-kv"
+            data-testid="decision-notification-meta"
+          >
+            <dt>通知通道</dt>
+            <dd>{{ notificationChannelLabel(activePendingDecision.notification.channel) }}</dd>
+            <dt>尝试次数</dt>
+            <dd data-testid="decision-notification-attempts">{{ notificationAttemptsText(activePendingDecision.notification) }}</dd>
+            <template v-if="activePendingDecision.notification.status === 'retry_scheduled'">
+              <dt>下次重试</dt>
+              <dd data-testid="decision-notification-next-retry">
+                {{ activePendingDecision.notification.nextAttemptAt ? dateText(activePendingDecision.notification.nextAttemptAt) : '未排期' }}
+              </dd>
+            </template>
+            <template v-if="activePendingDecision.notification.sentAt">
+              <dt>发送时间</dt>
+              <dd>{{ dateText(activePendingDecision.notification.sentAt) }}</dd>
+            </template>
+            <template v-if="activePendingDecision.notification.invalidatedAt">
+              <dt>作废时间</dt>
+              <dd>{{ dateText(activePendingDecision.notification.invalidatedAt) }}</dd>
+            </template>
+          </dl>
+          <p
+            v-if="activePendingDecision.notification.reasonSummary"
+            class="notification-reason"
+            data-testid="decision-notification-reason"
+          >
+            <code v-if="activePendingDecision.notification.reasonCode" class="notif-code">{{ activePendingDecision.notification.reasonCode }}</code>
+            <span>{{ activePendingDecision.notification.reasonSummary }}</span>
+          </p>
+          <p class="notification-guard">查看或刷新仅执行只读查询，不会触发恢复、发送、重试或裁决；通知异常不影响本地人工裁决。</p>
+        </div>
+
         <div v-if="activePendingDecision.evidenceRefs.length > 0" class="evidence-ref-row">
           <span class="ref-label">关联证据：</span>
           <template v-for="refId in activePendingDecision.evidenceRefs" :key="refId">
@@ -486,6 +624,29 @@ async function confirmCancel(): Promise<void> {
         <span>
           {{ exp.question }}（<code>{{ exp.decisionId }}</code> 已于 {{ dateText(exp.expiresAt) }} 过期）。请取消任务或按排查流程处理。
         </span>
+        <div
+          class="history-notification"
+          :class="notificationStatusTone(exp.notification)"
+          data-testid="expired-decision-notification"
+          :data-notification-presence="exp.notification.presence"
+          :data-notification-status="exp.notification.status ?? exp.notification.presence"
+        >
+          <div class="notification-badges">
+            <span class="notif-badge" :class="notificationStatusTone(exp.notification)">
+              通知：{{ notificationStatusLabel(exp.notification) }}
+            </span>
+            <span class="notif-badge" :class="notificationDeliveryTone(exp.notification)">
+              {{ notificationDeliveryLabel(exp.notification) }}
+            </span>
+            <span v-if="exp.notification.presence === 'present'" class="notif-inline-meta">
+              {{ notificationAttemptsText(exp.notification) }}
+            </span>
+          </div>
+          <p v-if="exp.notification.reasonSummary" class="notification-reason">
+            <code v-if="exp.notification.reasonCode" class="notif-code">{{ exp.notification.reasonCode }}</code>
+            <span>{{ exp.notification.reasonSummary }}</span>
+          </p>
+        </div>
       </div>
 
       <div v-if="!reviewReady && task.status === 'waiting_decision'" class="muted-hint">
@@ -512,6 +673,37 @@ async function confirmCancel(): Promise<void> {
             </p>
             <p v-if="item.finalDecisionSummary" class="history-summary">{{ item.finalDecisionSummary }}</p>
             <p v-else-if="item.statusReason" class="history-summary">{{ item.statusReason }}</p>
+            <div
+              class="history-notification"
+              :class="notificationStatusTone(item.notification)"
+              data-testid="history-decision-notification"
+              :data-decision-id="item.decisionId"
+              :data-notification-presence="item.notification.presence"
+              :data-notification-status="item.notification.status ?? item.notification.presence"
+              :data-notification-delivery-mode="item.notification.deliveryMode"
+            >
+              <div class="notification-badges">
+                <span class="notif-badge" :class="notificationStatusTone(item.notification)">
+                  通知：{{ notificationStatusLabel(item.notification) }}
+                </span>
+                <span class="notif-badge" :class="notificationDeliveryTone(item.notification)">
+                  {{ notificationDeliveryLabel(item.notification) }}
+                </span>
+                <span v-if="item.notification.presence === 'present'" class="notif-inline-meta">
+                  {{ notificationAttemptsText(item.notification) }}
+                </span>
+                <span
+                  v-if="item.notification.status === 'retry_scheduled' && item.notification.nextAttemptAt"
+                  class="notif-inline-meta"
+                >
+                  · 下次重试：{{ dateText(item.notification.nextAttemptAt) }}
+                </span>
+              </div>
+              <p v-if="item.notification.reasonSummary" class="notification-reason">
+                <code v-if="item.notification.reasonCode" class="notif-code">{{ item.notification.reasonCode }}</code>
+                <span>{{ item.notification.reasonSummary }}</span>
+              </p>
+            </div>
           </li>
         </ul>
       </div>
@@ -1036,6 +1228,121 @@ async function confirmCancel(): Promise<void> {
 .btn.danger-outline { background: #ffffff; color: #b91c1c; border-color: #f87171; }
 .btn.danger-outline:hover:not(:disabled) { background: #fef2f2; }
 
+.notification-status-box {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: #f8fafc;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.notification-status-box.ok { border-color: #86efac; background: #f0fdf4; }
+.notification-status-box.sim { border-color: #93c5fd; background: #eff6ff; }
+.notification-status-box.info { border-color: #bae6fd; background: #f0f9ff; }
+.notification-status-box.warn { border-color: #fcd34d; background: #fffbeb; }
+.notification-status-box.bad { border-color: #fca5a5; background: #fef2f2; }
+.notification-status-box.muted { border-color: #cbd5e1; background: #f8fafc; }
+.notification-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.notification-title {
+  font-size: 12px;
+  color: #1e293b;
+}
+.notification-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.notif-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.notif-badge.ok, .notif-badge.real { background: #dcfce7; color: #166534; border: 1px solid #86efac; }
+.notif-badge.sim { background: #dbeafe; color: #1e40af; border: 1px solid #93c5fd; }
+.notif-badge.info { background: #e0f2fe; color: #075985; border: 1px solid #7dd3fc; }
+.notif-badge.warn { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+.notif-badge.bad { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+.notif-badge.muted { background: #e2e8f0; color: #475569; border: 1px solid #cbd5e1; }
+.notification-kv {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 3px 10px;
+  font-size: 12px;
+  min-width: 0;
+}
+.notification-kv dt { color: #475569; font-weight: 600; }
+.notification-kv dd { margin: 0; color: #0f172a; overflow-wrap: anywhere; }
+.notification-reason {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #334155;
+  overflow-wrap: anywhere;
+}
+.notif-code {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-size: 11px;
+  color: #334155;
+  overflow-wrap: anywhere;
+}
+.notification-guard {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #64748b;
+  overflow-wrap: anywhere;
+}
+.history-notification {
+  display: grid;
+  gap: 4px;
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.history-notification.ok { border-color: #86efac; background: #f0fdf4; }
+.history-notification.sim { border-color: #93c5fd; background: #eff6ff; }
+.history-notification.info { border-color: #bae6fd; background: #f0f9ff; }
+.history-notification.warn { border-color: #fcd34d; background: #fffbeb; }
+.history-notification.bad { border-color: #fca5a5; background: #fef2f2; }
+.history-notification.muted { border-color: #cbd5e1; background: #f8fafc; }
+.notif-inline-meta {
+  font-size: 11px;
+  color: #475569;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 780px) {
   .control-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -1044,6 +1351,7 @@ async function confirmCancel(): Promise<void> {
 @media (max-width: 520px) {
   .control-panel { padding: 10px; }
   .kv-list { grid-template-columns: minmax(0, 1fr); }
+  .notification-kv { grid-template-columns: minmax(0, 1fr); }
   .action-row { flex-direction: column; }
   .action-row .btn { width: 100%; }
 }

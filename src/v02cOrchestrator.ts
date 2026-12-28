@@ -579,7 +579,9 @@ export class V02COrchestrator {
           statusReason: "Decision expired before reprocessing the same issue.",
         });
         this.appendDecisionEvent(task, "decision_expired", expired);
-        invalidateDecisionNotificationsForDecision(this.store, expired.decisionId, "decision_expired", nowIso);
+        invalidateDecisionNotificationsForDecision(this.store, expired.decisionId, "decision_expired", nowIso, {
+          isolateOutboxWriteError: true,
+        });
       }
       const decisionId = makeId("decision", nowMs);
       const decision = this.store.insertV02CDecision({
@@ -653,7 +655,9 @@ export class V02COrchestrator {
       );
       for (const decision of expired) {
         this.appendDecisionEvent(task, "decision_expired", decision);
-        invalidateDecisionNotificationsForDecision(this.store, decision.decisionId, "decision_expired", nowIso);
+        invalidateDecisionNotificationsForDecision(this.store, decision.decisionId, "decision_expired", nowIso, {
+          isolateOutboxWriteError: true,
+        });
       }
       return this.store.listV02CDecisions(taskId);
     });
@@ -757,6 +761,7 @@ export class V02COrchestrator {
           expired.decisionId,
           "decision_expired",
           new Date(nowMs).toISOString(),
+          { isolateOutboxWriteError: true },
         );
         return {
           accepted: false,
@@ -980,6 +985,7 @@ export class V02COrchestrator {
         resolved.decisionId,
         "decision_resolved",
         nowIso,
+        { isolateOutboxWriteError: true },
       );
       return {
         accepted: true,
@@ -1019,6 +1025,7 @@ export class V02COrchestrator {
             decision.decisionId,
             "decision_cancelled",
             now,
+            { isolateOutboxWriteError: true },
           );
         }
         invalidateDecisionNotificationsForTask(
@@ -1026,6 +1033,7 @@ export class V02COrchestrator {
           taskId,
           "decision_cancelled",
           now,
+          { isolateOutboxWriteError: true },
         );
       };
       if (taskBefore.status === "waiting_decision") {

@@ -760,6 +760,7 @@ export class DecisionNotificationSenderWorker {
 
     const skippedCorruptedByKey = new Map<string, CorruptedDecisionNotificationRecord>();
     const skippedIneligibleById = new Map<string, SkippedIneligibleNotificationRecord>();
+    const skippedIds = new Set<string>();
     const invalidatedIds = new Set<string>();
     const attempts: DecisionNotificationAttemptAudit[] = [];
 
@@ -771,6 +772,7 @@ export class DecisionNotificationSenderWorker {
         throw new Error("Refusing to claim notification while holding an active SQLite transaction.");
       }
       const claim = claimNextDecisionNotification(this.store, {
+        skipNotificationIds: skippedIds,
         workerId: this.workerId,
         channels: this.channels,
         leaseDurationMs: this.leaseDurationMs,
@@ -781,6 +783,7 @@ export class DecisionNotificationSenderWorker {
         skippedCorruptedByKey.set(key, item);
       }
       for (const item of claim.skippedIneligible) {
+        skippedIds.add(item.notificationId);
         skippedIneligibleById.set(item.notificationId, item);
       }
       for (const id of claim.invalidatedNotificationIds) {

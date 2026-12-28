@@ -22,6 +22,7 @@ import {
   SAFE_DEDUP_KEY_PATTERN,
   SAFE_ERROR_CODE_PATTERN,
   SAFE_EXTERNAL_MESSAGE_ID_PATTERN,
+  SAFE_IDEMPOTENCY_KEY_PATTERN,
   SAFE_LEASE_OWNER_PATTERN,
   SAFE_NOTIFICATION_ID_PATTERN,
   SAFE_WORKER_ID_PATTERN,
@@ -53,6 +54,8 @@ import {
   type DecisionNotificationType,
   type EnqueueDecisionNotificationInput,
   type EnqueueDecisionNotificationResult,
+  type InvalidateDecisionNotificationsIsolatedFailure,
+  type InvalidateDecisionNotificationsOptions,
   type InvalidateDecisionNotificationsResult,
   type ListDecisionNotificationsFilter,
   type NextNotificationScheduleWakeInput,
@@ -211,6 +214,180 @@ export function matchesNotificationAttempt(
   if (!(binding instanceof Uint8Array)) return false;
   const digest = notificationAttemptBinding(record);
   return digest.equals(binding) && (expected === undefined || digest.toString("hex") === expected);
+}
+
+/**
+ * Read-only state consistency check reusing Worker (`validUnsentSchedule`,
+ * `matchesNotificationAttempt`) and startup recovery (`recovery.ts`) invariants.
+ * Returns `null` when the persisted row state, attempt/retry binding, counters,
+ * timestamps, lease metadata, and terminal fields are mutually consistent;
+ * otherwise returns a sanitized diagnostic reason.
+ */
+export function validateDecisionNotificationStateConsistency(
+  record: DecisionNotificationRecord,
+  attemptBinding: unknown,
+  sanitizeOptions?: StoreSanitizeOptions,
+): string | null {
+  if (
+    !isCanonicalTimestamp(record.createdAt) ||
+    !isCanonicalTimestamp(record.updatedAt) ||
+    !isCanonicalTimestamp(record.payload.createdAt) ||
+    !isCanonicalTimestamp(record.payload.expiresAt)
+  ) {
+    return "Notification row or payload contains non-canonical timestamps.";
+  }
+  const payloadCreatedMs = Date.parse(record.payload.createdAt);
+  const payloadExpiresMs = Date.parse(record.payload.expiresAt);
+  const createdMs = Date.parse(record.createdAt);
+  const updatedMs = Date.parse(record.updatedAt);
+  if (payloadExpiresMs <= payloadCreatedMs || updatedMs < createdMs) {
+    return "Notification timestamp ordering or decision deadline window is invalid.";
+  }
+  if (record.maxAttempts < 1 || record.attemptCount < 0 || record.attemptCount > record.maxAttempts) {
+    return "Notification attempt counters are outside valid bounds.";
+  }
+  if (
+    (record.nextAttemptAt !== null && !isCanonicalTimestamp(record.nextAttemptAt)) ||
+    (record.lastAttemptAt !== null && !isCanonicalTimestamp(record.lastAttemptAt)) ||
+    (record.sentAt !== null && !isCanonicalTimestamp(record.sentAt)) ||
+    (record.invalidatedAt !== null && !isCanonicalTimestamp(record.invalidatedAt)) ||
+    (record.leaseExpiresAt !== null && !isCanonicalLeaseExpiry(record.leaseExpiresAt))
+  ) {
+    return "Notification optional timestamps are non-canonical.";
+  }
+
+  if (record.status === "pending" || record.status === "retry_scheduled") {
+    if (!validUnsentSchedule(record, attemptBinding)) {
+      return "Notification unsent schedule or retry plan binding is invalid or inconsistent.";
+    }
+    if (record.status === "pending") {
+      if (record.lastErrorSummary !== null) {
+        return "Pending notification unexpectedly carries error summary.";
+      }
+      if (record.nextAttemptAt !== null) {
+        const nextMs = Date.parse(record.nextAttemptAt);
+        if (nextMs < payloadCreatedMs || nextMs >= payloadExpiresMs) {
+          return "Pending notification next_attempt_at is outside decision window.";
+        }
+      }
+    }
+    if (record.status === "retry_scheduled" && record.lastAttemptAt !== null && updatedMs < Date.parse(record.lastAttemptAt)) {
+      return "Retry-scheduled notification updated_at precedes last_attempt_at.";
+    }
+    return null;
+  }
+
+  if (record.status === "sending") {
+    if (
+      record.sentAt !== null ||
+      record.externalMessageId !== null ||
+      record.invalidatedAt !== null ||
+      record.invalidationReason !== null ||
+      record.nextAttemptAt !== null
+    ) {
+      return "Sending notification unexpectedly carries settled, invalidation, or retry schedule metadata.";
+    }
+    if (record.leaseOwner === null || record.leaseExpiresAt === null) {
+      return "Sending notification is missing active lease metadata.";
+    }
+    if (record.attemptCount < 1 || record.attemptCount > record.maxAttempts) {
+      return "Sending notification attempt_count is outside valid range.";
+    }
+    if (record.lastAttemptAt === null) {
+      return "Sending notification is missing last_attempt_at.";
+    }
+    const lastAttemptMs = Date.parse(record.lastAttemptAt);
+    const leaseExpiresMs = Date.parse(record.leaseExpiresAt);
+    if (
+      lastAttemptMs < payloadCreatedMs ||
+      lastAttemptMs >= payloadExpiresMs ||
+      lastAttemptMs >= leaseExpiresMs ||
+      updatedMs < lastAttemptMs
+    ) {
+      return "Sending notification last_attempt_at is outside decision or lease window.";
+    }
+    if (!matchesNotificationAttempt(record, attemptBinding)) {
+      return "Sending notification attempt_binding is missing or does not match the leased attempt.";
+    }
+    const idempotencyKey = notificationIdempotencyKey(record);
+    if (!isSafeNotificationMetadataToken(idempotencyKey, SAFE_IDEMPOTENCY_KEY_PATTERN, sanitizeOptions)) {
+      return "Sending notification idempotency key is unsafe.";
+    }
+    return null;
+  }
+
+  // Terminal states must never retain active lease or retry scheduling metadata.
+  if (record.leaseOwner !== null || record.leaseExpiresAt !== null || record.nextAttemptAt !== null) {
+    return "Terminal notification unexpectedly retains lease or retry schedule metadata.";
+  }
+
+  if (record.status === "sent") {
+    if (
+      record.attemptCount < 1 ||
+      record.lastAttemptAt === null ||
+      record.sentAt === null ||
+      record.externalMessageId === null ||
+      record.invalidatedAt !== null ||
+      record.invalidationReason !== null ||
+      record.lastErrorCode !== null ||
+      record.lastErrorSummary !== null
+    ) {
+      return "Sent notification is missing required delivery fields or carries conflicting fields.";
+    }
+    const lastAttemptMs = Date.parse(record.lastAttemptAt);
+    const sentMs = Date.parse(record.sentAt);
+    if (lastAttemptMs < payloadCreatedMs || lastAttemptMs >= payloadExpiresMs || sentMs < lastAttemptMs || updatedMs < sentMs) {
+      return "Sent notification timestamps are out of order.";
+    }
+    return null;
+  }
+
+  if (record.status === "failed" || record.status === "needs_inspection") {
+    if (
+      record.attemptCount < 1 ||
+      record.lastAttemptAt === null ||
+      record.lastErrorCode === null ||
+      record.sentAt !== null ||
+      record.externalMessageId !== null ||
+      record.invalidatedAt !== null ||
+      record.invalidationReason !== null
+    ) {
+      return "Failed or needs_inspection notification is missing required audit fields or carries conflicting fields.";
+    }
+    const lastAttemptMs = Date.parse(record.lastAttemptAt);
+    if (lastAttemptMs < payloadCreatedMs || lastAttemptMs >= payloadExpiresMs || updatedMs < lastAttemptMs) {
+      return "Failed or needs_inspection notification last_attempt_at is outside decision window.";
+    }
+    return null;
+  }
+
+  // invalidated
+  if (
+    record.sentAt !== null ||
+    record.externalMessageId !== null ||
+    record.invalidatedAt === null ||
+    record.invalidationReason === null
+  ) {
+    return "Invalidated notification is missing invalidation metadata or carries delivery metadata.";
+  }
+  const invalidatedMs = Date.parse(record.invalidatedAt);
+  if (invalidatedMs < payloadCreatedMs || updatedMs < invalidatedMs) {
+    return "Invalidated notification invalidated_at precedes decision created_at or exceeds updated_at.";
+  }
+  if (record.attemptCount === 0) {
+    if (record.lastAttemptAt !== null) {
+      return "Invalidated notification with zero attempts unexpectedly carries last_attempt_at.";
+    }
+    return null;
+  }
+  if (record.lastAttemptAt === null) {
+    return "Invalidated notification with attempts is missing last_attempt_at.";
+  }
+  const lastAttemptMs = Date.parse(record.lastAttemptAt);
+  if (lastAttemptMs < payloadCreatedMs || lastAttemptMs >= payloadExpiresMs || lastAttemptMs > invalidatedMs) {
+    return "Invalidated notification last_attempt_at is outside decision or invalidation window.";
+  }
+  return null;
 }
 
 export function prepareLossless(db: DatabaseSync, sql: string): StatementSync {
@@ -988,6 +1165,27 @@ export function inspectDecisionNotifications(
   store: SqliteStateStore,
   filter?: ListDecisionNotificationsFilter,
 ): DecisionNotificationQueryResult {
+  return inspectDecisionNotificationsInternal(store, filter, false);
+}
+
+/**
+ * Read-only inspection that additionally enforces Worker / recovery state-consistency
+ * invariants (retry plan binding, attempt count bounds, canonical timestamp ordering,
+ * active lease consistency, and terminal-state field consistency). Any inconsistent row
+ * is quarantined into `corrupted` rather than surfaced as a valid notification.
+ */
+export function inspectDecisionNotificationsWithStateCheck(
+  store: SqliteStateStore,
+  filter?: ListDecisionNotificationsFilter,
+): DecisionNotificationQueryResult {
+  return inspectDecisionNotificationsInternal(store, filter, true);
+}
+
+function inspectDecisionNotificationsInternal(
+  store: SqliteStateStore,
+  filter: ListDecisionNotificationsFilter | undefined,
+  validateStateConsistency: boolean,
+): DecisionNotificationQueryResult {
   return store.withReadConnection((db) => {
     if (!hasDecisionNotificationsTable(db)) {
       return { notifications: [], corrupted: [] };
@@ -1020,11 +1218,29 @@ export function inspectDecisionNotifications(
     const corrupted: CorruptedDecisionNotificationRecord[] = [];
     for (const row of rows) {
       const parsed = parseNotificationRowChecked(row, sanitizeOptions);
-      if (parsed.ok) {
-        notifications.push(parsed.record);
-      } else {
+      if (!parsed.ok) {
         corrupted.push(parsed.corrupted);
+        continue;
       }
+      if (validateStateConsistency) {
+        const consistencyError = validateDecisionNotificationStateConsistency(
+          parsed.record,
+          row["attempt_binding"],
+          sanitizeOptions,
+        );
+        if (consistencyError !== null) {
+          corrupted.push({
+            notificationId: parsed.record.notificationId,
+            taskId: parsed.record.payload.taskId,
+            decisionId: parsed.record.decisionId,
+            status: parsed.record.status,
+            failureCode: "notification_schema_invalid",
+            reason: consistencyError,
+          });
+          continue;
+        }
+      }
+      notifications.push(parsed.record);
     }
     return { notifications, corrupted };
   });
@@ -1052,20 +1268,118 @@ export function listDecisionNotifications(
   return inspectDecisionNotifications(store, filter).notifications;
 }
 
+const SQLITE_ERROR_CODE = 1;
+const SQLITE_ABORT_CODE = 4;
+const SQLITE_ABORT_ROLLBACK_EXTENDED_CODE = 516;
+const SQLITE_CORRUPT_CODE = 11;
+const SQLITE_CONSTRAINT_CODE = 19;
+
+function classifyIsolatableOutboxInvalidationError(
+  store: SqliteStateStore,
+  err: unknown,
+  wasInTransaction: boolean,
+): InvalidateDecisionNotificationsIsolatedFailure | null {
+  if (!(err instanceof Error)) {
+    return null;
+  }
+  const sqliteErr = err as { readonly code?: unknown; readonly errcode?: unknown };
+  if (sqliteErr.code !== "ERR_SQLITE_ERROR" || typeof sqliteErr.errcode !== "number") {
+    return null;
+  }
+  if (sqliteErr.errcode === SQLITE_ABORT_ROLLBACK_EXTENDED_CODE) {
+    return null;
+  }
+  const baseCode = sqliteErr.errcode & 0xff;
+  let failureCode: string;
+  if (baseCode === SQLITE_ERROR_CODE) {
+    failureCode = "notification_outbox_schema_invalid";
+  } else if (baseCode === SQLITE_CONSTRAINT_CODE) {
+    failureCode = "notification_outbox_constraint_failed";
+  } else if (baseCode === SQLITE_ABORT_CODE) {
+    failureCode = "notification_outbox_write_aborted";
+  } else if (baseCode === SQLITE_CORRUPT_CODE) {
+    failureCode = "notification_outbox_corrupted";
+  } else {
+    // Never swallow BUSY, LOCKED, READONLY, IOERR, FULL, NOMEM, MISUSE, NOTADB, AUTH, etc.
+    return null;
+  }
+
+  // Confirm the enclosing SQLite transaction (if any) was NOT rolled back and core tables remain healthy.
+  try {
+    const healthy = store.withReadConnection((db) => {
+      if (wasInTransaction) {
+        if (!store.isInTransaction() || !db.isTransaction) {
+          return false;
+        }
+      }
+      db.prepare("SELECT 1 FROM tasks LIMIT 1").get();
+      db.prepare("SELECT 1 FROM v02c_decisions LIMIT 1").get();
+      return true;
+    });
+    if (!healthy) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const reason =
+    sanitizeNotificationErrorSummary(err.message, makeStoreSanitizeOptions(store)) ??
+    "Notification outbox invalidation write failed and was isolated.";
+  return { code: failureCode, reason };
+}
+
+function runOutboxInvalidation(
+  store: SqliteStateStore,
+  isolateOutboxWriteError: boolean,
+  fn: (db: DatabaseSync) => InvalidateDecisionNotificationsResult,
+): InvalidateDecisionNotificationsResult {
+  const wasInTransaction = store.isInTransaction();
+  try {
+    return store.runInTransactionWithConnection(fn);
+  } catch (err: unknown) {
+    if (!isolateOutboxWriteError) {
+      throw err;
+    }
+    const isolatedFailure = classifyIsolatableOutboxInvalidationError(store, err, wasInTransaction);
+    if (isolatedFailure === null) {
+      throw err;
+    }
+    return {
+      invalidatedCount: 0,
+      invalidatedNotificationIds: [],
+      isolatedFailure,
+    };
+  }
+}
+
 /**
  * Marks unsent notifications (pending / retry_scheduled) for a specific decision as invalidated.
  * Deliberately decoupled from payload parsing so corrupted, failed, or already-invalidated
  * notification rows never block local decision resolution, expiry, cancellation, or upgrades.
+ * When `options.isolateOutboxWriteError` is true, outbox-specific SQLite schema/constraint/abort/corrupt
+ * errors roll back ONLY the nested savepoint and return `isolatedFailure` so local adjudication commits;
+ * connection, lock, readonly, I/O, outer-transaction rollback, and caller argument errors still throw.
  */
 export function invalidateDecisionNotificationsForDecision(
   store: SqliteStateStore,
   decisionId: string,
   reason: DecisionNotificationInvalidationReason,
   nowIso: string,
+  options?: Pick<InvalidateDecisionNotificationsOptions, "isolateOutboxWriteError">,
 ): InvalidateDecisionNotificationsResult {
-  return store.runInTransactionWithConnection((db) => {
+  if (typeof decisionId !== "string" || decisionId.trim().length === 0) {
+    throw new Error("Invalid decisionId for notification invalidation.");
+  }
+  if (!isDecisionNotificationInvalidationReason(reason)) {
+    throw new Error(`Invalid invalidation reason: ${String(reason)}.`);
+  }
+  if (typeof nowIso !== "string" || !Number.isFinite(Date.parse(nowIso))) {
+    throw new Error(`Invalid nowIso timestamp for notification invalidation: ${String(nowIso)}.`);
+  }
+  return runOutboxInvalidation(store, options?.isolateOutboxWriteError === true, (db) => {
     if (!hasDecisionNotificationsTable(db)) {
-      return { invalidatedCount: 0, invalidatedNotificationIds: [] };
+      return { invalidatedCount: 0, invalidatedNotificationIds: [], isolatedFailure: null };
     }
     const targetRows = prepareLossless(
       db,
@@ -1077,7 +1391,7 @@ export function invalidateDecisionNotificationsForDecision(
       .map((row) => tryString(row, "notification_id"))
       .filter((id): id is string => id !== null);
     if (targetIds.length === 0) {
-      return { invalidatedCount: 0, invalidatedNotificationIds: [] };
+      return { invalidatedCount: 0, invalidatedNotificationIds: [], isolatedFailure: null };
     }
     const update = db
       .prepare(
@@ -1095,6 +1409,7 @@ export function invalidateDecisionNotificationsForDecision(
     return {
       invalidatedCount: Number(update.changes),
       invalidatedNotificationIds: targetIds,
+      isolatedFailure: null,
     };
   });
 }
@@ -1102,19 +1417,33 @@ export function invalidateDecisionNotificationsForDecision(
 /**
  * Marks unsent notifications (pending / retry_scheduled) for a task (optionally up to maxRequirementVersion)
  * as invalidated. Decoupled from payload parsing so corrupted rows never block task lifecycle transitions.
+ * When `options.isolateOutboxWriteError` is true, outbox-specific SQLite write/schema failures roll back
+ * ONLY the nested savepoint while preserving outer transaction consistency and throwing fatal DB errors.
  */
 export function invalidateDecisionNotificationsForTask(
   store: SqliteStateStore,
   taskId: string,
   reason: DecisionNotificationInvalidationReason,
   nowIso: string,
-  options?: { readonly maxRequirementVersion?: number },
+  options?: InvalidateDecisionNotificationsOptions,
 ): InvalidateDecisionNotificationsResult {
-  return store.runInTransactionWithConnection((db) => {
+  if (typeof taskId !== "string" || taskId.trim().length === 0) {
+    throw new Error("Invalid taskId for notification invalidation.");
+  }
+  if (!isDecisionNotificationInvalidationReason(reason)) {
+    throw new Error(`Invalid invalidation reason: ${String(reason)}.`);
+  }
+  if (typeof nowIso !== "string" || !Number.isFinite(Date.parse(nowIso))) {
+    throw new Error(`Invalid nowIso timestamp for notification invalidation: ${String(nowIso)}.`);
+  }
+  const maxVersion = options?.maxRequirementVersion;
+  if (maxVersion !== undefined && (!Number.isSafeInteger(maxVersion) || maxVersion < 1)) {
+    throw new Error(`Invalid maxRequirementVersion for notification invalidation: ${String(maxVersion)}.`);
+  }
+  return runOutboxInvalidation(store, options?.isolateOutboxWriteError === true, (db) => {
     if (!hasDecisionNotificationsTable(db)) {
-      return { invalidatedCount: 0, invalidatedNotificationIds: [] };
+      return { invalidatedCount: 0, invalidatedNotificationIds: [], isolatedFailure: null };
     }
-    const maxVersion = options?.maxRequirementVersion;
     const targetRows = maxVersion !== undefined
       ? (prepareLossless(
           db,
@@ -1132,7 +1461,7 @@ export function invalidateDecisionNotificationsForTask(
       .map((row) => tryString(row, "notification_id"))
       .filter((id): id is string => id !== null);
     if (targetIds.length === 0) {
-      return { invalidatedCount: 0, invalidatedNotificationIds: [] };
+      return { invalidatedCount: 0, invalidatedNotificationIds: [], isolatedFailure: null };
     }
     const update = maxVersion !== undefined
       ? db
@@ -1164,6 +1493,7 @@ export function invalidateDecisionNotificationsForTask(
     return {
       invalidatedCount: Number(update.changes),
       invalidatedNotificationIds: targetIds,
+      isolatedFailure: null,
     };
   });
 }
@@ -1481,6 +1811,42 @@ function classifyNotificationInvalidationReason(
   return null;
 }
 
+// Claim already holds the write lock. Only continue after a confirmed local
+// rollback, including trigger side effects left by RAISE(FAIL) or RAISE(IGNORE).
+function invalidateStaleCandidate(
+  db: DatabaseSync,
+  record: DecisionNotificationRecord,
+  reason: DecisionNotificationInvalidationReason,
+  nowIso: string,
+): boolean {
+  // Prepare outside the catch: broken schema and trigger definitions must fail
+  // the claim. A valid trigger can still raise SQLITE_ERROR on a specific row.
+  const update = db.prepare(
+    `UPDATE decision_notifications
+     SET status = 'invalidated', invalidated_at = ?, invalidation_reason = ?,
+         next_attempt_at = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+     WHERE notification_id = ? AND status = ? AND lease_owner IS NULL`,
+  );
+  db.exec("SAVEPOINT invalidate_candidate");
+  let changed = false;
+  try {
+    const result = update.run(nowIso, reason, nowIso, record.notificationId, record.status);
+    changed = Number(result.changes) === 1;
+  } catch (error: unknown) {
+    if (
+      !db.isTransaction || !(error instanceof Error) ||
+      !("code" in error) || error.code !== "ERR_SQLITE_ERROR" ||
+      !("errcode" in error) || typeof error.errcode !== "number" ||
+      (error.errcode !== SQLITE_ERROR_CODE && (error.errcode & 0xff) !== SQLITE_CONSTRAINT_CODE)
+    ) {
+      throw error;
+    }
+  }
+  if (!changed) db.exec("ROLLBACK TO SAVEPOINT invalidate_candidate");
+  db.exec("RELEASE SAVEPOINT invalidate_candidate");
+  return changed;
+}
+
 /**
  * Atomically claims the next eligible unsent notification (pending / due retry_scheduled)
  * inside a short BEGIN IMMEDIATE transaction, assigning a unique lease owner, lease expiry,
@@ -1559,6 +1925,7 @@ export function claimNextDecisionNotification(
         continue;
       }
       const record = parsed.record;
+      if (input.skipNotificationIds?.has(record.notificationId)) continue;
       if (allowedChannels !== null && !allowedChannels.has(record.channel)) {
         continue;
       }
@@ -1594,23 +1961,16 @@ export function claimNextDecisionNotification(
       } catch (err: unknown) {
         const invalidationReason = classifyNotificationInvalidationReason(store, record, trustedNowMs);
         if (invalidationReason !== null) {
-          const inv = db
-            .prepare(
-              `UPDATE decision_notifications
-               SET status = 'invalidated',
-                   invalidated_at = ?,
-                   invalidation_reason = ?,
-                   next_attempt_at = NULL,
-                   lease_owner = NULL,
-                   lease_expires_at = NULL,
-                   updated_at = ?
-               WHERE notification_id = ?
-                 AND status = ?
-                 AND lease_owner IS NULL`,
-            )
-            .run(nowIso, invalidationReason, nowIso, record.notificationId, record.status);
-          if (Number(inv.changes) === 1) {
+          if (invalidateStaleCandidate(db, record, invalidationReason, nowIso)) {
             invalidatedNotificationIds.push(record.notificationId);
+          } else {
+            skippedIneligible.push({
+              notificationId: record.notificationId,
+              taskId: record.payload.taskId,
+              decisionId: record.decisionId,
+              status: record.status,
+              reason: "notification_invalidation_write_failed",
+            });
           }
         } else {
           skippedIneligible.push({
