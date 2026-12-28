@@ -1,7 +1,67 @@
+import type { FeishuTransportMode } from "../../shared/contracts/feishuNotification.js";
 import type { SqliteStateStore } from "../stateStore.js";
 import type { NodeType } from "../stateTypes.js";
 import type { AgentRole } from "../types.js";
 import type { V02CDecisionRecord } from "../v02cTypes.js";
+import type {
+  FeishuNotificationTargetBindingSnapshot,
+  FeishuRealDeliveryAuthorization,
+  ValidatedFeishuRealDeliveryAuthorization,
+} from "./feishuConfig.js";
+
+export const DECISION_NOTIFICATION_RECEIPT_KINDS = [
+  "simulated_mock",
+  "api_accepted",
+  "real_verified",
+] as const;
+export type DecisionNotificationDeliveryReceiptKind =
+  (typeof DECISION_NOTIFICATION_RECEIPT_KINDS)[number];
+
+export const DECISION_NOTIFICATION_RECEIPT_TRANSPORT_MODES = [
+  "local_mock",
+  "local_simulator",
+  "authorized_real",
+] as const;
+export type DecisionNotificationReceiptTransportMode =
+  (typeof DECISION_NOTIFICATION_RECEIPT_TRANSPORT_MODES)[number];
+
+export interface DecisionNotificationDeliveryReceiptRecord {
+  readonly schemaVersion: 1;
+  readonly kind: DecisionNotificationDeliveryReceiptKind;
+  readonly transportMode: DecisionNotificationReceiptTransportMode;
+  readonly deliverySource: NotificationDeliverySource;
+  readonly simulated: boolean;
+  readonly externalMessageId: string;
+  readonly bindingId: string | null;
+  readonly bindingVersion: number | null;
+  readonly acceptedAt: string;
+  readonly verifiedAt: string | null;
+  readonly verifiedBy: string | null;
+  readonly receiptDigest: string;
+}
+
+export interface ConfirmFeishuDeliveryInput {
+  readonly notificationId: string;
+  readonly taskId?: string;
+  readonly decisionId?: string;
+  readonly expectedReceiptDigest: string;
+  readonly verifiedBy: string;
+  readonly note?: string | null;
+  readonly now?: () => number;
+}
+
+export interface ConfirmFeishuDeliveryResult {
+  readonly confirmed: true;
+  readonly idempotent: boolean;
+  readonly notification: DecisionNotificationRecord;
+  readonly receipt: DecisionNotificationDeliveryReceiptRecord;
+  readonly auditEventSeq: number;
+}
+
+export interface FeishuNotificationDispatchPolicy {
+  readonly transportMode: FeishuTransportMode;
+  readonly realDeliveryAuthorization?: ValidatedFeishuRealDeliveryAuthorization | FeishuRealDeliveryAuthorization | null;
+}
 
 export const NOTIFICATION_OUTBOX_ADDON_MIGRATION = {
   version: 3,
@@ -157,6 +217,9 @@ export interface DecisionNotificationRecord {
   readonly lastErrorSummary: string | null;
   readonly invalidatedAt: string | null;
   readonly invalidationReason: DecisionNotificationInvalidationReason | null;
+  readonly targetBinding: FeishuNotificationTargetBindingSnapshot | null;
+  readonly targetBindingSha256: string | null;
+  readonly deliveryReceipt: DecisionNotificationDeliveryReceiptRecord | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -184,6 +247,10 @@ export interface EnqueueDecisionNotificationInput {
   readonly decision: V02CDecisionRecord;
   readonly notificationType?: DecisionNotificationType;
   readonly channel?: DecisionNotificationChannel;
+  /** Optional explicit projectId; validated against the frozen task configSnapshot when present. */
+  readonly projectId?: string;
+  /** Optional Feishu dispatch policy active at enqueue time (defaults to transportMode: 'disabled'). */
+  readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
   readonly maxAttempts?: number;
   readonly createdAt?: string;
   /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
@@ -259,6 +326,10 @@ export interface ClaimDecisionNotificationInput {
   readonly workerId: string;
   readonly channels?: readonly DecisionNotificationChannel[];
   readonly leaseDurationMs?: number;
+  /** When true, refuses to claim feishu notifications lacking a pinned targetBinding snapshot. */
+  readonly requireFeishuBinding?: boolean;
+  /** Optional active Feishu dispatch policy enforced at claim time. */
+  readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
   /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
   readonly now?: () => number;
 }
@@ -292,6 +363,10 @@ export interface VerifyClaimedNotificationBeforeSendInput extends NotificationLe
   readonly notificationId: string;
   readonly leaseOwner: string;
   readonly allowedChannels?: readonly DecisionNotificationChannel[];
+  /** When true, rejects feishu notifications lacking a pinned targetBinding snapshot. */
+  readonly requireFeishuBinding?: boolean;
+  /** Optional active Feishu dispatch policy enforced at pre-send / post-auth re-verification. */
+  readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
   /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
   readonly now?: () => number;
 }
@@ -323,15 +398,15 @@ export type PreSendVerificationResult =
     }
   | {
       readonly eligible: false;
-      readonly outcome: "rejected_needs_inspection" | "released_before_send";
+      readonly outcome: "rejected_needs_inspection" | "rejected_binding_mismatch" | "released_before_send";
       readonly notification: DecisionNotificationRecord;
       readonly reason: string;
     };
 
 /**
  * Strictly whitelisted delivery envelope passed to notification adapters.
- * Contains ONLY the sanitized payload and idempotency metadata—never raw task,
- * decision, workspace, or model output records.
+ * Contains ONLY the sanitized payload, optional pinned targetBinding (credential references only,
+ * never secrets), and idempotency metadata—never raw task, decision, workspace, or model output records.
  */
 export interface DecisionNotificationDeliveryRequest {
   readonly notificationId: string;
@@ -343,12 +418,15 @@ export interface DecisionNotificationDeliveryRequest {
   readonly payload: DecisionNotificationPayloadV1;
   readonly attemptNumber: number;
   readonly maxAttempts: number;
+  readonly targetBinding?: FeishuNotificationTargetBindingSnapshot;
 }
 
 export interface DecisionNotificationDeliveryContext {
   readonly signal: AbortSignal;
   readonly leaseOwner: string;
   readonly leaseExpiresAt: string;
+  /** Authoritative post-auth, pre-external-POST re-verification callback provided by the Worker. */
+  readonly verifyBeforeExternalPost?: () => Pick<PreSendVerificationResult, "eligible">;
 }
 
 export type DecisionNotificationDeliveryResult =
@@ -357,6 +435,8 @@ export type DecisionNotificationDeliveryResult =
       readonly deliverySource: NotificationDeliverySource;
       readonly realDeliveryVerified: boolean;
       readonly externalMessageId: string;
+      readonly receiptTransportMode?: DecisionNotificationReceiptTransportMode;
+      readonly deliveryReceiptKind?: "simulated_mock" | "api_accepted";
       readonly detail?: string;
     }
   | {
@@ -365,6 +445,8 @@ export type DecisionNotificationDeliveryResult =
       readonly retryable: boolean;
       readonly errorCode: string;
       readonly errorSummary: string;
+      /** Optional server-advised minimum retry delay parsed from HTTP Retry-After header. */
+      readonly retryAfterMs?: number;
     }
   | {
       readonly outcome: "timeout";
@@ -383,6 +465,10 @@ export interface DecisionNotificationAdapter {
   readonly adapterId: string;
   readonly deliverySource: NotificationDeliverySource;
   readonly supportedChannels: readonly DecisionNotificationChannel[];
+  /** When true, requires every feishu notification to carry a verified enqueue-time targetBinding. */
+  readonly requiresFeishuBinding?: boolean;
+  /** Optional route-aware deliverySource resolver for composite / mixed-channel adapters. */
+  resolveDeliverySource?(channel: DecisionNotificationChannel): NotificationDeliverySource;
   send(
     request: DecisionNotificationDeliveryRequest,
     context: DecisionNotificationDeliveryContext,
@@ -395,6 +481,8 @@ export type NormalizedDeliveryOutcome =
       readonly deliverySource: NotificationDeliverySource;
       readonly realDeliveryVerified: boolean;
       readonly externalMessageId: string;
+      readonly receiptTransportMode?: DecisionNotificationReceiptTransportMode;
+      readonly deliveryReceiptKind?: "simulated_mock" | "api_accepted";
     }
   | {
       readonly kind: "failed";
@@ -402,6 +490,7 @@ export type NormalizedDeliveryOutcome =
       readonly retryable: boolean;
       readonly errorCode: string;
       readonly errorSummary: string;
+      readonly retryAfterMs?: number;
     }
   | {
       readonly kind: "needs_inspection";
@@ -416,6 +505,8 @@ export interface CommitDeliveryOutcomeInput extends NotificationLeaseBinding {
   readonly leaseOwner: string;
   readonly outcome: NormalizedDeliveryOutcome;
   readonly retryDelayMs?: number;
+  /** Active Feishu dispatch policy checked before accepting a real receipt or scheduling a retry. */
+  readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
   /** Trusted clock evaluated after acquiring the SQLite write lock (defaults to Date.now). */
   readonly now?: () => number;
 }
@@ -488,6 +579,8 @@ export interface DecisionNotificationWorkerOptions {
   readonly maxBatchSize?: number;
   /** When true, runs recoverInterruptedDecisionNotifications before claiming and schedules checks for active sending lease expiries. */
   readonly recoverBeforeClaim?: boolean;
+  /** Optional active Feishu dispatch policy enforced at claim, pre-send, post-auth, and retry scheduling. */
+  readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
   /** Trusted database clock. Send deadlines use monotonic elapsed time. */
   readonly now?: () => number;
   readonly onError?: (error: unknown) => void;

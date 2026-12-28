@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
+import { applyFeishuNotificationBindingMigration } from "./notifications/feishuBindingSchema.js";
 import { applyDecisionNotificationOutboxMigration } from "./notifications/outboxSchema.js";
 import { isPidAlive } from "./processExecutor.js";
 import { redactText, redactUnknown } from "./redaction.js";
@@ -1301,6 +1302,8 @@ export class SqliteStateStore {
       v02cAddon.up(this.db);
       // V04-B2-1 additive Transactional Outbox migration: idempotent and never backfills historical decisions.
       applyDecisionNotificationOutboxMigration(this.db);
+      // V04-B3 additive project-level Feishu recipient binding table (disabled by default).
+      applyFeishuNotificationBindingMigration(this.db);
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS addon_migrations (
           name TEXT PRIMARY KEY,

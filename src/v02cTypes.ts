@@ -315,6 +315,7 @@ export interface V02CRunOptions {
   readonly clock?: V02CClock;
   readonly signal?: AbortSignal;
   readonly preAcquiredWorkspaceLeaseToken?: string;
+  readonly feishuDispatchPolicy?: import("./notifications/types.js").FeishuNotificationDispatchPolicy;
   readonly testHooks?: V02CRunTestHooks;
 }
 

@@ -233,9 +233,9 @@ describe("V03-A2 real browser role configuration", () => {
       await projectDeveloper.getByRole("button", { name: "设置覆盖", exact: true }).click();
       await projectDeveloper.getByLabel("单阶段超时（毫秒）").fill("123456");
       await page.locator(".project-item").filter({ hasText: "Role Project B" }).click();
-      await page.getByText(/当前项目：Role Project B/).waitFor();
+      await page.locator(".project-role-settings").getByText(/当前项目：Role Project B/).waitFor();
       await page.locator(".project-item").filter({ hasText: "Role Project A" }).click();
-      await page.getByText(/当前项目：Role Project A/).waitFor();
+      await page.locator(".project-role-settings").getByText(/当前项目：Role Project A/).waitFor();
       assert.equal(await page.locator(".override-editor").count(), 0, "switching projects must discard the open override draft");
       await page.locator(".role-row").filter({ hasText: "开发 Developer" }).getByRole("button", { name: "设置覆盖", exact: true }).click();
       await page.locator(".role-row").filter({ hasText: "开发 Developer" }).getByLabel("单阶段超时（毫秒）").fill("120000");
@@ -249,7 +249,7 @@ describe("V03-A2 real browser role configuration", () => {
       assert.match(await page.locator(".project-resolution").innerText(), /执行未授权/);
       await takeScreenshot(page, tmp, "03-project-role-overrides-desktop.png");
       await page.locator(".project-item").filter({ hasText: "Role Project B" }).click();
-      await page.getByText(/当前项目：Role Project B/).waitFor();
+      await page.locator(".project-role-settings").getByText(/当前项目：Role Project B/).waitFor();
       await page.getByText("当前项目尚未绑定模板").waitFor();
       assert.equal(await page.locator(".role-row").count(), 0);
       await page.locator(".project-item").filter({ hasText: "Role Project A" }).click();

@@ -10,6 +10,11 @@ import {
   notificationAttemptBinding,
   subscribeDecisionNotificationCommits,
 } from "./decisionOutbox.js";
+import {
+  assertValidFeishuTransportMode,
+  FeishuConfigError,
+  validateFeishuRealDeliveryAuthorization,
+} from "./feishuConfig.js";
 import { buildDecisionNotificationDeliveryRequest } from "./localMockAdapter.js";
 import { recoverInterruptedDecisionNotifications } from "./recovery.js";
 import {
@@ -22,6 +27,7 @@ import {
   type NotificationSanitizeOptions,
 } from "./sanitizer.js";
 import {
+  DECISION_NOTIFICATION_RECEIPT_TRANSPORT_MODES,
   isDecisionNotificationChannel,
   NOTIFICATION_DELIVERY_SOURCES,
   type ClaimDecisionNotificationResult,
@@ -31,12 +37,14 @@ import {
   type DecisionNotificationChannel,
   type DecisionNotificationDeliveryContext,
   type DecisionNotificationDeliveryRequest,
+  type DecisionNotificationReceiptTransportMode,
   type DecisionNotificationRecord,
   type DecisionNotificationWorkerCycleResult,
   type DecisionNotificationWorkerHooks,
   type DecisionNotificationWorkerOptions,
   type DecisionNotificationWorkerStopOptions,
   type DecisionNotificationWorkerStopResult,
+  type FeishuNotificationDispatchPolicy,
   type NormalizedDeliveryOutcome,
   type NotificationDeliverySource,
   type PreSendVerificationResult,
@@ -72,13 +80,13 @@ function isDeliverySource(value: unknown): value is NotificationDeliverySource {
 
 function normalizeAdapterDeliveryResult(
   raw: unknown,
-  adapter: DecisionNotificationAdapter,
+  expectedSource: NotificationDeliverySource,
   sanitizeOptions: WorkerSanitizeOptions,
 ): NormalizedDeliveryOutcome {
   if (!isRecord(raw)) {
     return {
       kind: "needs_inspection",
-      deliverySource: adapter.deliverySource,
+      deliverySource: expectedSource,
       reasonKind: "invalid_adapter_result",
       errorCode: "invalid_adapter_result",
       errorSummary: "通知适配器返回结果格式无效，已转入待核查。",
@@ -86,11 +94,11 @@ function normalizeAdapterDeliveryResult(
   }
   const outcome = raw["outcome"];
   const reportedSource = raw["deliverySource"];
-  if (!isDeliverySource(reportedSource) || reportedSource !== adapter.deliverySource) {
-    const spoofedReal = adapter.deliverySource === "mock" && reportedSource === "real";
+  if (!isDeliverySource(reportedSource) || reportedSource !== expectedSource) {
+    const spoofedReal = expectedSource === "mock" && reportedSource === "real";
     return {
       kind: "needs_inspection",
-      deliverySource: adapter.deliverySource,
+      deliverySource: expectedSource,
       reasonKind: "invalid_adapter_result",
       errorCode: spoofedReal ? "mock_real_delivery_claim_rejected" : "invalid_adapter_result",
       errorSummary: spoofedReal
@@ -105,13 +113,13 @@ function normalizeAdapterDeliveryResult(
     if (typeof realDeliveryVerified !== "boolean" || typeof externalMessageId !== "string") {
       return {
         kind: "needs_inspection",
-        deliverySource: adapter.deliverySource,
+        deliverySource: expectedSource,
         reasonKind: "invalid_adapter_result",
         errorCode: "invalid_adapter_result",
         errorSummary: "通知适配器返回成功结果缺少必要字段，已转入待核查。",
       };
     }
-    if (adapter.deliverySource === "mock" && realDeliveryVerified) {
+    if (expectedSource === "mock" && realDeliveryVerified) {
       return {
         kind: "needs_inspection",
         deliverySource: "mock",
@@ -120,20 +128,44 @@ function normalizeAdapterDeliveryResult(
         errorSummary: "模拟通知适配器不得宣称真实送达，已转入待核查。",
       };
     }
-    if (!isValidNotificationExternalMessageId(externalMessageId, adapter.deliverySource, sanitizeOptions)) {
+    if (expectedSource === "real" && realDeliveryVerified) {
       return {
         kind: "needs_inspection",
-        deliverySource: adapter.deliverySource,
+        deliverySource: "real",
+        reasonKind: "invalid_adapter_result",
+        errorCode: "unverified_real_delivery_claim_rejected",
+        errorSummary: "接口受理不得直接宣称真实送达，已转入待核查。",
+      };
+    }
+    if (!isValidNotificationExternalMessageId(externalMessageId, expectedSource, sanitizeOptions)) {
+      return {
+        kind: "needs_inspection",
+        deliverySource: expectedSource,
         reasonKind: "invalid_adapter_result",
         errorCode: "invalid_external_message_id",
         errorSummary: "通知适配器返回的外部消息标识异常，已转入待核查。",
       };
     }
+    const rawTransport = raw["receiptTransportMode"];
+    const receiptTransportMode:
+      | DecisionNotificationReceiptTransportMode
+      | undefined =
+      typeof rawTransport === "string" &&
+      (DECISION_NOTIFICATION_RECEIPT_TRANSPORT_MODES as readonly string[]).includes(rawTransport)
+        ? (rawTransport as DecisionNotificationReceiptTransportMode)
+        : undefined;
+    const rawReceiptKind = raw["deliveryReceiptKind"];
+    const deliveryReceiptKind: "simulated_mock" | "api_accepted" | undefined =
+      rawReceiptKind === "simulated_mock" || rawReceiptKind === "api_accepted"
+        ? rawReceiptKind
+        : undefined;
     return {
       kind: "sent",
-      deliverySource: adapter.deliverySource,
+      deliverySource: expectedSource,
       realDeliveryVerified,
       externalMessageId,
+      ...(receiptTransportMode !== undefined ? { receiptTransportMode } : {}),
+      ...(deliveryReceiptKind !== undefined ? { deliveryReceiptKind } : {}),
     };
   }
 
@@ -144,20 +176,26 @@ function normalizeAdapterDeliveryResult(
     if (typeof retryable !== "boolean" || typeof errorCode !== "string" || typeof errorSummary !== "string") {
       return {
         kind: "needs_inspection",
-        deliverySource: adapter.deliverySource,
+        deliverySource: expectedSource,
         reasonKind: "invalid_adapter_result",
         errorCode: "invalid_adapter_result",
         errorSummary: "通知适配器返回失败结果缺少必要字段，已转入待核查。",
       };
     }
+    const rawRetryAfterMs = raw["retryAfterMs"];
+    const retryAfterMs =
+      typeof rawRetryAfterMs === "number" && Number.isFinite(rawRetryAfterMs) && rawRetryAfterMs >= 0
+        ? Math.floor(rawRetryAfterMs)
+        : undefined;
     return {
       kind: "failed",
-      deliverySource: adapter.deliverySource,
+      deliverySource: expectedSource,
       retryable,
       errorCode: sanitizeNotificationErrorCode(errorCode, "delivery_failed", sanitizeOptions),
       errorSummary:
         sanitizeNotificationErrorSummary(errorSummary, sanitizeOptions) ??
         "通知发送明确失败，请返回本地工作台查看。",
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     };
   }
 
@@ -166,7 +204,7 @@ function normalizeAdapterDeliveryResult(
     const rawSummary = typeof raw["errorSummary"] === "string" ? raw["errorSummary"] : undefined;
     return {
       kind: "needs_inspection",
-      deliverySource: adapter.deliverySource,
+      deliverySource: expectedSource,
       reasonKind: "timeout",
       errorCode: sanitizeNotificationErrorCode(rawCode, "adapter_timeout", sanitizeOptions),
       errorSummary:
@@ -180,7 +218,7 @@ function normalizeAdapterDeliveryResult(
     const rawSummary = typeof raw["errorSummary"] === "string" ? raw["errorSummary"] : undefined;
     return {
       kind: "needs_inspection",
-      deliverySource: adapter.deliverySource,
+      deliverySource: expectedSource,
       reasonKind: "ambiguous",
       errorCode: sanitizeNotificationErrorCode(rawCode, "delivery_outcome_ambiguous", sanitizeOptions),
       errorSummary:
@@ -191,7 +229,7 @@ function normalizeAdapterDeliveryResult(
 
   return {
     kind: "needs_inspection",
-    deliverySource: adapter.deliverySource,
+    deliverySource: expectedSource,
     reasonKind: "invalid_adapter_result",
     errorCode: "invalid_adapter_result",
     errorSummary: "通知适配器返回未知状态，已转入待核查。",
@@ -224,6 +262,7 @@ export class DecisionNotificationSenderWorker {
   private readonly pollIntervalMs: number;
   private readonly maxBatchSize: number;
   private readonly recoverBeforeClaim: boolean;
+  private readonly feishuDispatchPolicy: FeishuNotificationDispatchPolicy | undefined;
   private readonly now: (() => number) | undefined;
   private readonly onError: ((error: unknown) => void) | undefined;
   private readonly onRecovery: ((result: RecoverDecisionNotificationsResult) => void) | undefined;
@@ -325,11 +364,50 @@ export class DecisionNotificationSenderWorker {
     this.pollIntervalMs = Math.min(MAX_SCHEDULE_TIMER_MS, Math.max(10, Math.floor(interval)));
     this.maxBatchSize = batch;
     this.recoverBeforeClaim = options.recoverBeforeClaim === true;
+    if (options.feishuDispatchPolicy !== undefined) {
+      const validatedMode = assertValidFeishuTransportMode(options.feishuDispatchPolicy.transportMode);
+      if (validatedMode === "authorized_real") {
+        if (
+          options.feishuDispatchPolicy.realDeliveryAuthorization === undefined ||
+          options.feishuDispatchPolicy.realDeliveryAuthorization === null
+        ) {
+          throw new FeishuConfigError(
+            400,
+            "real_delivery_authorization_required",
+            "authorized_real 通知派发器必须提供受作用域约束的真实发送授权。",
+          );
+        }
+        const validatedAuth = validateFeishuRealDeliveryAuthorization(
+          options.feishuDispatchPolicy.realDeliveryAuthorization,
+        );
+        this.feishuDispatchPolicy = Object.freeze({
+          transportMode: validatedMode,
+          realDeliveryAuthorization: validatedAuth,
+        });
+      } else {
+        this.feishuDispatchPolicy = Object.freeze({
+          transportMode: validatedMode,
+          realDeliveryAuthorization: null,
+        });
+      }
+    } else {
+      this.feishuDispatchPolicy = undefined;
+    }
     this.now = options.now;
     this.onError = options.onError;
     this.onRecovery = options.onRecovery;
     this.onCycleComplete = options.onCycleComplete;
     this.hooks = options.hooks;
+  }
+
+  private expectedDeliverySourceFor(channel: DecisionNotificationChannel): NotificationDeliverySource {
+    if (this.adapter.resolveDeliverySource !== undefined) {
+      const resolved = this.adapter.resolveDeliverySource(channel);
+      if (isDeliverySource(resolved)) {
+        return resolved;
+      }
+    }
+    return this.adapter.deliverySource;
   }
 
   get isRunning(): boolean {
@@ -776,6 +854,8 @@ export class DecisionNotificationSenderWorker {
         workerId: this.workerId,
         channels: this.channels,
         leaseDurationMs: this.leaseDurationMs,
+        requireFeishuBinding: this.adapter.requiresFeishuBinding === true,
+        ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
         ...(this.now !== undefined ? { now: this.now } : {}),
       });
       for (const item of claim.skippedCorrupted) {
@@ -843,6 +923,7 @@ export class DecisionNotificationSenderWorker {
     claimed: DecisionNotificationRecord,
     leaseOwner: string,
     preSend: Exclude<PreSendVerificationResult, { readonly eligible: true }>,
+    adapterInvoked = false,
   ): DecisionNotificationAttemptAudit {
     const finalStatus = "notification" in preSend ? preSend.notification.status : null;
     return {
@@ -851,8 +932,8 @@ export class DecisionNotificationSenderWorker {
       dedupKey: claimed.dedupKey,
       leaseOwner,
       attemptNumber: claimed.attemptCount,
-      adapterInvoked: false,
-      deliverySource: this.adapter.deliverySource,
+      adapterInvoked,
+      deliverySource: this.expectedDeliverySourceFor(claimed.channel),
       realDeliveryVerified: false,
       preSendOutcome: preSend.outcome,
       finalStatus,
@@ -866,7 +947,9 @@ export class DecisionNotificationSenderWorker {
       errorCode:
         preSend.outcome === "rejected_needs_inspection"
           ? (preSend.notification.lastErrorCode ?? "pre_send_verification_failed")
-          : null,
+          : preSend.outcome === "rejected_binding_mismatch"
+            ? (preSend.notification.lastErrorCode ?? "feishu_binding_mismatch")
+            : null,
     };
   }
 
@@ -878,12 +961,15 @@ export class DecisionNotificationSenderWorker {
     // Bind both checks and the writeback to the immutable claim, not to a
     // mutable hook argument or a subsequent read of the outbox.
     if (claimed.leaseExpiresAt === null) throw new Error("Missing notification lease deadline.");
+    const expectedSource = this.expectedDeliverySourceFor(claimed.channel);
     const binding = {
       notificationId: claimed.notificationId,
       leaseOwner,
       expectedChannel: claimed.channel,
       expectedAttemptBinding: notificationAttemptBinding(claimed).toString("hex"),
       expectedLeaseExpiresAt: claimed.leaseExpiresAt,
+      requireFeishuBinding: this.adapter.requiresFeishuBinding === true,
+      ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
       ...(this.now !== undefined ? { now: this.now } : {}),
     };
     let interrupted = false;
@@ -926,7 +1012,7 @@ export class DecisionNotificationSenderWorker {
         leaseOwner,
         attemptNumber: claimed.attemptCount,
         adapterInvoked: false,
-        deliverySource: this.adapter.deliverySource,
+        deliverySource: expectedSource,
         realDeliveryVerified: false,
         preSendOutcome: "lease_lost",
         finalStatus: null,
@@ -945,15 +1031,23 @@ export class DecisionNotificationSenderWorker {
     }
 
     const verified = preSend.notification;
-    if (!this.channels.includes(verified.channel) || !this.adapter.supportedChannels.includes(verified.channel)) {
+    // Resolve each route independently. A composite's top-level source cannot authorize an external call.
+    const unauthorizedRoute = expectedSource === "real" && (
+      verified.channel !== "feishu" ||
+      this.feishuDispatchPolicy?.transportMode !== "authorized_real" ||
+      verified.targetBinding?.enqueuedTransportMode !== "authorized_real"
+    );
+    if (unauthorizedRoute || !this.channels.includes(verified.channel) || !this.adapter.supportedChannels.includes(verified.channel)) {
       const unsupportedCommit = commitDecisionNotificationDeliveryOutcome(this.store, {
         ...binding,
         outcome: {
           kind: "needs_inspection",
-          deliverySource: this.adapter.deliverySource,
+          deliverySource: expectedSource,
           reasonKind: "invalid_adapter_result",
-          errorCode: "unsupported_channel",
-          errorSummary: "通知渠道超出当前适配器支持范围，已转入待核查。",
+          errorCode: unauthorizedRoute ? "feishu_real_delivery_unauthorized" : "unsupported_channel",
+          errorSummary: unauthorizedRoute
+            ? "真实发送路由与入队模式或当前授权不符，已阻止调用并转入待核查。"
+            : "通知渠道超出当前适配器支持范围，已转入待核查。",
         },
       });
       return {
@@ -963,7 +1057,7 @@ export class DecisionNotificationSenderWorker {
         leaseOwner,
         attemptNumber: verified.attemptCount,
         adapterInvoked: false,
-        deliverySource: this.adapter.deliverySource,
+        deliverySource: expectedSource,
         realDeliveryVerified: false,
         preSendOutcome: "rejected_needs_inspection",
         finalStatus: unsupportedCommit.finalStatus,
@@ -990,7 +1084,7 @@ export class DecisionNotificationSenderWorker {
           leaseOwner,
           attemptNumber: claimed.attemptCount,
           adapterInvoked: false,
-          deliverySource: this.adapter.deliverySource,
+          deliverySource: expectedSource,
           realDeliveryVerified: false,
           preSendOutcome: "lease_lost",
           finalStatus: null,
@@ -1004,14 +1098,33 @@ export class DecisionNotificationSenderWorker {
       return this.buildIneligibleAttemptAudit(claimed, leaseOwner, released);
     }
 
-    const normalizedOutcome = await this.invokeAdapterWithTimeout(deliveryRequest, {
-      leaseOwner,
-      leaseExpiresAt: binding.expectedLeaseExpiresAt,
-    }, interruption);
+    let prePostBlocked: Exclude<PreSendVerificationResult, { readonly eligible: true }> | null = null;
+    const verifyBeforeExternalPost: NonNullable<DecisionNotificationDeliveryContext["verifyBeforeExternalPost"]> = () => {
+      if (this.store.isClosed()) return { eligible: false };
+      const recheck = checkNotificationBeforeDispatch(this.store, binding);
+      // Keep the record and rejection details inside the Worker, including any committed invalidation.
+      if (!recheck.eligible) prePostBlocked = recheck;
+      return { eligible: recheck.eligible };
+    };
+
+    const normalizedOutcome = await this.invokeAdapterWithTimeout(
+      deliveryRequest,
+      expectedSource,
+      {
+        leaseOwner,
+        leaseExpiresAt: binding.expectedLeaseExpiresAt,
+      },
+      interruption,
+      verifyBeforeExternalPost,
+    );
 
     if (this.hooks?.afterAdapterSend !== undefined) {
       this.abortActiveAttempt = interruption.finish;
       await Promise.race([this.hooks.afterAdapterSend(verified, normalizedOutcome), interruption.done]);
+    }
+
+    if (prePostBlocked !== null) {
+      return this.buildIneligibleAttemptAudit(verified, leaseOwner, prePostBlocked, true);
     }
 
     if (this.store.isClosed()) {
@@ -1032,10 +1145,16 @@ export class DecisionNotificationSenderWorker {
       };
     }
 
+    const baseRetryDelayMs = this.computeRetryDelayMs(verified.attemptCount);
+    const effectiveRetryDelayMs =
+      normalizedOutcome.kind === "failed" && normalizedOutcome.retryAfterMs !== undefined
+        ? Math.max(baseRetryDelayMs, Math.min(MAX_SCHEDULE_TIMER_MS, normalizedOutcome.retryAfterMs))
+        : baseRetryDelayMs;
+
     const commit = commitDecisionNotificationDeliveryOutcome(this.store, {
       ...binding,
       outcome: normalizedOutcome,
-      retryDelayMs: this.computeRetryDelayMs(verified.attemptCount),
+      retryDelayMs: effectiveRetryDelayMs,
     });
 
     return {
@@ -1061,8 +1180,10 @@ export class DecisionNotificationSenderWorker {
 
   private async invokeAdapterWithTimeout(
     request: DecisionNotificationDeliveryRequest,
+    expectedSource: NotificationDeliverySource,
     lease: { readonly leaseOwner: string; readonly leaseExpiresAt: string },
     interruption: ReturnType<typeof completionSignal>,
+    verifyBeforeExternalPost: NonNullable<DecisionNotificationDeliveryContext["verifyBeforeExternalPost"]>,
   ): Promise<NormalizedDeliveryOutcome> {
     const abortController = new AbortController();
     let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
@@ -1077,13 +1198,25 @@ export class DecisionNotificationSenderWorker {
     };
     this.abortActiveAttempt = abortAttempt;
 
+    const deadline = performance.now() + this.sendTimeoutMs;
+    const checkDeadline = (): void => {
+      this.checkStopDeadlines();
+      if (performance.now() >= deadline) abortAttempt("timeout");
+      abortController.signal.throwIfAborted();
+    };
     const context: DecisionNotificationDeliveryContext = Object.freeze({
       signal: abortController.signal,
       leaseOwner: lease.leaseOwner,
       leaseExpiresAt: lease.leaseExpiresAt,
+      verifyBeforeExternalPost: () => {
+        // Synchronous SQLite lock contention can delay both timeout and stop timers.
+        checkDeadline();
+        const result = verifyBeforeExternalPost();
+        checkDeadline();
+        return result;
+      },
     });
 
-    const deadline = performance.now() + this.sendTimeoutMs;
     try {
       timeoutHandle = setTimeout(() => abortAttempt("timeout"), this.sendTimeoutMs);
 
@@ -1091,19 +1224,16 @@ export class DecisionNotificationSenderWorker {
       // Promise.race observes late rejections even after a timeout wins.
       const sendPromise = this.adapter.send(request, context);
       const rawResult = await Promise.race([sendPromise, interruption.done]);
-      this.checkStopDeadlines();
-      if (performance.now() >= deadline) abortAttempt("timeout");
-      // stop() can also abort an in-flight request. Its listener's response
-      // is not proof of delivery or a definitive failure.
-      abortController.signal.throwIfAborted();
-      return normalizeAdapterDeliveryResult(rawResult, this.adapter, this.sanitizeOptions);
+      // An abort listener's response is not proof of delivery or a definitive failure.
+      checkDeadline();
+      return normalizeAdapterDeliveryResult(rawResult, expectedSource, this.sanitizeOptions);
     } catch (err: unknown) {
       this.checkStopDeadlines();
       if (performance.now() >= deadline) abortAttempt("timeout");
       if (abortController.signal.aborted) {
         return {
           kind: "needs_inspection",
-          deliverySource: this.adapter.deliverySource,
+          deliverySource: expectedSource,
           reasonKind: timedOut ? "timeout" : "ambiguous",
           errorCode: timedOut ? "adapter_timeout" : "adapter_aborted",
           errorSummary: timedOut
@@ -1113,7 +1243,7 @@ export class DecisionNotificationSenderWorker {
       }
       return {
         kind: "needs_inspection",
-        deliverySource: this.adapter.deliverySource,
+        deliverySource: expectedSource,
         reasonKind: "exception",
         errorCode: "adapter_exception",
         errorSummary: notificationExceptionSummary(err, this.sanitizeOptions),

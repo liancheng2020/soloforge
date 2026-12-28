@@ -114,8 +114,16 @@ export type ReviewDecisionNotificationChannel = "local_outbox" | "feishu";
 
 export type ReviewDecisionNotificationDeliveryMode =
   | "simulated_mock"
+  | "api_accepted"
   | "real_verified"
   | "unverified";
+
+export interface ReviewDecisionNotificationDeliveryReceipt {
+  kind: "api_accepted" | "real_verified";
+  verifiedAt: string | null;
+  verifiedBy: string | null;
+  receiptDigest: string;
+}
 
 export type ReviewDecisionNotificationInvalidationReason =
   | "decision_resolved"
@@ -139,6 +147,7 @@ export interface ReviewDecisionNotificationSummary {
   reasonCode: string | null;
   reasonSummary: string | null;
   updatedAt: string | null;
+  deliveryReceipt?: ReviewDecisionNotificationDeliveryReceipt | null;
 }
 
 /** Never project an executable plan for a decision that can no longer be acted on. */

@@ -462,10 +462,7 @@ export function isValidNotificationExternalMessageId(
   if (!isSafeNotificationMetadataToken(raw, SAFE_EXTERNAL_MESSAGE_ID_PATTERN, options)) {
     return false;
   }
-  if (deliverySource === "mock" && !raw.startsWith("mock:")) {
-    return false;
-  }
-  return true;
+  return (deliverySource === "mock") === raw.startsWith("mock:");
 }
 
 export function isCanonicalTimestamp(value: unknown): value is string {

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
+import type { FeishuTransportMode } from "../../shared/contracts/feishuNotification.js";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 import { computeBufferSha256, matchesWorkbenchExecutionProfile } from "../orchestration/taskPrimitives.js";
 import { validRequestEvent } from "../orchestration/v02cRecovery.js";
@@ -9,6 +10,21 @@ import { isRecord } from "../types.js";
 import type { TaskRecord } from "../stateTypes.js";
 import type { V02CDecisionRecord } from "../v02cTypes.js";
 import { hasDecisionNotificationsTable } from "./outboxSchema.js";
+import {
+  assertValidFeishuTransportMode,
+  buildFeishuTargetBindingSnapshot,
+  FeishuConfigError,
+  inspectFeishuNotificationBindingWithDb,
+  matchesFeishuRealDeliveryAuthorization,
+  parseFeishuTargetBindingSnapshot,
+  resolveTaskProjectId,
+  validateFeishuRealDeliveryAuthorization,
+  validateProjectId,
+  verifyFeishuBindingConsistencyWithDb,
+  type FeishuBindingConsistencyFailureCode,
+  type FeishuNotificationTargetBindingSnapshot,
+  type ValidatedFeishuRealDeliveryAuthorization,
+} from "./feishuConfig.js";
 import {
   buildDecisionNotificationPayload,
   computeNotificationPayloadSha256,
@@ -34,32 +50,42 @@ import {
 } from "./sanitizer.js";
 import {
   canTransitionDecisionNotificationStatus,
+  DECISION_NOTIFICATION_RECEIPT_KINDS,
+  DECISION_NOTIFICATION_RECEIPT_TRANSPORT_MODES,
   isDecisionNotificationChannel,
   isDecisionNotificationInvalidationReason,
   isDecisionNotificationStatus,
   isDecisionNotificationType,
   isUnsentDecisionNotificationStatus,
+  NOTIFICATION_DELIVERY_SOURCES,
   type ClaimDecisionNotificationInput,
   type ClaimDecisionNotificationResult,
   type CommitDeliveryOutcomeInput,
   type CommitDeliveryOutcomeResult,
+  type ConfirmFeishuDeliveryInput,
+  type ConfirmFeishuDeliveryResult,
   type CorruptedDecisionNotificationRecord,
   type DecisionNotificationChannel,
   type DecisionNotificationCorruptionCode,
+  type DecisionNotificationDeliveryReceiptKind,
+  type DecisionNotificationDeliveryReceiptRecord,
   type DecisionNotificationInspectResult,
   type DecisionNotificationInvalidationReason,
   type DecisionNotificationQueryResult,
+  type DecisionNotificationReceiptTransportMode,
   type DecisionNotificationRecord,
   type DecisionNotificationStatusUpdateInput,
   type DecisionNotificationType,
   type EnqueueDecisionNotificationInput,
   type EnqueueDecisionNotificationResult,
+  type FeishuNotificationDispatchPolicy,
   type InvalidateDecisionNotificationsIsolatedFailure,
   type InvalidateDecisionNotificationsOptions,
   type InvalidateDecisionNotificationsResult,
   type ListDecisionNotificationsFilter,
   type NextNotificationScheduleWakeInput,
   type NextNotificationScheduleWakeResult,
+  type NotificationDeliverySource,
   type PreSendVerificationResult,
   type SkippedIneligibleNotificationRecord,
   type VerifyClaimedNotificationBeforeSendInput,
@@ -167,14 +193,262 @@ export function makeStoreSanitizeOptions(store: SqliteStateStore): StoreSanitize
   return { extraRedactor: (text: string) => store.sanitizeText(text) };
 }
 
+export class FeishuBindingDispatchError extends Error {
+  constructor(
+    readonly code: FeishuBindingConsistencyFailureCode | "feishu_binding_missing",
+    message: string,
+  ) {
+    super(message);
+    this.name = "FeishuBindingDispatchError";
+  }
+}
+
+const ALLOWED_DELIVERY_RECEIPT_KEYS = new Set<string>([
+  "schemaVersion",
+  "kind",
+  "transportMode",
+  "deliverySource",
+  "simulated",
+  "externalMessageId",
+  "bindingId",
+  "bindingVersion",
+  "acceptedAt",
+  "verifiedAt",
+  "verifiedBy",
+  "receiptDigest",
+]);
+const SAFE_VERIFIED_BY_PATTERN = /^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff ._@-]{0,63}$/u;
+
+export function computeDeliveryReceiptDigest(input: {
+  readonly notificationId: string;
+  readonly decisionId: string;
+  readonly kind: DecisionNotificationDeliveryReceiptKind;
+  readonly transportMode: DecisionNotificationReceiptTransportMode;
+  readonly deliverySource: NotificationDeliverySource;
+  readonly simulated: boolean;
+  readonly externalMessageId: string;
+  readonly bindingId: string | null;
+  readonly bindingVersion: number | null;
+  readonly acceptedAt: string;
+  readonly verifiedAt: string | null;
+  readonly verifiedBy: string | null;
+}): string {
+  const canonical = JSON.stringify([
+    "delivery-receipt-v1",
+    input.notificationId,
+    input.decisionId,
+    input.kind,
+    input.transportMode,
+    input.deliverySource,
+    input.simulated,
+    input.externalMessageId,
+    input.bindingId,
+    input.bindingVersion,
+    input.acceptedAt,
+    input.verifiedAt,
+    input.verifiedBy,
+  ]);
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+export function buildDeliveryReceiptRecord(input: {
+  readonly notificationId: string;
+  readonly decisionId: string;
+  readonly kind: DecisionNotificationDeliveryReceiptKind;
+  readonly transportMode: DecisionNotificationReceiptTransportMode;
+  readonly deliverySource: NotificationDeliverySource;
+  readonly simulated: boolean;
+  readonly externalMessageId: string;
+  readonly bindingId: string | null;
+  readonly bindingVersion: number | null;
+  readonly acceptedAt: string;
+  readonly verifiedAt: string | null;
+  readonly verifiedBy: string | null;
+}): DecisionNotificationDeliveryReceiptRecord {
+  return {
+    schemaVersion: 1,
+    kind: input.kind,
+    transportMode: input.transportMode,
+    deliverySource: input.deliverySource,
+    simulated: input.simulated,
+    externalMessageId: input.externalMessageId,
+    bindingId: input.bindingId,
+    bindingVersion: input.bindingVersion,
+    acceptedAt: input.acceptedAt,
+    verifiedAt: input.verifiedAt,
+    verifiedBy: input.verifiedBy,
+    receiptDigest: computeDeliveryReceiptDigest(input),
+  };
+}
+
+function parseDeliveryReceiptChecked(
+  rawJson: string,
+  ctx: {
+    readonly notificationId: string;
+    readonly decisionId: string;
+    readonly channel: DecisionNotificationChannel;
+    readonly externalMessageId: string;
+    readonly targetBinding: FeishuNotificationTargetBindingSnapshot | null;
+  },
+  sanitizeOptions?: StoreSanitizeOptions,
+): DecisionNotificationDeliveryReceiptRecord {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error("Notification delivery_receipt_json is not valid JSON.");
+  }
+  if (!isRecord(parsed)) {
+    throw new Error("Notification delivery_receipt_json must be an object.");
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length !== ALLOWED_DELIVERY_RECEIPT_KEYS.size || !keys.every((k) => ALLOWED_DELIVERY_RECEIPT_KEYS.has(k))) {
+    throw new Error("Notification delivery_receipt_json has missing or unexpected fields.");
+  }
+  if (parsed["schemaVersion"] !== 1) {
+    throw new Error("Unsupported delivery receipt schemaVersion.");
+  }
+  const kind = parsed["kind"];
+  if (typeof kind !== "string" || !(DECISION_NOTIFICATION_RECEIPT_KINDS as readonly string[]).includes(kind)) {
+    throw new Error("Invalid delivery receipt kind.");
+  }
+  const transportMode = parsed["transportMode"];
+  if (
+    typeof transportMode !== "string" ||
+    !(DECISION_NOTIFICATION_RECEIPT_TRANSPORT_MODES as readonly string[]).includes(transportMode)
+  ) {
+    throw new Error("Invalid delivery receipt transportMode.");
+  }
+  const deliverySource = parsed["deliverySource"];
+  if (
+    typeof deliverySource !== "string" ||
+    !(NOTIFICATION_DELIVERY_SOURCES as readonly string[]).includes(deliverySource)
+  ) {
+    throw new Error("Invalid delivery receipt deliverySource.");
+  }
+  const simulated = parsed["simulated"];
+  if (typeof simulated !== "boolean") {
+    throw new Error("Invalid delivery receipt simulated flag.");
+  }
+  const externalMessageId = parsed["externalMessageId"];
+  if (typeof externalMessageId !== "string" || externalMessageId !== ctx.externalMessageId) {
+    throw new Error("Delivery receipt externalMessageId disagrees with outbox row.");
+  }
+  const bindingId = parsed["bindingId"];
+  const bindingVersion = parsed["bindingVersion"];
+  const expectedBindingId = ctx.targetBinding?.bindingId ?? null;
+  const expectedBindingVersion = ctx.targetBinding?.bindingVersion ?? null;
+  if (bindingId !== expectedBindingId || bindingVersion !== expectedBindingVersion) {
+    throw new Error("Delivery receipt binding metadata disagrees with outbox row.");
+  }
+  const acceptedAt = parsed["acceptedAt"];
+  if (!isCanonicalTimestamp(acceptedAt)) {
+    throw new Error("Delivery receipt acceptedAt is not a canonical timestamp.");
+  }
+  const verifiedAt = parsed["verifiedAt"];
+  if (verifiedAt !== null && !isCanonicalTimestamp(verifiedAt)) {
+    throw new Error("Delivery receipt verifiedAt is not a canonical timestamp.");
+  }
+  const verifiedBy = parsed["verifiedBy"];
+  if (
+    verifiedBy !== null &&
+    (typeof verifiedBy !== "string" ||
+      !isSafeNotificationMetadataToken(verifiedBy, SAFE_VERIFIED_BY_PATTERN, sanitizeOptions))
+  ) {
+    throw new Error("Delivery receipt verifiedBy is invalid or unsafe.");
+  }
+  const receiptDigest = parsed["receiptDigest"];
+  if (typeof receiptDigest !== "string" || !/^[a-f0-9]{64}$/.test(receiptDigest)) {
+    throw new Error("Delivery receipt digest format is invalid.");
+  }
+
+  const typedKind = kind as DecisionNotificationDeliveryReceiptKind;
+  const typedTransport = transportMode as DecisionNotificationReceiptTransportMode;
+  const typedSource = deliverySource as NotificationDeliverySource;
+
+  if (typedKind !== "simulated_mock" && (
+    ctx.targetBinding?.enqueuedTransportMode !== "authorized_real" ||
+    externalMessageId.startsWith("mock:")
+  )) {
+    throw new Error("Real delivery receipt requires a pinned authorized real dispatch.");
+  }
+  if (typedKind === "simulated_mock") {
+    if (
+      !simulated ||
+      typedSource !== "mock" ||
+      (typedTransport !== "local_mock" && typedTransport !== "local_simulator") ||
+      verifiedAt !== null ||
+      verifiedBy !== null
+    ) {
+      throw new Error("Simulated delivery receipt fields are inconsistent.");
+    }
+  } else if (typedKind === "api_accepted") {
+    if (
+      ctx.channel !== "feishu" ||
+      simulated ||
+      typedSource !== "real" ||
+      typedTransport !== "authorized_real" ||
+      verifiedAt !== null ||
+      verifiedBy !== null
+    ) {
+      throw new Error("API-accepted delivery receipt fields are inconsistent.");
+    }
+  } else {
+    if (
+      ctx.channel !== "feishu" ||
+      simulated ||
+      typedSource !== "real" ||
+      typedTransport !== "authorized_real" ||
+      verifiedAt === null ||
+      verifiedBy === null
+    ) {
+      throw new Error("Real-verified delivery receipt requires authorized real transport and arrival confirmation.");
+    }
+  }
+
+  const expectedDigest = computeDeliveryReceiptDigest({
+    notificationId: ctx.notificationId,
+    decisionId: ctx.decisionId,
+    kind: typedKind,
+    transportMode: typedTransport,
+    deliverySource: typedSource,
+    simulated,
+    externalMessageId,
+    bindingId: expectedBindingId,
+    bindingVersion: expectedBindingVersion,
+    acceptedAt,
+    verifiedAt,
+    verifiedBy,
+  });
+  if (receiptDigest !== expectedDigest) {
+    throw new Error("Delivery receipt cryptographic digest mismatch.");
+  }
+  return {
+    schemaVersion: 1,
+    kind: typedKind,
+    transportMode: typedTransport,
+    deliverySource: typedSource,
+    simulated,
+    externalMessageId,
+    bindingId: expectedBindingId,
+    bindingVersion: expectedBindingVersion,
+    acceptedAt,
+    verifiedAt,
+    verifiedBy,
+    receiptDigest,
+  };
+}
+
 // Freeze the checked request and lease together, in the claim transaction.
 // payloadSha256 covers the exact body including the original decision window.
+// When a Feishu targetBinding is pinned, include its SHA-256 so mid-flight binding swaps are detected.
 // This detects row drift, not a hostile writer replacing both row and binding.
 export function notificationAttemptBinding(record: DecisionNotificationRecord): Buffer {
   const fields = [
     "v1", record.notificationId, record.taskId, record.decisionId, record.requirementVersion,
     record.channel, notificationIdempotencyKey(record), record.payloadSha256,
     record.attemptCount, record.maxAttempts, record.lastAttemptAt, record.leaseOwner, record.leaseExpiresAt,
+    ...(record.targetBindingSha256 !== null ? [record.targetBindingSha256] : []),
   ];
   return createHash("sha256").update(JSON.stringify(fields)).digest();
 }
@@ -254,6 +528,24 @@ export function validateDecisionNotificationStateConsistency(
     (record.leaseExpiresAt !== null && !isCanonicalLeaseExpiry(record.leaseExpiresAt))
   ) {
     return "Notification optional timestamps are non-canonical.";
+  }
+
+  if (record.targetBinding !== null && record.channel !== "feishu") {
+    return "Non-Feishu notification unexpectedly carries a Feishu target binding snapshot.";
+  }
+  if (record.status !== "sent" && record.deliveryReceipt !== null) {
+    return "Non-sent notification unexpectedly carries a persisted delivery receipt.";
+  }
+  if (record.deliveryReceipt !== null) {
+    if (record.sentAt === null || record.deliveryReceipt.acceptedAt !== record.sentAt) {
+      return "Delivery receipt acceptedAt disagrees with notification sent_at.";
+    }
+    if (
+      record.deliveryReceipt.verifiedAt !== null &&
+      Date.parse(record.deliveryReceipt.verifiedAt) < Date.parse(record.deliveryReceipt.acceptedAt)
+    ) {
+      return "Delivery receipt verifiedAt precedes acceptedAt.";
+    }
   }
 
   if (record.status === "pending" || record.status === "retry_scheduled") {
@@ -527,6 +819,9 @@ export function parseNotificationRowChecked(
   let lastErrorSummary: string | null;
   let invalidatedAt: string | null;
   let invalidationReasonRaw: string | null;
+  let targetBindingJson: string | null;
+  let targetBindingSha256: string | null;
+  let deliveryReceiptJson: string | null;
   let createdAt: string;
   let updatedAt: string;
 
@@ -554,6 +849,9 @@ export function parseNotificationRowChecked(
     lastErrorSummary = asNullableString(row, "last_error_summary");
     invalidatedAt = asNullableString(row, "invalidated_at");
     invalidationReasonRaw = asNullableString(row, "invalidation_reason");
+    targetBindingJson = asNullableString(row, "target_binding_json");
+    targetBindingSha256 = asNullableString(row, "target_binding_sha256");
+    deliveryReceiptJson = asNullableString(row, "delivery_receipt_json");
     createdAt = asString(row, "created_at");
     updatedAt = asString(row, "updated_at");
   } catch (err: unknown) {
@@ -746,6 +1044,88 @@ export function parseNotificationRowChecked(
       sanitizeOptions,
     );
   }
+  let targetBinding: FeishuNotificationTargetBindingSnapshot | null = null;
+  if (targetBindingJson !== null || targetBindingSha256 !== null) {
+    if (targetBindingJson === null || targetBindingSha256 === null) {
+      return corruptedRow(
+        row,
+        "notification_schema_invalid",
+        "Notification target_binding_json and target_binding_sha256 must either both be present or both be null.",
+        sanitizeOptions,
+      );
+    }
+    if (channelRaw !== "feishu") {
+      return corruptedRow(
+        row,
+        "notification_schema_invalid",
+        "Non-Feishu notification must not carry target_binding_json.",
+        sanitizeOptions,
+      );
+    }
+    if (
+      sanitizeOptions?.extraRedactor !== undefined &&
+      sanitizeOptions.extraRedactor(targetBindingJson) !== targetBindingJson
+    ) {
+      return corruptedRow(
+        row,
+        "notification_payload_corrupted",
+        "Notification target_binding_json contains unredacted secret material.",
+        sanitizeOptions,
+      );
+    }
+    try {
+      targetBinding = parseFeishuTargetBindingSnapshot(targetBindingJson, targetBindingSha256);
+    } catch (err: unknown) {
+      return corruptedRow(
+        row,
+        "notification_payload_corrupted",
+        err instanceof Error ? err.message : String(err),
+        sanitizeOptions,
+      );
+    }
+  }
+  let deliveryReceipt: DecisionNotificationDeliveryReceiptRecord | null = null;
+  if (deliveryReceiptJson !== null) {
+    if (statusRaw !== "sent" || externalMessageId === null) {
+      return corruptedRow(
+        row,
+        "notification_schema_invalid",
+        "Notification delivery_receipt_json is only valid on sent notifications with external_message_id.",
+        sanitizeOptions,
+      );
+    }
+    if (
+      sanitizeOptions?.extraRedactor !== undefined &&
+      sanitizeOptions.extraRedactor(deliveryReceiptJson) !== deliveryReceiptJson
+    ) {
+      return corruptedRow(
+        row,
+        "notification_payload_corrupted",
+        "Notification delivery_receipt_json contains unredacted secret material.",
+        sanitizeOptions,
+      );
+    }
+    try {
+      deliveryReceipt = parseDeliveryReceiptChecked(
+        deliveryReceiptJson,
+        {
+          notificationId,
+          decisionId,
+          channel: channelRaw,
+          externalMessageId,
+          targetBinding,
+        },
+        sanitizeOptions,
+      );
+    } catch (err: unknown) {
+      return corruptedRow(
+        row,
+        "notification_schema_invalid",
+        err instanceof Error ? err.message : String(err),
+        sanitizeOptions,
+      );
+    }
+  }
   return {
     ok: true,
     record: {
@@ -773,6 +1153,9 @@ export function parseNotificationRowChecked(
       lastErrorSummary,
       invalidatedAt,
       invalidationReason,
+      targetBinding,
+      targetBindingSha256,
+      deliveryReceipt,
       createdAt,
       updatedAt,
     },
@@ -808,6 +1191,8 @@ export const SELECT_NOTIFICATION = `
      OR instr(n.invalidation_reason, char(0)) OR instr(n.created_at, char(0))
      OR instr(n.last_error_code, char(0)) OR instr(n.last_error_summary, char(0))
      OR instr(n.updated_at, char(0))
+     OR instr(n.target_binding_json, char(0)) OR instr(n.target_binding_sha256, char(0))
+     OR instr(n.delivery_receipt_json, char(0))
      OR instr(n.payload_json, char(0)) OR instr(n.payload_sha256, char(0))) AS has_embedded_nul
   FROM decision_notifications n LEFT JOIN tasks t ON t.task_id = n.task_id
   ${ORIGIN_JOINS}`;
@@ -905,10 +1290,46 @@ function verifiedPayloadOptions(store: SqliteStateStore, task: TaskRecord, decis
   return { customTaskId: !hasGeneratedTaskId(origin), extraRedactor: (text: string) => store.sanitizeText(text) };
 }
 
+interface ValidatedDispatchPolicy {
+  readonly transportMode: FeishuTransportMode;
+  readonly realDeliveryAuthorization: ValidatedFeishuRealDeliveryAuthorization | null;
+}
+
+function validateFeishuDispatchPolicy(
+  policy: FeishuNotificationDispatchPolicy | undefined,
+): ValidatedDispatchPolicy | null {
+  if (policy === undefined) {
+    return null;
+  }
+  const transportMode = assertValidFeishuTransportMode(policy.transportMode);
+  if (transportMode === "authorized_real") {
+    if (policy.realDeliveryAuthorization === undefined || policy.realDeliveryAuthorization === null) {
+      throw new FeishuConfigError(
+        400,
+        "real_delivery_authorization_required",
+        "authorized_real 派发策略必须绑定项目、目标群、指定接收人与绑定版本授权范围。",
+      );
+    }
+    return {
+      transportMode,
+      realDeliveryAuthorization: validateFeishuRealDeliveryAuthorization(policy.realDeliveryAuthorization),
+    };
+  }
+  return {
+    transportMode,
+    realDeliveryAuthorization: null,
+  };
+}
+
 function verifyNotificationDispatchEligibility(
+  db: DatabaseSync,
   store: SqliteStateStore,
   notification: DecisionNotificationRecord,
   trustedNowMs: number,
+  dispatchOptions?: {
+    readonly requireFeishuBinding?: boolean;
+    readonly feishuDispatchPolicy?: ValidatedDispatchPolicy | null;
+  },
 ): void {
   const task = store.getTask(notification.taskId);
   if (task === null) {
@@ -978,6 +1399,91 @@ function verifyNotificationDispatchEligibility(
       `Cannot transition notification ${notification.notificationId}: stored payload content does not match authoritative controlled payload for decision ${decision.decisionId}.`,
     );
   }
+  if (notification.targetBinding !== null) {
+    if (notification.channel !== "feishu") {
+      throw new FeishuBindingDispatchError(
+        "feishu_binding_snapshot_invalid",
+        "非飞书通知携带了飞书绑定快照，拒绝发送。",
+      );
+    }
+    if (notification.targetBinding.enqueuedTransportMode === "disabled") {
+      throw new FeishuBindingDispatchError(
+        "feishu_backlogged_while_disabled",
+        "该通知在飞书禁用期间入队，禁止启用后自动补发。",
+      );
+    }
+    let taskProjectId: string | null;
+    try {
+      taskProjectId = resolveTaskProjectId(task);
+    } catch {
+      throw new FeishuBindingDispatchError(
+        "feishu_cross_project_mismatch",
+        "任务项目归属异常或不一致，已拒绝发送以防跨项目误投。",
+      );
+    }
+    if (taskProjectId !== notification.targetBinding.projectId) {
+      throw new FeishuBindingDispatchError(
+        "feishu_cross_project_mismatch",
+        "检测到任务项目与飞书通知绑定不一致，已拒绝发送以防跨项目误投。",
+      );
+    }
+    const consistency = verifyFeishuBindingConsistencyWithDb(db, {
+      expectedProjectId: taskProjectId,
+      snapshot: notification.targetBinding,
+    });
+    if (!consistency.ok) {
+      throw new FeishuBindingDispatchError(consistency.code, consistency.reason);
+    }
+    // Older databases may still have active bindings for projects removed before revocation was atomic.
+    if (notification.targetBinding.enqueuedTransportMode === "authorized_real" && (
+      !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workbench_projects'").get() ||
+      !db.prepare("SELECT 1 FROM workbench_projects WHERE id = ?").get(taskProjectId)
+    )) {
+      throw new FeishuBindingDispatchError("feishu_binding_missing", "项目已移除或未登记，禁止发送飞书通知。");
+    }
+    const policy = dispatchOptions?.feishuDispatchPolicy ?? null;
+    if (policy !== null) {
+      if (policy.transportMode === "disabled") {
+        throw new FeishuBindingDispatchError(
+          "feishu_real_send_disabled",
+          "飞书发送通道当前处于禁用状态，已阻止发送。",
+        );
+      }
+      if (notification.targetBinding.enqueuedTransportMode !== policy.transportMode) {
+        throw new FeishuBindingDispatchError(
+          "feishu_transport_mode_mismatch",
+          "通知入队时的飞书传输模式与当前模式不一致，禁止跨模式补发。",
+        );
+      }
+      if (policy.transportMode === "authorized_real") {
+        const auth = policy.realDeliveryAuthorization;
+        if (auth === null) {
+          throw new FeishuBindingDispatchError(
+            "feishu_real_delivery_unauthorized",
+            "缺少真实飞书发送授权范围，已拒绝外发。",
+          );
+        }
+        const scopeMatch = matchesFeishuRealDeliveryAuthorization(notification.targetBinding, auth);
+        if (!scopeMatch.ok) {
+          throw new FeishuBindingDispatchError(scopeMatch.code, scopeMatch.reason);
+        }
+        const authAtMs = Date.parse(auth.authorizedAt);
+        const enqueuedAtMs = Date.parse(notification.targetBinding.enqueuedAt);
+        const notifCreatedAtMs = Date.parse(notification.createdAt);
+        if (notifCreatedAtMs < authAtMs || enqueuedAtMs < authAtMs) {
+          throw new FeishuBindingDispatchError(
+            "feishu_backlogged_while_disabled",
+            "该通知创建于本次真实发送授权生效之前（禁用期间积压），禁止自动补发。",
+          );
+        }
+      }
+    }
+  } else if (notification.channel === "feishu" && dispatchOptions?.requireFeishuBinding === true) {
+    throw new FeishuBindingDispatchError(
+      "feishu_binding_missing",
+      "飞书通知缺少入队时固定的接收人绑定，拒绝发送。",
+    );
+  }
 }
 
 /**
@@ -985,15 +1491,17 @@ function verifyNotificationDispatchEligibility(
  * (or starts one if not already inside a transaction). Never invokes any external service.
  * Re-reads the trusted clock AFTER acquiring the SQLite write lock, strictly builds the
  * notification from the authoritative DB decision record, rejects non-pending/expired/stale/mismatched
- * requests, and enforces DB-level uniqueness on (decision_id, notification_type).
+ * requests, pins any active project Feishu recipient binding snapshot at enqueue time,
+ * and enforces DB-level uniqueness on (decision_id, notification_type).
  */
 export function enqueueDecisionNotification(
   store: SqliteStateStore,
   input: EnqueueDecisionNotificationInput,
 ): EnqueueDecisionNotificationResult {
   const notificationType: DecisionNotificationType = input.notificationType ?? "decision_requested";
-  const channel = input.channel ?? "local_outbox";
   const maxAttempts = Math.max(1, Math.floor(input.maxAttempts ?? DEFAULT_MAX_NOTIFICATION_ATTEMPTS));
+  const validatedPolicy = validateFeishuDispatchPolicy(input.feishuDispatchPolicy);
+  const effectiveTransportMode: FeishuTransportMode = validatedPolicy?.transportMode ?? "disabled";
 
   return store.runInTransactionWithConnection((db) => {
     const trustedNowMs = readTrustedNowMs(input.now);
@@ -1042,12 +1550,101 @@ export function enqueueDecisionNotification(
       );
     }
 
-    // Validate the persisted event after storage redaction and before committing the pause.
-    const options = verifiedPayloadOptions(store, task, authoritative);
     const createdAt = input.createdAt ?? authoritative.createdAt;
-    if (!Number.isFinite(Date.parse(createdAt))) {
+    const parsedCreatedAtMs = Date.parse(createdAt);
+    if (!Number.isFinite(parsedCreatedAtMs)) {
       throw new Error(`Invalid notification createdAt timestamp: ${createdAt}`);
     }
+    const canonicalEnqueuedAt = new Date(parsedCreatedAtMs).toISOString();
+
+    const taskProjectId = resolveTaskProjectId(task);
+    const explicitProjectId = input.projectId !== undefined ? validateProjectId(input.projectId) : null;
+    if (explicitProjectId !== null && taskProjectId !== null && explicitProjectId !== taskProjectId) {
+      throw new Error(
+        `Cannot enqueue notification for decision ${authoritative.decisionId}: supplied projectId disagrees with frozen task project binding.`,
+      );
+    }
+    const effectiveProjectId = explicitProjectId ?? taskProjectId;
+
+    let channel: DecisionNotificationChannel;
+    let targetBindingJson: string | null = null;
+    let targetBindingSha256: string | null = null;
+
+    if (input.channel === "feishu") {
+      if (effectiveProjectId === null) {
+        throw new Error(
+          `Cannot enqueue feishu notification for decision ${authoritative.decisionId}: task has no projectId binding.`,
+        );
+      }
+      const inspected = inspectFeishuNotificationBindingWithDb(db, effectiveProjectId);
+      if (inspected.corrupted !== null) {
+        throw new Error(
+          `Cannot enqueue feishu notification for decision ${authoritative.decisionId}: project feishu binding is corrupted (${inspected.corrupted.code}).`,
+        );
+      }
+      if (inspected.binding === null || inspected.binding.status !== "active" || !inspected.binding.enabled) {
+        throw new Error(
+          `Cannot enqueue feishu notification for decision ${authoritative.decisionId}: project has no active enabled feishu recipient binding.`,
+        );
+      }
+      if (effectiveTransportMode === "authorized_real") {
+        const auth = validatedPolicy?.realDeliveryAuthorization ?? null;
+        if (auth === null) {
+          throw new FeishuConfigError(403, "feishu_real_delivery_unauthorized", "缺少真实飞书发送授权范围。");
+        }
+        const match = matchesFeishuRealDeliveryAuthorization(inspected.binding, auth);
+        if (!match.ok) {
+          throw new FeishuConfigError(403, match.code, match.reason);
+        }
+        if (parsedCreatedAtMs < Date.parse(auth.authorizedAt)) {
+          throw new FeishuConfigError(
+            403,
+            "feishu_backlogged_while_disabled",
+            "禁止将真实授权生效前的历史裁决入队到真实飞书发送通道。",
+          );
+        }
+      }
+      const pinned = buildFeishuTargetBindingSnapshot(inspected.binding, {
+        enqueuedTransportMode: effectiveTransportMode,
+        enqueuedAt: canonicalEnqueuedAt,
+      });
+      channel = "feishu";
+      targetBindingJson = pinned.snapshotJson;
+      targetBindingSha256 = pinned.snapshotSha256;
+    } else if (input.channel === undefined) {
+      if (effectiveTransportMode !== "disabled" && effectiveProjectId !== null) {
+        const inspected = inspectFeishuNotificationBindingWithDb(db, effectiveProjectId);
+        const activeBinding =
+          inspected.corrupted === null && inspected.binding !== null && inspected.binding.status === "active" && inspected.binding.enabled
+            ? inspected.binding
+            : null;
+        const authorizedForAutoRoute =
+          activeBinding !== null &&
+          (effectiveTransportMode === "local_simulator" ||
+            (validatedPolicy?.realDeliveryAuthorization !== null &&
+              validatedPolicy?.realDeliveryAuthorization !== undefined &&
+              matchesFeishuRealDeliveryAuthorization(activeBinding, validatedPolicy.realDeliveryAuthorization).ok &&
+              parsedCreatedAtMs >= Date.parse(validatedPolicy.realDeliveryAuthorization.authorizedAt)));
+        if (activeBinding !== null && authorizedForAutoRoute) {
+          const pinned = buildFeishuTargetBindingSnapshot(activeBinding, {
+            enqueuedTransportMode: effectiveTransportMode,
+            enqueuedAt: canonicalEnqueuedAt,
+          });
+          channel = "feishu";
+          targetBindingJson = pinned.snapshotJson;
+          targetBindingSha256 = pinned.snapshotSha256;
+        } else {
+          channel = "local_outbox";
+        }
+      } else {
+        channel = "local_outbox";
+      }
+    } else {
+      channel = "local_outbox";
+    }
+
+    // Validate the persisted event after storage redaction and before committing the pause.
+    const options = verifiedPayloadOptions(store, task, authoritative);
     const dedupKey = buildNotificationDedupKey(authoritative.decisionId, notificationType);
     const { payloadJson, payloadSha256 } = buildDecisionNotificationPayload(
       authoritative,
@@ -1073,9 +1670,11 @@ export function enqueueDecisionNotification(
           attempt_count,
           max_attempts,
           next_attempt_at,
+          target_binding_json,
+          target_binding_sha256,
           created_at,
           updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, 0, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?, 0, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(decision_id, notification_type) DO NOTHING`,
       )
       .run(
@@ -1090,6 +1689,8 @@ export function enqueueDecisionNotification(
         payloadSha256,
         maxAttempts,
         createdAt,
+        targetBindingJson,
+        targetBindingSha256,
         createdAt,
         createdAt,
       );
@@ -1571,7 +2172,7 @@ export function updateDecisionNotificationStatus(
     let trustedNowMs: number | null = null;
     if (input.status === "sending" || input.status === "retry_scheduled") {
       trustedNowMs = readTrustedNowMs(input.now);
-      verifyNotificationDispatchEligibility(store, current, trustedNowMs);
+      verifyNotificationDispatchEligibility(db, store, current, trustedNowMs);
       if (input.nextAttemptAt !== undefined && input.nextAttemptAt !== null) {
         const nextAttemptMs = Date.parse(input.nextAttemptAt);
         if (!Number.isFinite(nextAttemptMs)) {
@@ -1847,6 +2448,46 @@ function invalidateStaleCandidate(
   return changed;
 }
 
+function rejectBindingMismatchedCandidate(
+  db: DatabaseSync,
+  record: DecisionNotificationRecord,
+  errorCode: string,
+  errorSummary: string | null,
+  nowIso: string,
+): boolean {
+  const update = db.prepare(
+    `UPDATE decision_notifications
+     SET status = 'failed',
+         attempt_count = CASE WHEN attempt_count = 0 THEN 1 ELSE attempt_count END,
+         last_attempt_at = COALESCE(last_attempt_at, ?),
+         next_attempt_at = NULL,
+         lease_owner = NULL,
+         lease_expires_at = NULL,
+         last_error_code = ?,
+         last_error_summary = ?,
+         updated_at = ?
+     WHERE notification_id = ? AND status = ? AND lease_owner IS NULL`,
+  );
+  db.exec("SAVEPOINT reject_binding_candidate");
+  let changed = false;
+  try {
+    const result = update.run(nowIso, errorCode, errorSummary, nowIso, record.notificationId, record.status);
+    changed = Number(result.changes) === 1;
+  } catch (error: unknown) {
+    if (
+      !db.isTransaction || !(error instanceof Error) ||
+      !("code" in error) || error.code !== "ERR_SQLITE_ERROR" ||
+      !("errcode" in error) || typeof error.errcode !== "number" ||
+      (error.errcode !== SQLITE_ERROR_CODE && (error.errcode & 0xff) !== SQLITE_CONSTRAINT_CODE)
+    ) {
+      throw error;
+    }
+  }
+  if (!changed) db.exec("ROLLBACK TO SAVEPOINT reject_binding_candidate");
+  db.exec("RELEASE SAVEPOINT reject_binding_candidate");
+  return changed;
+}
+
 /**
  * Atomically claims the next eligible unsent notification (pending / due retry_scheduled)
  * inside a short BEGIN IMMEDIATE transaction, assigning a unique lease owner, lease expiry,
@@ -1889,6 +2530,7 @@ export function claimNextDecisionNotification(
       };
     }
   }
+  const validatedPolicy = validateFeishuDispatchPolicy(input.feishuDispatchPolicy);
 
   return store.runInTransactionWithConnection((db) => {
     const skippedCorrupted: CorruptedDecisionNotificationRecord[] = [];
@@ -1957,7 +2599,10 @@ export function claimNextDecisionNotification(
       if (record.nextAttemptAt !== null && Date.parse(record.nextAttemptAt) > trustedNowMs) continue;
 
       try {
-        verifyNotificationDispatchEligibility(store, record, trustedNowMs);
+        verifyNotificationDispatchEligibility(db, store, record, trustedNowMs, {
+          requireFeishuBinding: input.requireFeishuBinding === true,
+          feishuDispatchPolicy: validatedPolicy,
+        });
       } catch (err: unknown) {
         const invalidationReason = classifyNotificationInvalidationReason(store, record, trustedNowMs);
         if (invalidationReason !== null) {
@@ -1972,6 +2617,19 @@ export function claimNextDecisionNotification(
               reason: "notification_invalidation_write_failed",
             });
           }
+        } else if (err instanceof FeishuBindingDispatchError) {
+          const safeCode = sanitizeNotificationErrorCode(err.code, "feishu_binding_mismatch", sanitizeOptions);
+          const safeSummary =
+            sanitizeNotificationErrorSummary(err.message, sanitizeOptions) ??
+            "飞书绑定状态或版本不一致，已停止发送旧通知。";
+          const rejected = rejectBindingMismatchedCandidate(db, record, safeCode, safeSummary, nowIso);
+          skippedIneligible.push({
+            notificationId: record.notificationId,
+            taskId: record.payload.taskId,
+            decisionId: record.decisionId,
+            status: rejected ? "failed" : record.status,
+            reason: safeCode,
+          });
         } else {
           skippedIneligible.push({
             notificationId: record.notificationId,
@@ -2109,6 +2767,7 @@ export function checkNotificationBeforeDispatch(
     }
     allowedChannels = new Set(input.allowedChannels);
   }
+  const validatedPolicy = validateFeishuDispatchPolicy(input.feishuDispatchPolicy);
   return store.runInTransactionWithConnection((db) => {
     const trustedNowMs = readTrustedNowMs(input.now);
     const nowIso = new Date(trustedNowMs).toISOString();
@@ -2201,7 +2860,10 @@ export function checkNotificationBeforeDispatch(
     }
 
     try {
-      verifyNotificationDispatchEligibility(store, current, trustedNowMs);
+      verifyNotificationDispatchEligibility(db, store, current, trustedNowMs, {
+        requireFeishuBinding: input.requireFeishuBinding === true,
+        feishuDispatchPolicy: validatedPolicy,
+      });
       if (!matchesNotificationAttempt(current, rawCurrent["attempt_binding"], input.expectedAttemptBinding)) {
         throw new Error("Notification no longer matches the claimed attempt.");
       }
@@ -2253,6 +2915,54 @@ export function checkNotificationBeforeDispatch(
           invalidationReason,
           notification: parsedUpdated.record,
           reason,
+        };
+      }
+
+      if (err instanceof FeishuBindingDispatchError) {
+        const safeCode = sanitizeNotificationErrorCode(err.code, "feishu_binding_mismatch", sanitizeOptions);
+        const summary =
+          sanitizeNotificationErrorSummary(err.message, sanitizeOptions) ??
+          "飞书绑定版本或状态已变化，已拒绝发送旧通知。";
+        const bindingUpdate = db
+          .prepare(
+            `UPDATE decision_notifications
+             SET status = 'failed',
+                 next_attempt_at = NULL,
+                 lease_owner = NULL,
+                 lease_expires_at = NULL,
+                 last_error_code = ?,
+                 last_error_summary = ?,
+                 updated_at = ?
+             WHERE notification_id = ?
+               AND status = 'sending'
+               AND lease_owner = ?
+               AND lease_expires_at IS ?`,
+          )
+          .run(
+            safeCode,
+            summary,
+            nowIso,
+            current.notificationId,
+            input.leaseOwner,
+            current.leaseExpiresAt,
+          );
+        if (Number(bindingUpdate.changes) !== 1) {
+          return {
+            eligible: false,
+            outcome: "lease_lost",
+            reason: `Lease lost while rejecting binding mismatch for ${current.notificationId}.`,
+          };
+        }
+        const rawUpdated = selectRawById(db, current.notificationId);
+        const parsedUpdated = rawUpdated !== null ? parseNotificationRowChecked(rawUpdated, sanitizeOptions) : null;
+        if (parsedUpdated === null || !parsedUpdated.ok) {
+          throw new Error(`Failed to reload failed decision notification ${current.notificationId}.`);
+        }
+        return {
+          eligible: false,
+          outcome: "rejected_binding_mismatch",
+          notification: parsedUpdated.record,
+          reason: summary,
         };
       }
 
@@ -2357,6 +3067,7 @@ export function commitDecisionNotificationDeliveryOutcome(
     Number.isFinite(rawRetryDelayMs) && rawRetryDelayMs >= 0
       ? Math.floor(rawRetryDelayMs)
       : DEFAULT_RETRY_DELAY_MS;
+  const validatedPolicy = validateFeishuDispatchPolicy(input.feishuDispatchPolicy);
 
   return store.runInTransactionWithConnection((db) => {
     const trustedNowMs = readTrustedNowMs(input.now);
@@ -2410,6 +3121,7 @@ export function commitDecisionNotificationDeliveryOutcome(
     let nextAttemptAt: string | null = null;
     let sentAt: string | null = current.sentAt;
     let externalMessageId: string | null = current.externalMessageId;
+    let deliveryReceiptJson: string | null = null;
     let lastErrorCode: string | null = current.lastErrorCode;
     let lastErrorSummary: string | null = current.lastErrorSummary;
     let invalidatedAt: string | null = current.invalidatedAt;
@@ -2434,26 +3146,73 @@ export function commitDecisionNotificationDeliveryOutcome(
       };
     } else if (outcome.kind === "sent") {
       const mockClaimsReal = outcome.deliverySource === "mock" && outcome.realDeliveryVerified;
+      // Even for authorized real adapters, an HTTP API response only proves api_accepted,
+      // never human arrival; realDeliveryVerified requires separate explicit confirmation.
+      const realClaimsUnbackedVerified = outcome.deliverySource === "real" && outcome.realDeliveryVerified;
       const validMsgId = isValidNotificationExternalMessageId(
         outcome.externalMessageId,
         outcome.deliverySource,
         sanitizeOptions,
       );
-      if (mockClaimsReal || !validMsgId) {
+      const auth = validatedPolicy?.realDeliveryAuthorization;
+      const pinned = current.targetBinding;
+      const mismatchedReceipt = outcome.deliverySource === "real"
+        ? current.channel !== "feishu" || pinned?.enqueuedTransportMode !== "authorized_real" ||
+          !auth || !matchesFeishuRealDeliveryAuthorization(pinned, auth).ok ||
+          Date.parse(pinned.enqueuedAt) < Date.parse(auth.authorizedAt) ||
+          Date.parse(current.createdAt) < Date.parse(auth.authorizedAt) ||
+          outcome.receiptTransportMode !== "authorized_real" || outcome.deliveryReceiptKind !== "api_accepted"
+        : outcome.receiptTransportMode === "authorized_real" || outcome.deliveryReceiptKind === "api_accepted";
+      if (mockClaimsReal || realClaimsUnbackedVerified || !validMsgId) {
         targetStatus = "needs_inspection";
-        lastErrorCode = mockClaimsReal ? "mock_real_delivery_claim_rejected" : "invalid_external_message_id";
+        lastErrorCode = mockClaimsReal
+          ? "mock_real_delivery_claim_rejected"
+          : realClaimsUnbackedVerified
+            ? "unverified_real_delivery_claim_rejected"
+            : "invalid_external_message_id";
         lastErrorSummary = sanitizeNotificationErrorSummary(
           mockClaimsReal
             ? "模拟通知适配器不得宣称真实送达，已转入待核查。"
-            : "通知适配器返回的外部消息标识异常，已转入待核查。",
+            : realClaimsUnbackedVerified
+              ? "接口受理不得直接标记真实送达，已转入待核查。"
+              : "通知适配器返回的外部消息标识异常，已转入待核查。",
           sanitizeOptions,
         );
+      } else if (mismatchedReceipt) {
+        targetStatus = "needs_inspection";
+        lastErrorCode = "delivery_receipt_mismatch";
+        lastErrorSummary = "通知回执与入队模式、适配器来源或授权范围不符，已转入待核查。";
       } else {
         targetStatus = "sent";
         sentAt = nowIso;
         externalMessageId = outcome.externalMessageId;
         lastErrorCode = null;
         lastErrorSummary = null;
+        const receiptKind: DecisionNotificationDeliveryReceiptKind =
+          outcome.deliverySource === "real" && current.channel === "feishu"
+            ? "api_accepted"
+            : "simulated_mock";
+        const transportMode: DecisionNotificationReceiptTransportMode =
+          outcome.deliverySource === "real"
+            ? "authorized_real"
+            : outcome.receiptTransportMode === "local_simulator"
+              ? "local_simulator"
+              : "local_mock";
+        const receipt = buildDeliveryReceiptRecord({
+          notificationId: current.notificationId,
+          decisionId: current.decisionId,
+          kind: receiptKind,
+          transportMode,
+          deliverySource: outcome.deliverySource,
+          simulated: outcome.deliverySource === "mock",
+          externalMessageId: outcome.externalMessageId,
+          bindingId: current.targetBinding?.bindingId ?? null,
+          bindingVersion: current.targetBinding?.bindingVersion ?? null,
+          acceptedAt: nowIso,
+          verifiedAt: null,
+          verifiedBy: null,
+        });
+        deliveryReceiptJson = JSON.stringify(receipt);
       }
     } else if (outcome.kind === "failed") {
       const safeCode = sanitizeNotificationErrorCode(outcome.errorCode, "delivery_failed", sanitizeOptions);
@@ -2465,11 +3224,18 @@ export function commitDecisionNotificationDeliveryOutcome(
 
       if (outcome.retryable === true && current.attemptCount < current.maxAttempts) {
         let eligibleForRetry = false;
+        let bindingError: FeishuBindingDispatchError | null = null;
         try {
-          verifyNotificationDispatchEligibility(store, current, trustedNowMs);
+          verifyNotificationDispatchEligibility(db, store, current, trustedNowMs, {
+            requireFeishuBinding: current.targetBinding !== null,
+            feishuDispatchPolicy: validatedPolicy,
+          });
           eligibleForRetry = true;
-        } catch {
+        } catch (err: unknown) {
           eligibleForRetry = false;
+          if (err instanceof FeishuBindingDispatchError) {
+            bindingError = err;
+          }
         }
         if (eligibleForRetry) {
           const nextAttemptMs = trustedNowMs + retryDelayMs;
@@ -2486,6 +3252,12 @@ export function commitDecisionNotificationDeliveryOutcome(
             targetStatus = "invalidated";
             invalidatedAt = nowIso;
             invalidationReason = lifecycleReason;
+          } else if (bindingError !== null) {
+            targetStatus = "failed";
+            lastErrorCode = sanitizeNotificationErrorCode(bindingError.code, "feishu_binding_mismatch", sanitizeOptions);
+            lastErrorSummary =
+              sanitizeNotificationErrorSummary(bindingError.message, sanitizeOptions) ??
+              "飞书绑定版本或状态已变化，已停止重试旧通知。";
           } else {
             targetStatus = "failed";
           }
@@ -2519,6 +3291,7 @@ export function commitDecisionNotificationDeliveryOutcome(
              lease_expires_at = NULL,
              sent_at = ?,
              external_message_id = ?,
+             delivery_receipt_json = ?,
              last_error_code = ?,
              last_error_summary = ?,
              invalidated_at = ?,
@@ -2536,6 +3309,7 @@ export function commitDecisionNotificationDeliveryOutcome(
         nextAttemptAt,
         sentAt,
         externalMessageId,
+        deliveryReceiptJson,
         lastErrorCode,
         lastErrorSummary,
         invalidatedAt,
@@ -2669,6 +3443,206 @@ export function computeNextNotificationScheduleWakeMs(
     return {
       nowMs,
       nextWakeAtMs: earliestMs,
+    };
+  });
+}
+
+/**
+ * Records explicit human arrival confirmation on a sent Feishu notification that already holds
+ * a verified `api_accepted` receipt from an `authorized_real` transport.
+ * - Strictly refuses mock/local_simulator deliveries, non-Feishu channels, non-sent rows,
+ *   mismatched task/decision/receiptDigest, or notifications without a valid persisted `api_accepted` receipt.
+ * - Appends a sanitized `notification_delivery_confirmed` audit event inside the same transaction.
+ * - NEVER approves, resolves, or alters local decisions or task state (no remote approval).
+ */
+export function confirmFeishuNotificationRealDelivery(
+  store: SqliteStateStore,
+  input: ConfirmFeishuDeliveryInput,
+): ConfirmFeishuDeliveryResult {
+  if (store.isInTransaction()) {
+    throw new FeishuConfigError(500, "transaction_active", "不能在已有事务中确认飞书送达。");
+  }
+  const sanitizeOptions = makeStoreSanitizeOptions(store);
+  if (typeof input.notificationId !== "string" || input.notificationId.trim().length === 0) {
+    throw new FeishuConfigError(400, "validation_error", "notificationId 必须为非空字符串。");
+  }
+  if (typeof input.verifiedBy !== "string") {
+    throw new FeishuConfigError(400, "validation_error", "verifiedBy 必须为非空字符串。");
+  }
+  const verifiedBy = input.verifiedBy.trim();
+  if (!isSafeNotificationMetadataToken(verifiedBy, SAFE_VERIFIED_BY_PATTERN, sanitizeOptions)) {
+    throw new FeishuConfigError(400, "validation_error", "确认人标识（verifiedBy）格式无效或包含不安全内容。");
+  }
+  if (
+    typeof input.expectedReceiptDigest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(input.expectedReceiptDigest.trim())
+  ) {
+    throw new FeishuConfigError(400, "validation_error", "expectedReceiptDigest 必须为有效的 64 位受理回执摘要。");
+  }
+  const expectedReceiptDigest = input.expectedReceiptDigest.trim();
+  let safeNote: string | null = null;
+  if (input.note !== undefined && input.note !== null) {
+    if (typeof input.note !== "string") {
+      throw new FeishuConfigError(400, "validation_error", "备注（note）必须为字符串或空。");
+    }
+    const trimmedNote = input.note.trim();
+    if (trimmedNote.length > 0) {
+      safeNote = sanitizeNotificationText(trimmedNote, { ...sanitizeOptions, maxLength: 200 });
+    }
+  }
+
+  return store.runInTransactionWithConnection((db) => {
+    const trustedNowMs = readTrustedNowMs(input.now);
+    const nowIso = new Date(trustedNowMs).toISOString();
+    const rawCurrent = selectRawById(db, input.notificationId);
+    if (rawCurrent === null) {
+      throw new FeishuConfigError(404, "notification_not_found", "未找到关联的飞书通知记录。");
+    }
+    const parsedCurrent = parseNotificationRowChecked(rawCurrent, sanitizeOptions);
+    if (!parsedCurrent.ok) {
+      throw new FeishuConfigError(
+        409,
+        "notification_corrupted",
+        `通知记录完整性校验失败（${parsedCurrent.corrupted.failureCode}），拒绝确认真实送达。`,
+      );
+    }
+    const current = parsedCurrent.record;
+    if (input.taskId !== undefined && current.taskId !== input.taskId) {
+      throw new FeishuConfigError(404, "notification_not_found", "通知记录不属于当前任务。");
+    }
+    if (input.decisionId !== undefined && current.decisionId !== input.decisionId) {
+      throw new FeishuConfigError(404, "notification_not_found", "通知记录不属于当前裁决。");
+    }
+    if (current.channel !== "feishu" || current.status !== "sent" || current.externalMessageId === null) {
+      throw new FeishuConfigError(409, "api_accepted_receipt_required", "仅允许对已受理的飞书发送记录执行本人送达确认。");
+    }
+    const existing = current.deliveryReceipt;
+    if (existing === null) {
+      throw new FeishuConfigError(
+        409,
+        "api_accepted_receipt_required",
+        "缺少可信持久化受理回执，禁止确认真实送达。",
+      );
+    }
+    if (existing.simulated || existing.deliverySource !== "real" || existing.transportMode !== "authorized_real") {
+      throw new FeishuConfigError(
+        409,
+        "cannot_confirm_simulated_delivery",
+        "模拟发送或非授权通道记录不可确认为真实送达；必须绑定已授权真实通道的 api_accepted 回执。",
+      );
+    }
+    if (existing.kind === "real_verified") {
+      const acceptedDigest = computeDeliveryReceiptDigest({
+        notificationId: current.notificationId,
+        decisionId: current.decisionId,
+        kind: "api_accepted",
+        transportMode: "authorized_real",
+        deliverySource: "real",
+        simulated: false,
+        externalMessageId: current.externalMessageId,
+        bindingId: existing.bindingId,
+        bindingVersion: existing.bindingVersion,
+        acceptedAt: existing.acceptedAt,
+        verifiedAt: null,
+        verifiedBy: null,
+      });
+      if (
+        (expectedReceiptDigest !== existing.receiptDigest && expectedReceiptDigest !== acceptedDigest) ||
+        existing.verifiedBy !== verifiedBy
+      ) {
+        throw new FeishuConfigError(
+          409,
+          "receipt_digest_mismatch",
+          "该通知已由其他确认人或不同回执摘要确认送达，拒绝重复覆盖。",
+        );
+      }
+      const priorEvent = store
+        .listEvents(current.taskId)
+        .find(
+          (ev) =>
+            ev.eventType === "notification_delivery_confirmed" &&
+            ev.processingResult === "applied" &&
+            ev.payload["notificationId"] === current.notificationId,
+        );
+      return {
+        confirmed: true,
+        idempotent: true,
+        notification: current,
+        receipt: existing,
+        auditEventSeq: priorEvent?.seq ?? 0,
+      };
+    }
+    if (existing.receiptDigest !== expectedReceiptDigest) {
+      throw new FeishuConfigError(
+        409,
+        "receipt_digest_mismatch",
+        "提供的受理回执摘要与持久化 api_accepted 回执不匹配，拒绝确认。",
+      );
+    }
+    if (Date.parse(nowIso) < Date.parse(existing.acceptedAt)) {
+      throw new FeishuConfigError(409, "invalid_confirmation_time", "本人送达确认时间不得早于飞书接口受理时间。");
+    }
+    const verifiedReceipt = buildDeliveryReceiptRecord({
+      notificationId: current.notificationId,
+      decisionId: current.decisionId,
+      kind: "real_verified",
+      transportMode: "authorized_real",
+      deliverySource: "real",
+      simulated: false,
+      externalMessageId: current.externalMessageId,
+      bindingId: existing.bindingId,
+      bindingVersion: existing.bindingVersion,
+      acceptedAt: existing.acceptedAt,
+      verifiedAt: nowIso,
+      verifiedBy,
+    });
+    const update = db
+      .prepare(
+        `UPDATE decision_notifications
+         SET delivery_receipt_json = ?,
+             updated_at = ?
+         WHERE notification_id = ?
+           AND status = 'sent'
+           AND channel = 'feishu'
+           AND updated_at = ?`,
+      )
+      .run(JSON.stringify(verifiedReceipt), nowIso, current.notificationId, current.updatedAt);
+    if (Number(update.changes) !== 1) {
+      throw new FeishuConfigError(409, "confirmation_conflict", "通知状态并发变更，请刷新后重试送达确认。");
+    }
+    const auditEvent = store.appendEvent({
+      taskId: current.taskId,
+      requirementVersion: current.requirementVersion,
+      eventType: "notification_delivery_confirmed",
+      businessDedupKey: `notif_confirm:${current.notificationId}`,
+      processingResult: "applied",
+      payload: {
+        notificationId: current.notificationId,
+        decisionId: current.decisionId,
+        channel: "feishu",
+        externalMessageId: current.externalMessageId,
+        bindingId: existing.bindingId,
+        bindingVersion: existing.bindingVersion,
+        acceptedReceiptDigest: existing.receiptDigest,
+        verifiedReceiptDigest: verifiedReceipt.receiptDigest,
+        verifiedBy,
+        verifiedAt: nowIso,
+        ...(safeNote !== null ? { note: safeNote } : {}),
+        remoteApprovalGranted: false,
+      },
+      createdAt: nowIso,
+    });
+    const rawUpdated = selectRawById(db, current.notificationId);
+    const parsedUpdated = rawUpdated !== null ? parseNotificationRowChecked(rawUpdated, sanitizeOptions) : null;
+    if (parsedUpdated === null || !parsedUpdated.ok || parsedUpdated.record.deliveryReceipt === null) {
+      throw new Error("Failed to reload confirmed Feishu decision notification.");
+    }
+    return {
+      confirmed: true,
+      idempotent: false,
+      notification: parsedUpdated.record,
+      receipt: parsedUpdated.record.deliveryReceipt,
+      auditEventSeq: auditEvent.seq,
     };
   });
 }

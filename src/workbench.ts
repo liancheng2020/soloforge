@@ -8,24 +8,45 @@ import { executeProcess } from "./processExecutor.js";
 import { redactText, sanitizeThrownError } from "./redaction.js";
 import { RoleConfigService } from "./roleConfigService.js";
 import { RoleConfigStore } from "./roleConfigStore.js";
+import type {
+  FeishuConfirmDeliveryResponse,
+  FeishuTransportMode,
+} from "../shared/contracts/feishuNotification.js";
 import {
+  assertValidFeishuTransportMode,
+  CompositeNotificationAdapter,
+  confirmFeishuNotificationRealDelivery,
   DecisionNotificationSenderWorker,
+  FeishuConfigError,
+  FeishuNotificationAdapter,
+  FeishuNotificationConfigService,
+  getDecisionNotificationByDecision,
   LocalMockNotificationAdapter,
   recoverInterruptedDecisionNotifications,
+  revokeRemovedProjectBinding,
+  validateFeishuRealDeliveryAuthorization,
+  verifyFeishuBindingConsistency,
   type DecisionNotificationAdapter,
   type DecisionNotificationChannel,
   type DecisionNotificationWorkerCycleResult,
   type DecisionNotificationWorkerHooks,
+  type FeishuNotificationDispatchPolicy,
+  type FeishuRealDeliveryAuthorization,
   type RecoverDecisionNotificationsResult,
+  type ValidatedFeishuRealDeliveryAuthorization,
 } from "./notifications/index.js";
 import { RoleConfigError } from "./roleConfigTypes.js";
 import { SqliteStateStore } from "./stateStore.js";
-import { WorkbenchReviewService } from "./workbenchReviewService.js";
+import {
+  projectDecisionNotificationSummary,
+  WorkbenchReviewService,
+} from "./workbenchReviewService.js";
 import {
   WorkbenchTaskError,
   WorkbenchTaskService,
   type StartupReconciliationReport,
   type WorkbenchTaskServiceOptions,
+  type WorkbenchTaskView,
 } from "./workbenchTaskService.js";
 
 export interface GitChangedEntry {
@@ -705,6 +726,7 @@ export class WorkbenchStore {
       }
       const changes = Number(this.db.prepare("DELETE FROM workbench_projects WHERE id=? AND config_version=?").run(id, currentVersion).changes);
       if (changes !== 1) throw new WorkbenchError(409, "config_version_conflict", "项目配置版本冲突，请重新读取后重试。", { currentConfigVersion: currentVersion });
+      revokeRemovedProjectBinding(this.db, id);
       if (this.getCurrentIdRaw() === id) {
         const next = this.db.prepare("SELECT id FROM workbench_projects ORDER BY updated_at DESC, id DESC LIMIT 1").get() as Row | undefined;
         this.setCurrentRaw(next === undefined ? null : String(next["id"]));
@@ -984,12 +1006,25 @@ export class ProjectService {
   }
 }
 
+export interface WorkbenchFeishuNotificationOptions {
+  readonly transportMode?: FeishuTransportMode;
+  readonly apiBaseUrl?: string;
+  /** Explicit opt-in required to authorize real external Feishu delivery (default: false). */
+  readonly authorizeRealDelivery?: boolean;
+  /** Scoped real-delivery authorization required when transportMode === "authorized_real". */
+  readonly realDeliveryAuthorization?: FeishuRealDeliveryAuthorization | null;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly requestTimeoutMs?: number;
+  readonly maxResponseBytes?: number;
+}
+
 export interface WorkbenchNotificationOptions {
   /**
    * Local mock notification adapter for offline background scheduling.
-   * Real outbound / Feishu adapters are not allowed in V04-B2-3-2.
+   * Real outbound / Feishu adapters require explicit authorizeRealDelivery opt-in.
    */
   readonly adapter?: DecisionNotificationAdapter;
+  readonly feishu?: WorkbenchFeishuNotificationOptions;
   readonly workerId?: string;
   readonly channels?: readonly DecisionNotificationChannel[];
   readonly leaseDurationMs?: number;
@@ -1046,6 +1081,7 @@ export interface WorkbenchServerHandle {
   readonly url: string;
   readonly store: WorkbenchStore;
   readonly tasks: WorkbenchTaskService;
+  readonly feishuConfig: FeishuNotificationConfigService;
   readonly startupReconciliation: StartupReconciliationReport;
   readonly notificationStartupRecovery: RecoverDecisionNotificationsResult;
   readonly notifications: WorkbenchNotificationHandle;
@@ -1208,9 +1244,68 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     DEFAULT_WORKBENCH_NOTIFICATION_ABORT_DRAIN_TIMEOUT_MS,
     "abortDrainTimeoutMs",
   );
-  const notificationAdapter: DecisionNotificationAdapter =
-    notificationOptions?.adapter ?? new LocalMockNotificationAdapter({ recordHistory: false });
-  if (notificationAdapter.deliverySource !== "mock") {
+  const feishuOptions = notificationOptions?.feishu;
+  let feishuTransportMode: FeishuTransportMode = "disabled";
+  if (feishuOptions?.transportMode !== undefined) {
+    try {
+      feishuTransportMode = assertValidFeishuTransportMode(feishuOptions.transportMode);
+    } catch (error: unknown) {
+      if (error instanceof FeishuConfigError) {
+        throw new WorkbenchError(400, "invalid_notification_config", error.message);
+      }
+      throw error;
+    }
+  }
+  if (feishuOptions?.authorizeRealDelivery === true && feishuTransportMode !== "authorized_real") {
+    throw new WorkbenchError(
+      400,
+      "invalid_notification_config",
+      "仅当 transportMode 为 authorized_real 时才可启用 authorizeRealDelivery。",
+    );
+  }
+  if (feishuTransportMode === "authorized_real" && feishuOptions?.authorizeRealDelivery !== true) {
+    throw new WorkbenchError(
+      400,
+      "notification_mock_adapter_required",
+      "真实飞书发送默认关闭，开启 authorized_real 模式必须显式授权 authorizeRealDelivery。",
+    );
+  }
+  let validatedRealDeliveryAuth: ValidatedFeishuRealDeliveryAuthorization | null = null;
+  if (feishuTransportMode === "authorized_real") {
+    if (
+      feishuOptions?.realDeliveryAuthorization === undefined ||
+      feishuOptions.realDeliveryAuthorization === null
+    ) {
+      throw new WorkbenchError(
+        400,
+        "real_delivery_authorization_required",
+        "authorized_real 模式必须提供绑定项目、目标群、指定接收人与绑定版本的显式授权范围。",
+      );
+    }
+    try {
+      validatedRealDeliveryAuth = validateFeishuRealDeliveryAuthorization(
+        feishuOptions.realDeliveryAuthorization,
+      );
+    } catch (error: unknown) {
+      if (error instanceof FeishuConfigError) {
+        throw new WorkbenchError(400, error.code, error.message);
+      }
+      throw error;
+    }
+  }
+  const feishuRealSendAuthorized =
+    feishuTransportMode === "authorized_real" &&
+    feishuOptions?.authorizeRealDelivery === true &&
+    validatedRealDeliveryAuth !== null;
+  const feishuDispatchPolicy: FeishuNotificationDispatchPolicy = Object.freeze({
+    transportMode: feishuTransportMode,
+    realDeliveryAuthorization: validatedRealDeliveryAuth,
+  });
+  const injectedAdapter = notificationOptions?.adapter;
+  if (injectedAdapter && !feishuRealSendAuthorized && (
+    injectedAdapter.deliverySource !== "mock" ||
+    injectedAdapter.supportedChannels.some(channel => injectedAdapter.resolveDeliverySource?.(channel) === "real")
+  )) {
     throw new WorkbenchError(
       400,
       "notification_mock_adapter_required",
@@ -1250,6 +1345,43 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     });
     const stateStore = new SqliteStateStore({ dbPath });
     stateStoreToClose = stateStore;
+    const feishuConfigService = new FeishuNotificationConfigService({
+      store: stateStore,
+      projectExists: (id) => store.get(id) !== null,
+      transportMode: feishuTransportMode,
+      realSendAuthorized: feishuRealSendAuthorized,
+      realDeliveryAuthorization: validatedRealDeliveryAuth,
+      ...(feishuOptions?.env !== undefined ? { env: feishuOptions.env } : {}),
+      ...(notificationOptions?.now !== undefined ? { now: notificationOptions.now } : {}),
+    });
+    const notificationAdapter: DecisionNotificationAdapter =
+      notificationOptions?.adapter ??
+      (feishuTransportMode === "disabled"
+        ? new LocalMockNotificationAdapter({ recordHistory: false })
+        : new CompositeNotificationAdapter({
+            adapterId: "workbench_notification_router",
+            routes: {
+              local_outbox: new LocalMockNotificationAdapter({ recordHistory: false }),
+              feishu: new FeishuNotificationAdapter({
+                transportMode: feishuTransportMode,
+                authorizeRealDelivery: feishuRealSendAuthorized,
+                realDeliveryAuthorization: validatedRealDeliveryAuth,
+                ...(feishuOptions?.apiBaseUrl !== undefined ? { apiBaseUrl: feishuOptions.apiBaseUrl } : {}),
+                ...(feishuOptions?.env !== undefined ? { env: feishuOptions.env } : {}),
+                ...(feishuOptions?.requestTimeoutMs !== undefined
+                  ? { requestTimeoutMs: feishuOptions.requestTimeoutMs }
+                  : {}),
+                ...(feishuOptions?.maxResponseBytes !== undefined
+                  ? { maxResponseBytes: feishuOptions.maxResponseBytes }
+                  : {}),
+                verifyBinding: (snapshot) =>
+                  verifyFeishuBindingConsistency(stateStore, {
+                    expectedProjectId: snapshot.projectId,
+                    snapshot,
+                  }),
+              }),
+            },
+          }));
     const taskService = new WorkbenchTaskService({
       store,
       roleConfigService,
@@ -1257,6 +1389,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       stateDbPath: dbPath,
       evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
       inspectProject: (projectPath) => service.inspect(projectPath),
+      feishuDispatchPolicy,
       ...(options.taskTestHooks !== undefined ? { testHooks: options.taskTestHooks } : {}),
     });
     taskServiceToClose = taskService;
@@ -1279,6 +1412,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       maxRetryDelayMs:
         notificationOptions?.maxRetryDelayMs ?? DEFAULT_WORKBENCH_NOTIFICATION_MAX_RETRY_DELAY_MS,
       recoverBeforeClaim: true,
+      feishuDispatchPolicy,
       onError: handleNotificationError,
       ...(notificationOptions?.workerId !== undefined ? { workerId: notificationOptions.workerId } : {}),
       ...(notificationOptions?.channels !== undefined ? { channels: notificationOptions.channels } : {}),
@@ -1492,6 +1626,79 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
             sendJson(res, 200, taskService.inspectRecovery(taskRecoveryMatch[1]!));
             return;
           }
+          const taskDecisionConfirmDeliveryMatch =
+            /^\/api\/tasks\/([A-Za-z0-9._-]+)\/decisions\/([A-Za-z0-9._-]+)\/notification\/confirm-delivery$/.exec(
+              url.pathname,
+            );
+          if (taskDecisionConfirmDeliveryMatch !== null) {
+            if (method !== "POST") {
+              throw new WorkbenchError(405, "method_not_allowed", "飞书送达确认接口只支持 POST。");
+            }
+            rejectDisallowedQueryParams(url, new Set());
+            const body = await readJsonBody(req);
+            const allowedKeys = new Set(["expectedReceiptDigest", "verifiedBy", "note"]);
+            for (const key of Object.keys(body)) {
+              if (!allowedKeys.has(key)) {
+                throw new WorkbenchError(
+                  400,
+                  "validation_error",
+                  `确认飞书送达不支持字段 ${key}；该接口仅登记送达确认，禁止远程审批或修改本地裁决。`,
+                );
+              }
+            }
+            const expectedReceiptDigest = body["expectedReceiptDigest"];
+            const verifiedBy = body["verifiedBy"];
+            const rawNote = body["note"];
+            if (typeof expectedReceiptDigest !== "string" || expectedReceiptDigest.trim().length === 0) {
+              throw new WorkbenchError(400, "validation_error", "expectedReceiptDigest 必须为非空字符串。");
+            }
+            if (typeof verifiedBy !== "string" || verifiedBy.trim().length === 0) {
+              throw new WorkbenchError(400, "validation_error", "verifiedBy 必须为非空字符串。");
+            }
+            if (rawNote !== undefined && rawNote !== null && typeof rawNote !== "string") {
+              throw new WorkbenchError(400, "validation_error", "note 必须为字符串或 null。");
+            }
+            const taskId = taskDecisionConfirmDeliveryMatch[1]!;
+            const decisionId = taskDecisionConfirmDeliveryMatch[2]!;
+            const taskRecord = stateStore.getTask(taskId);
+            if (taskRecord === null) {
+              throw new WorkbenchTaskError(404, "task_not_found", "未找到对应任务。");
+            }
+            const decisionRecord = stateStore.getV02CDecision(decisionId);
+            if (decisionRecord === null || decisionRecord.taskId !== taskId) {
+              throw new WorkbenchTaskError(404, "decision_not_found", "未找到该任务下对应的人工裁决。");
+            }
+            const notifRecord = getDecisionNotificationByDecision(stateStore, decisionId);
+            if (notifRecord === null) {
+              throw new FeishuConfigError(404, "notification_not_found", "未找到该裁决关联的飞书通知记录。");
+            }
+            const confirmResult = confirmFeishuNotificationRealDelivery(stateStore, {
+              notificationId: notifRecord.notificationId,
+              taskId,
+              decisionId,
+              expectedReceiptDigest: expectedReceiptDigest.trim(),
+              verifiedBy: verifiedBy.trim(),
+              ...(typeof rawNote === "string" ? { note: rawNote } : {}),
+              ...(notificationOptions?.now !== undefined ? { now: notificationOptions.now } : {}),
+            });
+            const refreshedDecision = stateStore.getV02CDecision(decisionId) ?? decisionRecord;
+            const summary = projectDecisionNotificationSummary(stateStore, taskId, refreshedDecision);
+            const responsePayload: FeishuConfirmDeliveryResponse<WorkbenchTaskView> = {
+              task: taskService.get(taskId),
+              confirmed: true,
+              idempotent: confirmResult.idempotent,
+              taskId,
+              decisionId,
+              notificationId: confirmResult.notification.notificationId,
+              decisionStatus: refreshedDecision.status,
+              remoteApprovalAllowed: false,
+              auditEventSeq: confirmResult.auditEventSeq,
+              notification: summary,
+              note: "已登记飞书消息真实送达人工确认；本地人工裁决状态未变更，外部通知不具备远程审批能力。",
+            };
+            sendJson(res, 200, responsePayload);
+            return;
+          }
           const taskDecisionMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/decisions\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
           if (taskDecisionMatch !== null) {
             if (method !== "POST") throw new WorkbenchError(405, "method_not_allowed", "人工裁决提交接口只支持 POST。");
@@ -1528,6 +1735,32 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
           if (snapshotMatch !== null && method === "GET") {
             sendJson(res, 200, { snapshot: roleConfigService.getSnapshot(snapshotMatch[1]!) });
             return;
+          }
+          const projectFeishuMatch = /^\/api\/projects\/([a-zA-Z0-9-]+)\/feishu-notification(?:\/(preflight|revoke))?$/.exec(url.pathname);
+          if (projectFeishuMatch !== null) {
+            const projectId = projectFeishuMatch[1]!;
+            const action = projectFeishuMatch[2];
+            rejectDisallowedQueryParams(url, new Set());
+            if (action === undefined && method === "GET") {
+              sendJson(res, 200, feishuConfigService.getProjectConfig(projectId));
+              return;
+            }
+            if (action === undefined && (method === "PUT" || method === "PATCH")) {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, feishuConfigService.saveProjectConfig(projectId, body));
+              return;
+            }
+            if (action === "preflight" && method === "POST") {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, feishuConfigService.preflightProject(projectId, body));
+              return;
+            }
+            if (action === "revoke" && method === "POST") {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, feishuConfigService.revokeProjectConfig(projectId, body));
+              return;
+            }
+            throw new WorkbenchError(405, "method_not_allowed", "飞书通知配置接口不支持当前 HTTP 方法。");
           }
           const projectRoleConfigMatch = /^\/api\/projects\/([a-zA-Z0-9-]+)\/role-config$/.exec(url.pathname);
           if (projectRoleConfigMatch !== null) {
@@ -1600,7 +1833,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
         res.end(method === "HEAD" ? undefined : asset.bytes);
       } catch (error: unknown) {
         if (res.headersSent) { res.destroy(); return; }
-        if (error instanceof WorkbenchError || error instanceof RoleConfigError || error instanceof WorkbenchTaskError) {
+        if (error instanceof WorkbenchError || error instanceof RoleConfigError || error instanceof WorkbenchTaskError || error instanceof FeishuConfigError) {
           sendJson(res, error.statusCode, { error: { code: error.code, message: redactText(error.message), ...(error.details !== undefined ? { details: error.details } : {}) } });
         } else {
           const safe = sanitizeThrownError(error);
@@ -1695,6 +1928,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       url,
       store,
       tasks: taskService,
+      feishuConfig: feishuConfigService,
       startupReconciliation,
       notificationStartupRecovery,
       notifications: notificationsHandle,
@@ -1728,4 +1962,213 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     closeSafely(() => storeToClose?.close());
     throw error;
   }
+}
+
+export type ParsedWorkbenchCliArgs =
+  | { readonly help: true }
+  | { readonly help: false; readonly serverOptions: ServerOptions };
+
+/**
+ * Parses `soloforge workbench` CLI arguments.
+ * Feishu real external delivery is strictly disabled by default and requires
+ * `--feishu-mode authorized_real --authorize-real-feishu` together with a full
+ * scoped authorization tuple (project, binding, version, chat, recipient).
+ */
+export function parseWorkbenchCliArgs(
+  argv: readonly string[],
+  now: () => number = () => Date.now(),
+): ParsedWorkbenchCliArgs {
+  let port = 4317;
+  let dbPath: string | undefined;
+  let webDistDir: string | undefined;
+  let feishuMode: FeishuTransportMode = "disabled";
+  let feishuModeExplicit = false;
+  let feishuApiBase: string | undefined;
+  let authorizeRealFeishu = false;
+  let authProjectId: string | undefined;
+  let authBindingId: string | undefined;
+  let authBindingVersion: number | undefined;
+  let authChatId: string | undefined;
+  let authRecipientType: string | undefined;
+  let authRecipientId: string | undefined;
+  let authBindingDigest: string | undefined;
+  let authBy: string | undefined;
+  let authAt: string | undefined;
+
+  const readRequiredValue = (flag: string, next: string | undefined): string => {
+    if (next === undefined || next.trim().length === 0 || next.startsWith("--")) {
+      throw new Error(`Missing ${flag} value.`);
+    }
+    return next.trim();
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    const next = argv[i + 1];
+    if (token === "--help" || token === "-h") {
+      return { help: true };
+    }
+    if (token === "--port") {
+      const value = next === undefined ? Number.NaN : Number.parseInt(next, 10);
+      if (!Number.isInteger(value) || value < 1 || value > 65535) {
+        throw new Error("Invalid --port value.");
+      }
+      port = value;
+      i += 1;
+    } else if (token === "--db") {
+      dbPath = readRequiredValue("--db", next);
+      i += 1;
+    } else if (token === "--web-dist") {
+      webDistDir = readRequiredValue("--web-dist", next);
+      i += 1;
+    } else if (token === "--feishu-mode") {
+      const rawMode = readRequiredValue("--feishu-mode", next);
+      feishuMode = assertValidFeishuTransportMode(rawMode);
+      feishuModeExplicit = true;
+      i += 1;
+    } else if (token === "--feishu-api-base") {
+      feishuApiBase = readRequiredValue("--feishu-api-base", next);
+      i += 1;
+    } else if (token === "--authorize-real-feishu") {
+      authorizeRealFeishu = true;
+    } else if (token === "--feishu-auth-project") {
+      authProjectId = readRequiredValue("--feishu-auth-project", next);
+      i += 1;
+    } else if (token === "--feishu-auth-binding") {
+      authBindingId = readRequiredValue("--feishu-auth-binding", next);
+      i += 1;
+    } else if (token === "--feishu-auth-version") {
+      const rawVersion = readRequiredValue("--feishu-auth-version", next);
+      if (!/^[1-9][0-9]*$/.test(rawVersion)) {
+        throw new Error("Invalid --feishu-auth-version value (must be positive integer).");
+      }
+      authBindingVersion = Number.parseInt(rawVersion, 10);
+      i += 1;
+    } else if (token === "--feishu-auth-chat") {
+      authChatId = readRequiredValue("--feishu-auth-chat", next);
+      i += 1;
+    } else if (token === "--feishu-auth-recipient-type") {
+      authRecipientType = readRequiredValue("--feishu-auth-recipient-type", next);
+      i += 1;
+    } else if (token === "--feishu-auth-recipient") {
+      authRecipientId = readRequiredValue("--feishu-auth-recipient", next);
+      i += 1;
+    } else if (token === "--feishu-auth-digest") {
+      authBindingDigest = readRequiredValue("--feishu-auth-digest", next);
+      i += 1;
+    } else if (token === "--feishu-auth-by") {
+      authBy = readRequiredValue("--feishu-auth-by", next);
+      i += 1;
+    } else if (token === "--feishu-auth-at") {
+      authAt = readRequiredValue("--feishu-auth-at", next);
+      i += 1;
+    } else {
+      throw new Error(`Unknown workbench option: ${String(token)}`);
+    }
+  }
+
+  const hasAnyAuthScopeFlag =
+    authProjectId !== undefined ||
+    authBindingId !== undefined ||
+    authBindingVersion !== undefined ||
+    authChatId !== undefined ||
+    authRecipientType !== undefined ||
+    authRecipientId !== undefined ||
+    authBindingDigest !== undefined ||
+    authBy !== undefined ||
+    authAt !== undefined;
+
+  if (feishuMode === "disabled") {
+    if (authorizeRealFeishu || hasAnyAuthScopeFlag || feishuApiBase !== undefined) {
+      throw new Error(
+        "Feishu real-delivery or simulator flags cannot be combined with --feishu-mode disabled.",
+      );
+    }
+    return {
+      help: false,
+      serverOptions: {
+        host: "127.0.0.1",
+        port,
+        ...(dbPath !== undefined ? { dbPath } : {}),
+        ...(webDistDir !== undefined ? { webDistDir } : {}),
+        ...(feishuModeExplicit ? { notifications: { feishu: { transportMode: "disabled" } } } : {}),
+      },
+    };
+  }
+
+  if (feishuMode === "local_simulator") {
+    if (authorizeRealFeishu || hasAnyAuthScopeFlag) {
+      throw new Error(
+        "--authorize-real-feishu and --feishu-auth-* flags are only valid with --feishu-mode authorized_real.",
+      );
+    }
+    if (feishuApiBase === undefined) {
+      throw new Error("--feishu-mode local_simulator requires --feishu-api-base <loopback-url>.");
+    }
+    return {
+      help: false,
+      serverOptions: {
+        host: "127.0.0.1",
+        port,
+        ...(dbPath !== undefined ? { dbPath } : {}),
+        ...(webDistDir !== undefined ? { webDistDir } : {}),
+        notifications: {
+          feishu: {
+            transportMode: "local_simulator",
+            apiBaseUrl: feishuApiBase,
+          },
+        },
+      },
+    };
+  }
+
+  if (!authorizeRealFeishu) {
+    throw new Error(
+      "Real Feishu delivery is disabled by default; pass --authorize-real-feishu together with full --feishu-auth-* scope flags.",
+    );
+  }
+  if (
+    authProjectId === undefined ||
+    authBindingId === undefined ||
+    authBindingVersion === undefined ||
+    authChatId === undefined ||
+    authRecipientType === undefined ||
+    authRecipientId === undefined
+  ) {
+    throw new Error(
+      "--feishu-mode authorized_real requires --feishu-auth-project, --feishu-auth-binding, --feishu-auth-version, --feishu-auth-chat, --feishu-auth-recipient-type, and --feishu-auth-recipient.",
+    );
+  }
+  if (authRecipientType !== "open_id" && authRecipientType !== "user_id") {
+    throw new Error("--feishu-auth-recipient-type must be open_id or user_id.");
+  }
+  const validatedAuth = validateFeishuRealDeliveryAuthorization({
+    projectId: authProjectId,
+    bindingId: authBindingId,
+    bindingVersion: authBindingVersion,
+    targetChatId: authChatId,
+    recipientIdType: authRecipientType,
+    recipientId: authRecipientId,
+    ...(authBindingDigest !== undefined ? { bindingDigest: authBindingDigest } : {}),
+    authorizedAt: authAt ?? new Date(now()).toISOString(),
+    authorizedBy: authBy ?? "local_cli_operator",
+  });
+
+  return {
+    help: false,
+    serverOptions: {
+      host: "127.0.0.1",
+      port,
+      ...(dbPath !== undefined ? { dbPath } : {}),
+      ...(webDistDir !== undefined ? { webDistDir } : {}),
+      notifications: {
+        feishu: {
+          transportMode: "authorized_real",
+          authorizeRealDelivery: true,
+          realDeliveryAuthorization: validatedAuth,
+          ...(feishuApiBase !== undefined ? { apiBaseUrl: feishuApiBase } : {}),
+        },
+      },
+    },
+  };
 }

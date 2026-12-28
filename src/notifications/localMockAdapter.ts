@@ -90,6 +90,27 @@ export function buildDecisionNotificationDeliveryRequest(
     expiresAt: parsedPayload.expiresAt,
     actionHint: parsedPayload.actionHint,
   });
+  const frozenTargetBinding =
+    notification.targetBinding !== null
+      ? Object.freeze({
+          schemaVersion: notification.targetBinding.schemaVersion,
+          bindingId: notification.targetBinding.bindingId,
+          projectId: notification.targetBinding.projectId,
+          bindingVersion: notification.targetBinding.bindingVersion,
+          bindingDigest: notification.targetBinding.bindingDigest,
+          targetChatId: notification.targetBinding.targetChatId,
+          recipientIdType: notification.targetBinding.recipientIdType,
+          recipientId: notification.targetBinding.recipientId,
+          recipientDisplayName: notification.targetBinding.recipientDisplayName,
+          credentialRef: Object.freeze({
+            kind: notification.targetBinding.credentialRef.kind,
+            appIdEnvVar: notification.targetBinding.credentialRef.appIdEnvVar,
+            appSecretEnvVar: notification.targetBinding.credentialRef.appSecretEnvVar,
+          }),
+          enqueuedTransportMode: notification.targetBinding.enqueuedTransportMode,
+          enqueuedAt: notification.targetBinding.enqueuedAt,
+        })
+      : undefined;
   return Object.freeze({
     notificationId: notification.notificationId,
     dedupKey: notification.dedupKey,
@@ -100,6 +121,7 @@ export function buildDecisionNotificationDeliveryRequest(
     payload: frozenPayload,
     attemptNumber: notification.attemptCount,
     maxAttempts: notification.maxAttempts,
+    ...(frozenTargetBinding !== undefined ? { targetBinding: frozenTargetBinding } : {}),
   });
 }
 

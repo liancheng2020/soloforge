@@ -585,7 +585,11 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   if (options.resumeOnly !== true) await mkdir(evidenceBaseDir, { recursive: true });
   const store = new SqliteStateStore({ dbPath: stateDbPath });
   let workspaceLeaseToken: string | null = options.preAcquiredWorkspaceLeaseToken ?? null;
-  const runContext = { now: () => clock.now(), writerToken: () => workspaceLeaseToken };
+  const runContext = {
+    now: () => clock.now(),
+    writerToken: () => workspaceLeaseToken,
+    ...(options.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: options.feishuDispatchPolicy } : {}),
+  };
   let orchestrator = new V02COrchestrator(store, evidenceBaseDir, runContext);
   let activeTaskId = options.taskId ?? `task-v02c-${collabId.slice("v02c-".length)}`;
   let reportEvidenceBaseDir = evidenceBaseDir;

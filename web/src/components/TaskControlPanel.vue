@@ -14,6 +14,7 @@ import type {
   ReviewDecisionNotificationSummary,
   ReviewDecisionRecord,
 } from "../reviewTypes";
+import type { FeishuConfirmDeliveryResponse } from "../../../shared/contracts/feishuNotification.js";
 
 const props = defineProps<{
   task: TaskView;
@@ -30,6 +31,9 @@ const selectedOption = ref<string>("");
 const decisionNote = ref<string>("");
 const MAX_DECISION_NOTE_LEN = 500;
 const submittingDecision = ref(false);
+const confirmingDelivery = ref(false);
+const confirmDeliveryBy = ref("local_operator");
+const confirmDeliveryNote = ref("");
 const resumingTask = ref(false);
 const cancellingTask = ref(false);
 const cancelConfirmOpen = ref(false);
@@ -81,7 +85,23 @@ const showDecisionSection = computed(
   () => props.task.status === "waiting_decision" || normalizedDecisions.value.length > 0,
 );
 
-const anyBusy = computed(() => submittingDecision.value || resumingTask.value || cancellingTask.value);
+const canConfirmFeishuDelivery = computed(() => {
+  const notif = activePendingDecision.value?.notification;
+  return (
+    notif !== undefined &&
+    notif.presence === "present" &&
+    notif.channel === "feishu" &&
+    notif.status === "sent" &&
+    notif.deliveryMode === "api_accepted" &&
+    notif.realDeliveryVerified === false &&
+    notif.deliveryReceipt !== undefined &&
+    notif.deliveryReceipt !== null &&
+    notif.deliveryReceipt.kind === "api_accepted" &&
+    notif.deliveryReceipt.receiptDigest.length > 0
+  );
+});
+
+const anyBusy = computed(() => submittingDecision.value || confirmingDelivery.value || resumingTask.value || cancellingTask.value);
 
 const verdictLabel = computed(() => {
   const verdict = props.task.recovery.verdict;
@@ -152,6 +172,14 @@ function notificationStatusLabel(notifRaw: ReviewDecisionNotificationSummary | u
   if (notif.status === "sending") return "发送中";
   if (notif.status === "sent") {
     if (notif.deliveryMode === "simulated_mock") return "已发送（模拟发送）";
+    if (notif.deliveryMode === "api_accepted") return "已发送（接口已受理）";
+    if (
+      notif.deliveryMode === "real_verified" &&
+      notif.realDeliveryVerified &&
+      notif.deliveryReceipt?.kind === "real_verified"
+    ) {
+      return "已发送（真实送达）";
+    }
     return "已发送（送达未核实）";
   }
   if (notif.status === "retry_scheduled") return "等待重试";
@@ -168,6 +196,14 @@ function notificationStatusTone(notifRaw: ReviewDecisionNotificationSummary | un
   if (notif.presence === "corrupted") return "bad";
   if (notif.status === "sent") {
     if (notif.deliveryMode === "simulated_mock") return "sim";
+    if (notif.deliveryMode === "api_accepted") return "info";
+    if (
+      notif.deliveryMode === "real_verified" &&
+      notif.realDeliveryVerified &&
+      notif.deliveryReceipt?.kind === "real_verified"
+    ) {
+      return "ok";
+    }
     return "warn";
   }
   if (notif.status === "pending" || notif.status === "sending") return "info";
@@ -181,12 +217,28 @@ function notificationDeliveryLabel(notifRaw: ReviewDecisionNotificationSummary |
   if (notif.presence === "missing") return "送达未核实（无发送记录）";
   if (notif.presence === "corrupted") return "送达未核实（记录异常）";
   if (notif.deliveryMode === "simulated_mock") return "模拟发送（本地替身，非真实送达）";
+  if (notif.deliveryMode === "api_accepted") return "接口已受理（真实送达未核实）";
+  if (
+    notif.deliveryMode === "real_verified" &&
+    notif.realDeliveryVerified &&
+    notif.deliveryReceipt?.kind === "real_verified"
+  ) {
+    return "真实送达（已核实本人收到）";
+  }
   return "送达未核实";
 }
 
 function notificationDeliveryTone(notifRaw: ReviewDecisionNotificationSummary | undefined): string {
   const notif = safeNotification(notifRaw);
   if (notif.deliveryMode === "simulated_mock") return "sim";
+  if (notif.deliveryMode === "api_accepted") return "info";
+  if (
+    notif.deliveryMode === "real_verified" &&
+    notif.realDeliveryVerified &&
+    notif.deliveryReceipt?.kind === "real_verified"
+  ) {
+    return "ok";
+  }
   return "muted";
 }
 
@@ -420,6 +472,56 @@ async function confirmCancel(): Promise<void> {
     cancellingTask.value = false;
   }
 }
+
+async function confirmFeishuDelivery(): Promise<void> {
+  const decision = activePendingDecision.value;
+  const receipt = decision?.notification.deliveryReceipt;
+  if (!decision || !receipt || receipt.kind !== "api_accepted" || anyBusy.value) return;
+  const verifiedBy = confirmDeliveryBy.value.trim();
+  if (verifiedBy.length === 0) {
+    actionFeedback.value = {
+      kind: "error",
+      title: "请填写确认人标识",
+      message: "登记飞书真实送达确认需要提供非空的确认人标识（字母/数字/._-）。",
+    };
+    return;
+  }
+  const targetTaskId = props.task.taskId;
+  confirmingDelivery.value = true;
+  actionFeedback.value = null;
+  try {
+    const note = confirmDeliveryNote.value.trim();
+    const payload: Record<string, unknown> = {
+      expectedReceiptDigest: receipt.receiptDigest,
+      verifiedBy,
+    };
+    if (note.length > 0) payload["note"] = note;
+    const data = await apiRequest<FeishuConfirmDeliveryResponse>(
+      `/api/tasks/${encodeURIComponent(targetTaskId)}/decisions/${encodeURIComponent(decision.decisionId)}/notification/confirm-delivery`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+    if (props.task.taskId !== targetTaskId) return;
+    confirmDeliveryNote.value = "";
+    emit("taskUpdated", data.task);
+    actionFeedback.value = {
+      kind: "ok",
+      title: data.idempotent ? "飞书真实送达此前已确认" : "已登记飞书真实送达确认",
+      message: data.note,
+    };
+  } catch (err) {
+    if (props.task.taskId !== targetTaskId) return;
+    actionFeedback.value = {
+      kind: "error",
+      title: "登记飞书送达确认失败",
+      message: errorMessageOf(err, "未能登记飞书送达确认，请刷新页面核查回执状态。"),
+    };
+  } finally {
+    confirmingDelivery.value = false;
+  }
+}
 </script>
 
 <template>
@@ -478,7 +580,7 @@ async function confirmCancel(): Promise<void> {
           :data-notification-delivery-mode="activePendingDecision.notification.deliveryMode"
         >
           <div class="notification-head">
-            <strong class="notification-title">通知状态（只读）</strong>
+            <strong class="notification-title">{{ canConfirmFeishuDelivery ? "通知状态与送达确认" : "通知状态（只读）" }}</strong>
             <div class="notification-badges">
               <span
                 class="notif-badge"
@@ -528,6 +630,47 @@ async function confirmCancel(): Promise<void> {
             <code v-if="activePendingDecision.notification.reasonCode" class="notif-code">{{ activePendingDecision.notification.reasonCode }}</code>
             <span>{{ activePendingDecision.notification.reasonSummary }}</span>
           </p>
+          <p
+            v-if="activePendingDecision.notification.deliveryReceipt?.kind === 'real_verified'"
+            class="notification-verified-meta"
+            data-testid="decision-notification-verified-meta"
+          >
+            人工确认真实送达：确认人 <code>{{ activePendingDecision.notification.deliveryReceipt.verifiedBy }}</code>
+            <template v-if="activePendingDecision.notification.deliveryReceipt.verifiedAt">
+              · {{ dateText(activePendingDecision.notification.deliveryReceipt.verifiedAt) }}
+            </template>
+            （仅登记送达，不构成远程审批）
+          </p>
+          <div
+            v-if="canConfirmFeishuDelivery"
+            class="confirm-delivery-box"
+            data-testid="confirm-feishu-delivery-box"
+          >
+            <p class="confirm-delivery-hint">
+              当前为飞书接口受理回执（尚未确认真实送达）。若目标群指定接收人已收到提醒，可在此登记人工送达确认；此操作<strong>不会</strong>审批或变更下方本地人工裁决。
+            </p>
+            <div class="confirm-delivery-controls">
+              <input
+                v-model="confirmDeliveryBy"
+                type="text"
+                class="confirm-delivery-input"
+                maxlength="64"
+                aria-label="飞书送达确认人标识"
+                placeholder="确认人标识（如 local_operator）"
+                data-testid="confirm-delivery-by-input"
+                :disabled="anyBusy"
+              />
+              <button
+                type="button"
+                class="btn secondary confirm-delivery-btn"
+                data-testid="confirm-delivery-btn"
+                :disabled="anyBusy || confirmDeliveryBy.trim().length === 0"
+                @click="confirmFeishuDelivery"
+              >
+                {{ confirmingDelivery ? '登记中...' : '确认飞书已真实送达（不审批）' }}
+              </button>
+            </div>
+          </div>
           <p class="notification-guard">查看或刷新仅执行只读查询，不会触发恢复、发送、重试或裁决；通知异常不影响本地人工裁决。</p>
         </div>
 
@@ -1318,6 +1461,54 @@ async function confirmCancel(): Promise<void> {
   line-height: 1.4;
   color: #64748b;
   overflow-wrap: anywhere;
+}
+.notification-verified-meta {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #166534;
+  overflow-wrap: anywhere;
+}
+.confirm-delivery-box {
+  display: grid;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px dashed #60a5fa;
+  background: #eff6ff;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.confirm-delivery-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #1e3a8a;
+  overflow-wrap: anywhere;
+}
+.confirm-delivery-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.confirm-delivery-input {
+  flex: 1 1 160px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid #93c5fd;
+  background: #ffffff;
+  font-size: 12px;
+  box-sizing: border-box;
+}
+.confirm-delivery-btn {
+  max-width: 100%;
+  white-space: normal;
 }
 .history-notification {
   display: grid;

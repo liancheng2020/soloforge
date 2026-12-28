@@ -70,7 +70,7 @@ import { auditV02Identity } from "./v02IdentityAudit.js";
 import { listV02CReportIds, readV02CReport } from "./v02cReport.js";
 import type { V02CScenario } from "./v02cTypes.js";
 import { loadV02RealRoleProfiles, runV02RealPreflightAndDisclosure } from "./v02RealExecution.js";
-import { startWorkbenchServer } from "./workbench.js";
+import { parseWorkbenchCliArgs, startWorkbenchServer } from "./workbench.js";
 
 let activeRuntimeSecrets: readonly string[] = [];
 
@@ -119,12 +119,17 @@ Run / Preflight / Design / Review / Collab / Task options:
   --json                         Output structured JSON
 `;
 
-const WORKBENCH_USAGE = `SoloForge V03-A1 Local Workbench
+const WORKBENCH_USAGE = `SoloForge Local Workbench
 
 Usage:
   node dist/src/cli.js workbench [--port 4317] [--db <workbench.sqlite>] [--web-dist <dir>]
+    [--feishu-mode disabled|local_simulator|authorized_real]
+    [--feishu-api-base <url>]
+    [--authorize-real-feishu --feishu-auth-project <id> --feishu-auth-binding <fb-...>
+     --feishu-auth-version <n> --feishu-auth-chat <oc_...> --feishu-auth-recipient-type open_id|user_id
+     --feishu-auth-recipient <id> [--feishu-auth-digest <sha256>] [--feishu-auth-by <operator>] [--feishu-auth-at <iso>]]
 
-Security: listens on 127.0.0.1 only, issues an HttpOnly same-site session cookie, requires exact Origin on writes, and never launches a registered repository's scripts.`;
+Security: listens on 127.0.0.1 only, issues an HttpOnly same-site session cookie, requires exact Origin on writes, never launches a registered repository's scripts, and keeps external Feishu delivery disabled by default.`;
 
 interface ParsedFlags {
   readonly configPath?: string;
@@ -1041,20 +1046,12 @@ async function main(): Promise<void> {
   }
 
   if (command === "workbench") {
-    const post = argv.slice(1);
-    let port = 4317;
-    let dbPath: string | undefined;
-    let webDistDir: string | undefined;
-    for (let i = 0; i < post.length; i += 1) {
-      const token = post[i];
-      const next = post[i + 1];
-      if (token === "--help" || token === "-h") { process.stdout.write(`${WORKBENCH_USAGE}\n`); return; }
-      if (token === "--port") { const value = next === undefined ? Number.NaN : Number.parseInt(next, 10); if (!Number.isInteger(value) || value < 1 || value > 65535) throw new Error("Invalid --port value."); port = value; i += 1; }
-      else if (token === "--db") { if (next === undefined || next.trim().length === 0) throw new Error("Missing --db value."); dbPath = next; i += 1; }
-      else if (token === "--web-dist") { if (next === undefined || next.trim().length === 0) throw new Error("Missing --web-dist value."); webDistDir = next; i += 1; }
-      else throw new Error(`Unknown workbench option: ${String(token)}`);
+    const parsed = parseWorkbenchCliArgs(argv.slice(1));
+    if (parsed.help) {
+      process.stdout.write(`${WORKBENCH_USAGE}\n`);
+      return;
     }
-    const handle = await startWorkbenchServer({ host: "127.0.0.1", port, ...(dbPath !== undefined ? { dbPath } : {}), ...(webDistDir !== undefined ? { webDistDir } : {}) });
+    const handle = await startWorkbenchServer(parsed.serverOptions);
     let closing = false;
     const shutdown = (): void => { if (closing) return; closing = true; void handle.close().then(() => { process.exitCode = 0; }); };
     process.once("SIGINT", shutdown); process.once("SIGTERM", shutdown);

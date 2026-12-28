@@ -124,6 +124,7 @@ export interface WorkbenchTaskServiceOptions {
   readonly stateDbPath: string;
   readonly evidenceBaseDir: string;
   readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
+  readonly feishuDispatchPolicy?: import("./notifications/types.js").FeishuNotificationDispatchPolicy;
   readonly testHooks?: V02CRunTestHooks & {
     readonly afterSnapshotInserted?: () => void;
   };
@@ -1073,6 +1074,7 @@ export class WorkbenchTaskService {
   private readonly stateDbPath: string;
   private readonly evidenceBaseDir: string;
   private readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
+  private readonly feishuDispatchPolicy: WorkbenchTaskServiceOptions["feishuDispatchPolicy"];
   private readonly testHooks: WorkbenchTaskServiceOptions["testHooks"];
   private readonly inFlight = new Map<string, InFlightTaskEntry>();
   private startupReconciliation: StartupReconciliationReport | null = null;
@@ -1084,6 +1086,7 @@ export class WorkbenchTaskService {
     this.stateDbPath = path.resolve(options.stateDbPath);
     this.evidenceBaseDir = path.resolve(options.evidenceBaseDir);
     this.inspectProject = options.inspectProject;
+    this.feishuDispatchPolicy = options.feishuDispatchPolicy;
     this.testHooks = options.testHooks;
   }
 
@@ -2288,6 +2291,7 @@ export class WorkbenchTaskService {
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
               ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
               : {}),
+            ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
             ...(runHooks !== undefined ? { testHooks: runHooks } : {}),
           });
         } else {
@@ -2301,6 +2305,7 @@ export class WorkbenchTaskService {
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
               ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
               : {}),
+            ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
             ...(runHooks !== undefined ? { testHooks: runHooks } : {}),
           });
         }

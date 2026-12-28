@@ -6,6 +6,7 @@ import {
   enqueueDecisionNotification,
   invalidateDecisionNotificationsForDecision,
   invalidateDecisionNotificationsForTask,
+  type FeishuNotificationDispatchPolicy,
 } from "./notifications/index.js";
 import { SqliteStateStore } from "./stateStore.js";
 import {
@@ -309,6 +310,7 @@ export class V02COrchestrator {
   private readonly nowMs: () => number;
   private readonly base: TaskOrchestrator;
   private readonly writerToken: () => string | null;
+  private readonly feishuDispatchPolicy: FeishuNotificationDispatchPolicy | undefined;
 
   private assertWriter(taskId: string, token = this.writerToken()): void {
     if (token === null) return;
@@ -321,12 +323,17 @@ export class V02COrchestrator {
   constructor(
     store: SqliteStateStore,
     evidenceBaseDir: string,
-    options?: { readonly now?: () => number; readonly writerToken?: () => string | null },
+    options?: {
+      readonly now?: () => number;
+      readonly writerToken?: () => string | null;
+      readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
+    },
   ) {
     this.store = store;
     this.evidenceBaseDir = path.resolve(evidenceBaseDir);
     this.nowMs = options?.now ?? (() => Date.now());
     this.writerToken = options?.writerToken ?? (() => null);
+    this.feishuDispatchPolicy = options?.feishuDispatchPolicy;
     this.base = new TaskOrchestrator(store, this.evidenceBaseDir);
   }
 
@@ -627,6 +634,7 @@ export class V02COrchestrator {
       }
       enqueueDecisionNotification(this.store, {
         decision,
+        ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
         createdAt: nowIso,
         now: () => this.nowMs(),
       });

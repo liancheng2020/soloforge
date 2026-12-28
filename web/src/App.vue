@@ -2,6 +2,7 @@
 import { apiRequest as api, ApiRequestError as ApiError } from "./workbenchApi";
 import { computed, onMounted, reactive, ref } from "vue";
 import RoleSettings from "./components/RoleSettings.vue";
+import ProjectFeishuSettings from "./components/ProjectFeishuSettings.vue";
 import ProjectRoleSettings from "./components/ProjectRoleSettings.vue";
 import TaskWorkbench from "./components/TaskWorkbench.vue";
 
@@ -400,6 +401,7 @@ onMounted(loadProjects);
           <template v-else><div class="status-strip"><span class="dot" :class="selected.git.dirty ? 'warn' : 'ok'"></span><strong>{{ selected.git.dirty ? '存在未提交修改' : '工作区干净' }}</strong><span v-if="selected.git.dirty">SoloForge 不会清理、切换分支或重置，请先在外部仓库处理。</span></div>
             <dl class="facts detail-facts"><dt>Git 根目录</dt><dd><code>{{ selected.git.rootPath }}</code></dd><dt>当前分支</dt><dd><code>{{ selected.git.branch ?? 'detached HEAD' }}</code></dd><dt>基线 SHA</dt><dd><code>{{ selected.git.headSha ?? '空仓库，尚无提交' }}</code></dd><dt>工作区</dt><dd>{{ selected.git.emptyRepository ? '空仓库' : selected.git.dirty ? `脏 · ${selected.git.changedFileCount} 项变更（已暂存 ${selected.git.stagedCount}、未暂存 ${selected.git.unstagedCount}、未跟踪 ${selected.git.untrackedCount}）` : '干净' }}<ul v-if="selected.git.changedFiles.length" class="changed"><li v-for="entry in changedEntriesFor(selected.git).slice(0,12)" :key="entry.rawStatus + ':' + entry.path + ':' + (entry.originalPath ?? '')"><code class="xy-status">{{ entry.rawStatus }}</code><code>{{ entry.path }}</code><span v-if="entry.originalPath" class="rename-from">← <code>{{ entry.originalPath }}</code></span></li></ul></dd><dt>技术栈</dt><dd>{{ selected.environment.techStack.join(' · ') || '未知，可人工补充备注' }}</dd><dt>包管理器 / 锁文件</dt><dd><code>{{ selected.environment.packageManager }}</code> · {{ selected.environment.lockfiles.join(', ') || '未发现锁文件' }}</dd><dt>运行时声明</dt><dd><code>{{ selected.environment.runtime.node ?? '未声明' }}</code><span v-if="selected.environment.runtime.packageManager"> · packageManager <code>{{ selected.environment.runtime.packageManager }}</code></span></dd><dt>确认的检查命令</dt><dd><code>{{ selected.commands.typecheck ?? '—' }}</code> · <code>{{ selected.commands.test ?? '—' }}</code> · <code>{{ selected.commands.build ?? '—' }}</code><small>仅为保存的配置，V03-A1 不执行。</small></dd><dt>允许修改范围</dt><dd><code>{{ selected.allowedPaths.join(' · ') || '未设置为可写' }}</code></dd><dt>禁止路径</dt><dd><code>{{ selected.forbiddenPaths.join(' · ') || '仅硬性保护范围' }}</code></dd><dt>数据外发</dt><dd>禁止（硬性限制不可扩大）</dd><dt>备注</dt><dd>{{ selected.notes ?? '未填写' }}</dd><dt>配置版本</dt><dd>v{{ selected.configVersion }} · 更新于 {{ dateText(selected.updatedAt) }}</dd></dl></template>
           <ProjectRoleSettings :key="selected.id" :project-id="selected.id" :project-name="selected.name" />
+          <ProjectFeishuSettings :key="'feishu:' + selected.id" :project-id="selected.id" :project-name="selected.name" />
         </section></div>
     </main>
 

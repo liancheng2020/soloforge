@@ -4,8 +4,19 @@ import type {
   ReviewDeliverySummary,
   ReviewCandidateDetail,
   ReviewCriterionEvidenceItem,
+  ReviewDecisionNotificationDeliveryReceipt,
   ReviewDecisionNotificationSummary,
 } from "../../shared/contracts/review.js";
+import type {
+  FeishuConfirmDeliveryResponse,
+  FeishuCredentialRef,
+  FeishuPreflightCredentialCheck,
+  FeishuPreflightIssue,
+  FeishuPreflightResult,
+  FeishuProjectBindingView,
+  FeishuRealDeliveryAuthorizationScope,
+  FeishuServerPolicyView,
+} from "../../shared/contracts/feishuNotification.js";
 
 // Validate data used for rendering and decisions before it enters reactive state.
 type Check = (value: unknown) => boolean;
@@ -169,7 +180,8 @@ const notificationStatus: Check = v =>
   v === "pending" || v === "sending" || v === "sent" || v === "retry_scheduled" ||
   v === "stopped" || v === "failed" || v === "needs_inspection" || v === "invalidated";
 const notificationChannel: Check = v => v === "local_outbox" || v === "feishu";
-const notificationDeliveryMode: Check = v => v === "simulated_mock" || v === "real_verified" || v === "unverified";
+const notificationDeliveryMode: Check = v =>
+  v === "simulated_mock" || v === "api_accepted" || v === "real_verified" || v === "unverified";
 const notificationInvalidationReason: Check = v =>
   v === "decision_resolved" || v === "decision_expired" || v === "decision_cancelled" || v === "requirement_superseded";
 const positiveCount: Check = v => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
@@ -179,7 +191,7 @@ const isoTimestamp: Check = v => {
   return Number.isFinite(ms) && new Date(ms).toISOString() === v;
 };
 const decisionStatus: Check = v => v === "pending" || v === "resolved" || v === "expired" || v === "cancelled";
-const ALLOWED_NOTIFICATION_KEYS = new Set<string>([
+const REQUIRED_NOTIFICATION_KEYS = [
   "presence",
   "status",
   "channel",
@@ -195,8 +207,37 @@ const ALLOWED_NOTIFICATION_KEYS = new Set<string>([
   "reasonCode",
   "reasonSummary",
   "updatedAt",
+] as const;
+const ALLOWED_NOTIFICATION_KEYS = new Set<string>([
+  ...REQUIRED_NOTIFICATION_KEYS,
+  "deliveryReceipt",
 ]);
-const decisionNotificationShape = fieldsOf<ReviewDecisionNotificationSummary>({
+const ALLOWED_RECEIPT_KEYS = new Set<string>([
+  "kind",
+  "verifiedAt",
+  "verifiedBy",
+  "receiptDigest",
+]);
+const deliveryReceiptShape = fieldsOf<ReviewDecisionNotificationDeliveryReceipt>({
+  kind: v => v === "api_accepted" || v === "real_verified",
+  verifiedAt: nullable(isoTimestamp),
+  verifiedBy: nullable(nonempty),
+  receiptDigest: digest,
+});
+function isValidDeliveryReceipt(v: unknown): v is ReviewDecisionNotificationDeliveryReceipt {
+  if (!record(v)) return false;
+  const keys = Object.keys(v);
+  if (keys.length !== ALLOWED_RECEIPT_KEYS.size || !keys.every((k) => ALLOWED_RECEIPT_KEYS.has(k))) {
+    return false;
+  }
+  if (!deliveryReceiptShape(v)) return false;
+  const receipt = v as unknown as ReviewDecisionNotificationDeliveryReceipt;
+  if (receipt.kind === "api_accepted") {
+    return receipt.verifiedAt === null && receipt.verifiedBy === null;
+  }
+  return receipt.verifiedAt !== null && receipt.verifiedBy !== null;
+}
+const decisionNotificationShape = shape({
   presence: notificationPresence,
   status: nullable(notificationStatus),
   channel: nullable(notificationChannel),
@@ -212,24 +253,28 @@ const decisionNotificationShape = fieldsOf<ReviewDecisionNotificationSummary>({
   reasonCode: nullable(text),
   reasonSummary: nullable(text),
   updatedAt: nullable(isoTimestamp),
+  deliveryReceipt: v => v === undefined || v === null || isValidDeliveryReceipt(v),
 });
 
 export function isValidDecisionNotificationSummary(v: unknown): v is ReviewDecisionNotificationSummary {
   if (!record(v)) return false;
   const keys = Object.keys(v);
-  if (keys.length !== ALLOWED_NOTIFICATION_KEYS.size || !keys.every((key) => ALLOWED_NOTIFICATION_KEYS.has(key))) {
+  if (!keys.every((key) => ALLOWED_NOTIFICATION_KEYS.has(key))) {
+    return false;
+  }
+  if (!REQUIRED_NOTIFICATION_KEYS.every((key) => key in v)) {
     return false;
   }
   if (!decisionNotificationShape(v)) return false;
   const summary = v as unknown as ReviewDecisionNotificationSummary;
-  // Current stage lacks a trusted persisted receipt contract; never accept unbacked real_verified claims.
-  if (summary.realDeliveryVerified !== false || summary.deliveryMode === "real_verified") return false;
+  const receipt = summary.deliveryReceipt ?? null;
   if (summary.presence !== "present") {
     return (
       summary.status === null &&
       summary.channel === null &&
       summary.deliveryMode === "unverified" &&
       summary.realDeliveryVerified === false &&
+      receipt === null &&
       summary.attemptCount === null &&
       summary.maxAttempts === null &&
       summary.nextAttemptAt === null &&
@@ -250,7 +295,38 @@ export function isValidDecisionNotificationSummary(v: unknown): v is ReviewDecis
     return false;
   }
   if (summary.attemptCount > summary.maxAttempts) return false;
-  if (summary.channel === "local_outbox" && summary.deliveryMode !== "simulated_mock") return false;
+  if (summary.channel === "local_outbox") {
+    if (summary.deliveryMode !== "simulated_mock" || summary.realDeliveryVerified !== false || receipt !== null) {
+      return false;
+    }
+  }
+  if (summary.deliveryMode === "real_verified" || summary.realDeliveryVerified === true) {
+    // Never accept unbacked real_verified claims: requires feishu + sent + valid real_verified receipt.
+    if (
+      summary.channel !== "feishu" ||
+      summary.status !== "sent" ||
+      summary.deliveryMode !== "real_verified" ||
+      summary.realDeliveryVerified !== true ||
+      receipt === null ||
+      receipt.kind !== "real_verified"
+    ) {
+      return false;
+    }
+  } else if (summary.deliveryMode === "api_accepted") {
+    if (
+      summary.channel !== "feishu" ||
+      summary.status !== "sent" ||
+      summary.realDeliveryVerified !== false ||
+      receipt === null ||
+      receipt.kind !== "api_accepted"
+    ) {
+      return false;
+    }
+  } else {
+    if (summary.realDeliveryVerified !== false || receipt !== null) {
+      return false;
+    }
+  }
   if (summary.status !== "sent" && summary.channel === "feishu" && summary.deliveryMode !== "unverified") {
     return false;
   }
@@ -365,6 +441,7 @@ export function sanitizeDecisionNotificationSummary(value: unknown): ReviewDecis
     };
   }
   if (isValidDecisionNotificationSummary(value)) {
+    const receipt = value.deliveryReceipt;
     return {
       presence: value.presence,
       status: value.status,
@@ -381,14 +458,24 @@ export function sanitizeDecisionNotificationSummary(value: unknown): ReviewDecis
       reasonCode: value.reasonCode,
       reasonSummary: value.reasonSummary,
       updatedAt: value.updatedAt,
+      ...(receipt !== undefined && receipt !== null
+        ? {
+            deliveryReceipt: {
+              kind: receipt.kind,
+              verifiedAt: receipt.verifiedAt,
+              verifiedBy: receipt.verifiedBy,
+              receiptDigest: receipt.receiptDigest,
+            },
+          }
+        : {}),
     };
   }
   // Compatibility with legacy erroneous responses that inferred real_verified from external ID prefix:
-  // never display verified real delivery; downgrade clean feishu sent records to unverified.
+  // never display verified real delivery without a valid receipt; downgrade clean feishu sent records to unverified.
   if (
     record(value) &&
-    Object.keys(value).length === ALLOWED_NOTIFICATION_KEYS.size &&
-    Object.keys(value).every((key) => ALLOWED_NOTIFICATION_KEYS.has(key)) &&
+    Object.keys(value).length === REQUIRED_NOTIFICATION_KEYS.length &&
+    Object.keys(value).every((key) => (REQUIRED_NOTIFICATION_KEYS as readonly string[]).includes(key)) &&
     value["presence"] === "present" &&
     value["status"] === "sent" &&
     value["channel"] === "feishu" &&
@@ -546,7 +633,7 @@ function matchesTask(value: unknown, taskId?: string): boolean {
 }
 
 function validTasks(parts: string[], url: URL, method: string, body: Record<string, unknown>): boolean {
-  const [, , , taskId, section, ref] = parts;
+  const [, , , taskId, section, ref, subSection, subAction] = parts;
   if (!taskId) {
     if (method === "POST" || url.searchParams.has("idempotencyKey")) {
       const created = body["task"];
@@ -564,6 +651,27 @@ function validTasks(parts: string[], url: URL, method: string, body: Record<stri
     diff: nullable(shape({ files: array(shape({ hunks: array(shape({ lines: objects })) })), fileSummaries: objects })) })(body["diff"]);
   if (section === "evidences") return shape({ taskId: v => v === taskId, evidenceId: v => v === ref,
     integrity: shape({ valid: flag }), contentFormat: text })(body["evidence"]);
+  if (
+    method === "POST" &&
+    section === "decisions" &&
+    ref &&
+    subSection === "notification" &&
+    subAction === "confirm-delivery"
+  ) {
+    return fieldsOf<FeishuConfirmDeliveryResponse>({
+      task: v => matchesTask(v, taskId),
+      confirmed: v => v === true,
+      idempotent: flag,
+      taskId: v => v === taskId,
+      decisionId: v => v === ref,
+      notificationId: nonempty,
+      decisionStatus,
+      remoteApprovalAllowed: disabled,
+      auditEventSeq: positiveCount,
+      notification: v => isValidDecisionNotificationSummary(v) && v.deliveryMode === "real_verified",
+      note: text,
+    })(body);
+  }
   const current = body["task"];
   if (!record(current) || !matchesTask(current, taskId)) return false;
   if (!section) return true;
@@ -591,11 +699,86 @@ function validTasks(parts: string[], url: URL, method: string, body: Record<stri
     (action["alreadyCancelled"] === true || action["cancellationRequested"] === true);
 }
 
+const feishuCredentialRef: Check = v =>
+  record(v) &&
+  Object.keys(v).length === 3 &&
+  fieldsOf<FeishuCredentialRef>({
+    kind: k => k === "env",
+    appIdEnvVar: nonempty,
+    appSecretEnvVar: nonempty,
+  })(v);
+const feishuBindingView = fieldsOf<FeishuProjectBindingView>({
+  bindingId: nonempty,
+  projectId: nonempty,
+  bindingVersion: positiveCount,
+  bindingDigest: digest,
+  status: v => v === "active" || v === "disabled" || v === "revoked",
+  enabled: flag,
+  targetChatId: nonempty,
+  recipientIdType: v => v === "open_id" || v === "user_id",
+  recipientId: nonempty,
+  recipientDisplayName: nullable(text),
+  credentialRef: feishuCredentialRef,
+  createdAt: isoTimestamp,
+  updatedAt: isoTimestamp,
+  revokedAt: nullable(isoTimestamp),
+});
+const feishuPreflightIssue = fieldsOf<FeishuPreflightIssue>({
+  code: nonempty,
+  field: nonempty,
+  severity: v => v === "error" || v === "warning",
+  message: text,
+});
+const feishuPreflightCredCheck = fieldsOf<FeishuPreflightCredentialCheck>({
+  appIdEnvVar: nullable(text),
+  appIdStatus: v => v === "present" || v === "missing" || v === "invalid",
+  appSecretEnvVar: nullable(text),
+  appSecretStatus: v => v === "present" || v === "missing" || v === "invalid",
+});
+const feishuPreflightResult = fieldsOf<FeishuPreflightResult>({
+  status: v =>
+    v === "unconfigured" || v === "invalid_config" || v === "credential_missing" || v === "offline_preflight_passed",
+  projectId: text,
+  bindingId: nullable(text),
+  bindingVersion: nullable(positiveCount),
+  bindingDigest: nullable(digest),
+  bindingStatus: v => v === "active" || v === "disabled" || v === "revoked" || v === "unconfigured",
+  bindingEnabled: flag,
+  realSendAuthorized: flag,
+  realDeliveryVerified: disabled,
+  realDeliveryStatus: v => v === "unverified",
+  networkContacted: disabled,
+  outboxMutated: disabled,
+  checkedAt: isoTimestamp,
+  credentialCheck: feishuPreflightCredCheck,
+  issues: array(feishuPreflightIssue),
+  summary: text,
+});
+const feishuRealDeliveryAuthScope = fieldsOf<FeishuRealDeliveryAuthorizationScope>({
+  projectId: nonempty,
+  bindingId: nonempty,
+  bindingVersion: positiveCount,
+  targetChatId: nonempty,
+  recipientIdType: v => v === "open_id" || v === "user_id",
+  recipientId: nonempty,
+  bindingDigest: nullable(digest),
+  authorizedAt: isoTimestamp,
+  authorizedBy: nonempty,
+});
+const feishuServerPolicy = fieldsOf<FeishuServerPolicyView>({
+  realSendAuthorized: flag,
+  transportMode: v => v === "disabled" || v === "local_simulator" || v === "authorized_real",
+  remoteApprovalEnabled: disabled,
+  publicCallbackEnabled: disabled,
+  authorizedScope: nullable(feishuRealDeliveryAuthScope),
+  note: text,
+});
+
 export function validWorkbenchResponse(path: string, method: string, body: unknown): boolean {
   if (!record(body)) return false;
   const url = new URL(path, "http://localhost");
   const parts = url.pathname.split("/").map(decodeURIComponent);
-  const [, , group, key, action] = parts;
+  const [, , group, key, action, subAction] = parts;
   if (group === "tasks") return validTasks(parts, url, method, body);
   if (group === "session") return body["status"] === "ready" && body["loopbackOnly"] === true;
   if (method === "DELETE") return body["removed"] === true && (group !== "projects" || nullable(id)(body["currentProjectId"]));
@@ -603,6 +786,19 @@ export function validWorkbenchResponse(path: string, method: string, body: unkno
     if (!key && method === "GET") return array(project)(body["projects"]) && nullable(id)(body["currentProjectId"]);
     if (key === "inspect") return shape({ path: text, git: record, environment: record, suggestedCommands: record, repositoryIdentity: record })(body["inspection"]);
     if (action === "role-config") return binding(body["binding"]);
+    if (action === "feishu-notification") {
+      if (subAction === "preflight") {
+        return feishuPreflightResult(body["preflight"]) && feishuServerPolicy(body["policy"]);
+      }
+      if (subAction === undefined || subAction === "revoke") {
+        return (
+          nullable(feishuBindingView)(body["binding"]) &&
+          feishuPreflightResult(body["preflight"]) &&
+          feishuServerPolicy(body["policy"])
+        );
+      }
+      return false;
+    }
     return project(body["project"]) && (key && action !== "select" ? true : nullable(id)(body["currentProjectId"]));
   }
   if (group === "configuration") {

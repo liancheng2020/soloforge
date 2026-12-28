@@ -633,19 +633,57 @@ function sanitizeNotificationReasonForDisplay(
 function resolveNotificationDeliveryMode(record: DecisionNotificationRecord): {
   readonly deliveryMode: Review.ReviewDecisionNotificationDeliveryMode;
   readonly realDeliveryVerified: boolean;
+  readonly deliveryReceipt: Review.ReviewDecisionNotificationDeliveryReceipt | null;
 } {
   if (record.channel === "local_outbox") {
-    return { deliveryMode: "simulated_mock", realDeliveryVerified: false };
+    return { deliveryMode: "simulated_mock", realDeliveryVerified: false, deliveryReceipt: null };
   }
   if (record.externalMessageId !== null && record.externalMessageId.startsWith("mock:")) {
-    return { deliveryMode: "simulated_mock", realDeliveryVerified: false };
+    return { deliveryMode: "simulated_mock", realDeliveryVerified: false, deliveryReceipt: null };
+  }
+  const receipt = record.deliveryReceipt;
+  if (receipt !== null && (receipt.simulated || receipt.kind === "simulated_mock")) {
+    return { deliveryMode: "simulated_mock", realDeliveryVerified: false, deliveryReceipt: null };
+  }
+  if (
+    record.channel === "feishu" &&
+    record.status === "sent" &&
+    receipt !== null &&
+    !receipt.simulated &&
+    receipt.deliverySource === "real" &&
+    receipt.transportMode === "authorized_real"
+  ) {
+    if (receipt.kind === "api_accepted") {
+      return {
+        deliveryMode: "api_accepted",
+        realDeliveryVerified: false,
+        deliveryReceipt: {
+          kind: "api_accepted",
+          verifiedAt: null,
+          verifiedBy: null,
+          receiptDigest: receipt.receiptDigest,
+        },
+      };
+    }
+    if (receipt.kind === "real_verified" && receipt.verifiedAt !== null && receipt.verifiedBy !== null) {
+      return {
+        deliveryMode: "real_verified",
+        realDeliveryVerified: true,
+        deliveryReceipt: {
+          kind: "real_verified",
+          verifiedAt: receipt.verifiedAt,
+          verifiedBy: receipt.verifiedBy,
+          receiptDigest: receipt.receiptDigest,
+        },
+      };
+    }
   }
   // Never infer real external delivery from a non-mock external_message_id prefix.
-  // Until a trusted persisted delivery receipt exists, external delivery remains unverified.
-  return { deliveryMode: "unverified", realDeliveryVerified: false };
+  // Without a trusted persisted delivery receipt, external delivery remains unverified.
+  return { deliveryMode: "unverified", realDeliveryVerified: false, deliveryReceipt: null };
 }
 
-function projectDecisionNotificationSummary(
+export function projectDecisionNotificationSummary(
   store: SqliteStateStore,
   taskId: string,
   decision: V02CDecisionRecord,
@@ -693,7 +731,7 @@ function projectDecisionNotificationSummary(
     ) {
       return buildCorruptedNotificationSummary("notification_schema_invalid");
     }
-    const { deliveryMode, realDeliveryVerified } = resolveNotificationDeliveryMode(record);
+    const { deliveryMode, realDeliveryVerified, deliveryReceipt } = resolveNotificationDeliveryMode(record);
     const sanitizeOptions = { extraRedactor: (text: string) => store.sanitizeText(text) };
     const safeErrorCode =
       record.lastErrorCode !== null
@@ -717,7 +755,11 @@ function projectDecisionNotificationSummary(
         reasonSummary =
           deliveryMode === "simulated_mock"
             ? "仅由本地模拟适配器完成发送演练，并非真实飞书送达。"
-            : "已记录发送完成，但缺少可信持久化回执，送达未核实；仍需回到本机工作台完成裁决。";
+            : deliveryMode === "api_accepted"
+              ? "飞书接口已受理，但真实送达尚未核实；请核实本人收到 @ 并返回本机工作台完成裁决。"
+              : deliveryMode === "real_verified"
+                ? "已核实本人收到飞书 @ 提醒；仍需回到本机工作台完成裁决。"
+                : "已记录发送完成，但缺少可信持久化回执，送达未核实；仍需回到本机工作台完成裁决。";
         break;
       case "retry_scheduled":
         reasonCode = safeErrorCode;
@@ -757,6 +799,7 @@ function projectDecisionNotificationSummary(
       reasonCode,
       reasonSummary,
       updatedAt: record.updatedAt,
+      ...(deliveryReceipt !== null ? { deliveryReceipt } : {}),
     };
   } catch {
     return buildCorruptedNotificationSummary("notification_schema_invalid");
@@ -796,6 +839,12 @@ function lifecycleLabelFor(role: CandidateLifecycleRole): string {
 
 function summarizeEvent(event: OrchestrationEventRecord): string {
   const payload = event.payload;
+  if (event.eventType === "notification_delivery_confirmed") {
+    const verifiedBy = typeof payload["verifiedBy"] === "string" ? redactText(payload["verifiedBy"]) : null;
+    const parts: string[] = [event.eventType, "真实送达已人工确认（不构成远程审批）"];
+    if (verifiedBy !== null) parts.push(`确认人=${verifiedBy}`);
+    return parts.join(" · ");
+  }
   const reason = typeof payload["reason"] === "string" ? redactText(payload["reason"]) : null;
   const status = typeof payload["to"] === "string" ? payload["to"] : typeof payload["status"] === "string" ? payload["status"] : null;
   const parts: string[] = [event.eventType];
@@ -1780,6 +1829,7 @@ export class WorkbenchReviewService {
       "decision_requested",
       "decision_resolved",
       "decision_expired",
+      "notification_delivery_confirmed",
       "execution_limit_reached",
       "safe_retry_scheduled",
       "task_status_changed",

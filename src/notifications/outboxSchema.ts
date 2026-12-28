@@ -71,6 +71,17 @@ export function applyDecisionNotificationOutboxMigration(db: DatabaseSync): void
   if (!db.prepare("SELECT 1 FROM pragma_table_info('decision_notifications') WHERE name='attempt_binding'").get()) {
     db.exec("ALTER TABLE decision_notifications ADD COLUMN attempt_binding BLOB");
   }
+  // V04-B3 additive columns: immutable enqueue-time Feishu recipient binding snapshot
+  // and trusted persisted delivery receipt (never backfilled for legacy rows).
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('decision_notifications') WHERE name='target_binding_json'").get()) {
+    db.exec("ALTER TABLE decision_notifications ADD COLUMN target_binding_json TEXT");
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('decision_notifications') WHERE name='target_binding_sha256'").get()) {
+    db.exec("ALTER TABLE decision_notifications ADD COLUMN target_binding_sha256 TEXT");
+  }
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('decision_notifications') WHERE name='delivery_receipt_json'").get()) {
+    db.exec("ALTER TABLE decision_notifications ADD COLUMN delivery_receipt_json TEXT");
+  }
 }
 
 export function hasDecisionNotificationsTable(db: DatabaseSync): boolean {

@@ -144,6 +144,7 @@ export const EVENT_TYPES = [
   "decision_resolved",
   "decision_rejected",
   "decision_expired",
+  "notification_delivery_confirmed",
   "disagreement_classified",
   "supplement_requested",
   "execution_limit_reached",

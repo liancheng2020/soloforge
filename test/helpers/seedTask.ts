@@ -1,6 +1,7 @@
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import type { FeishuNotificationDispatchPolicy } from "../../src/notifications/index.js";
 import { redactUnknown } from "../../src/redaction.js";
 import { RoleConfigService, type ProjectConfigurationContext } from "../../src/roleConfigService.js";
 import { RoleConfigStore, insertSnapshotRecord } from "../../src/roleConfigStore.js";
@@ -29,6 +30,7 @@ export async function seedTaskInDb(requirement: string, params: {
   readonly maxStagesToExecute?: number;
   readonly executeInitial?: boolean;
   readonly maxRoleStarts?: number;
+  readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
 }): Promise<string> {
   const projectStore = new WorkbenchStore(params.db);
   const projectService = new ProjectService(projectStore);
@@ -158,6 +160,7 @@ export async function seedTaskInDb(requirement: string, params: {
         limits,
         faults,
         maxStagesToExecute: params.maxStagesToExecute ?? 30,
+        ...(params.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: params.feishuDispatchPolicy } : {}),
       });
     }
     return taskId;
