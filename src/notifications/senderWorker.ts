@@ -501,6 +501,10 @@ export class DecisionNotificationSenderWorker {
     if (this.running) {
       return;
     }
+    if (this.store.notificationSchemaInvalid) {
+      this.onError?.(new Error("notification_schema_invalid: 通知表缺列，已暂停通知。请修复后重启，本地裁决仍可用。"));
+      return;
+    }
     // Same-connection commits never advance PRAGMA data_version.
     this.unsubscribeCommits = subscribeDecisionNotificationCommits(this.store, () => this.wake());
     try {

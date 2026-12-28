@@ -15,7 +15,7 @@ import {
 } from "./redaction.js";
 import { CURRENT_CANDIDATE_DIGEST_VERSION, computeCandidateDigest } from "./reviewRunner.js";
 import { getDefaultEvidenceBaseDir } from "./runner.js";
-import { getDefaultStateDbPath, SqliteStateStore } from "./stateStore.js";
+import { getDefaultStateDbPath, InvalidUsageRowError, SqliteStateStore } from "./stateStore.js";
 import type {
   CandidateRecord,
   ExecutionAttemptRecord,
@@ -65,19 +65,24 @@ import {
   buildV02CTesterDecisionOptions,
   forbiddenCandidateMarkers,
   parseStoredRoleLaunchLimits,
+  resolveV02CBudgetPolicy,
   resolveV02CScenarioProfile,
   resolveV02CLimits,
   sortEvidenceByExecutionOrder,
+  summarizeV02CUsage,
 } from "./v02cPolicies.js";
 import { ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
-import { V02COrchestrator, type V02CDecisionPauseAction } from "./v02cOrchestrator.js";
+import { auditUsageHistory, budgetPolicySnapshotMatches } from "./orchestration/v02cRecovery.js";
+import { BudgetLedgerMismatchError, BudgetPolicyUnavailableError, V02COrchestrator, type V02CAttemptTelemetry, type V02CDecisionPauseAction } from "./v02cOrchestrator.js";
 import { readV02CReport } from "./v02cReport.js";
 import {
   V02C_LIMIT_CEILINGS,
 } from "./v02cPolicies.js";
 import { V02C_SCENARIOS } from "./v02cTypes.js";
 import type {
+  BudgetPolicyConfig,
   V02CCandidateTrace,
+  V02CStageTelemetryOverride,
   V02CClock,
   V02CDecisionRecord,
   V02CFaults,
@@ -161,6 +166,7 @@ function parsePersistedV02CFaults(value: unknown): V02CFaults | null {
     environmentFailureKind?: "environment_error" | "permission_denied" | "tool_missing";
     stageDurationsMs?: Partial<Record<"design" | "test_plan" | "develop" | "verify" | "review", number>>;
     roleDelaysMs?: Partial<Record<"design" | "test_plan" | "develop" | "review", number>>;
+    stageTelemetry?: Partial<Record<"design" | "test_plan" | "develop" | "review", V02CStageTelemetryOverride>>;
     simulatedHumanWaitMs?: number;
     unconfirmedTimeout?: boolean;
     developerReplayFault?: "cancelled_confirmed" | "cancelled_unconfirmed" | "failed" | "unconfirmed_exit";
@@ -244,7 +250,44 @@ function parsePersistedV02CFaults(value: unknown): V02CFaults | null {
     if (typeof delay !== "number" || !Number.isFinite(delay) || delay < 0) return null;
     result.verifierWorkDelayMs = delay;
   }
+  if (value["stageTelemetry"] !== undefined) {
+    const rawTelemetry = value["stageTelemetry"];
+    if (!isRecord(rawTelemetry)) return null;
+    const allowedStages = ["design", "test_plan", "develop", "review"] as const;
+    if (Object.keys(rawTelemetry).some((key) => !(allowedStages as readonly string[]).includes(key))) {
+      return null;
+    }
+    const parsed: Partial<Record<(typeof allowedStages)[number], V02CStageTelemetryOverride>> = {};
+    for (const stage of allowedStages) {
+      const item = rawTelemetry[stage];
+      if (item === undefined) continue;
+      if (!isRecord(item)) return null;
+      parsed[stage] = item as V02CStageTelemetryOverride;
+    }
+    result.stageTelemetry = parsed;
+  }
   return result;
+}
+
+function toAttemptTelemetry(override: V02CStageTelemetryOverride | undefined): V02CAttemptTelemetry | undefined {
+  if (override === undefined) return undefined;
+  return {
+    ...(override.requestedModel !== undefined ? { requestedModel: override.requestedModel } : {}),
+    ...(override.returnedModel !== undefined ? { returnedModel: override.returnedModel } : {}),
+    ...(override.verifiedUpstreamModel !== undefined ? { verifiedUpstreamModel: override.verifiedUpstreamModel } : {}),
+    ...(override.modelVerificationStatus !== undefined ? { modelVerificationStatus: override.modelVerificationStatus } : {}),
+    ...(override.cliLaunches !== undefined ? { cliLaunchCount: override.cliLaunches } : {}),
+    ...(override.modelApiRequests !== undefined ? { modelApiRequests: override.modelApiRequests } : {}),
+    ...(override.inputTokens !== undefined ? { inputTokens: override.inputTokens } : {}),
+    ...(override.outputTokens !== undefined ? { outputTokens: override.outputTokens } : {}),
+    ...(override.cacheReadTokens !== undefined ? { cacheReadTokens: override.cacheReadTokens } : {}),
+    ...(override.cacheCreationTokens !== undefined ? { cacheCreationTokens: override.cacheCreationTokens } : {}),
+    ...(override.totalTokens !== undefined ? { totalTokens: override.totalTokens } : {}),
+    ...(override.usageSource !== undefined ? { usageSource: override.usageSource } : {}),
+    ...(override.billingMode !== undefined ? { billingMode: override.billingMode } : {}),
+    ...(override.costSource !== undefined ? { costSource: override.costSource } : {}),
+    ...(override.settledCostUsd !== undefined ? { costUsd: override.settledCostUsd } : {}),
+  };
 }
 
 const NODE_PRIORITY: Readonly<Record<ExecutionNodeRecord["nodeType"], number>> = {
@@ -303,6 +346,7 @@ export function buildV02CConfigSnapshot(params: {
   readonly baselineRef: string;
   readonly scenario: V02CScenario;
   readonly limits: V02CLimits;
+  readonly budgetPolicy?: BudgetPolicyConfig;
   readonly roleMaxLaunches?: Readonly<Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>>>;
   readonly tempWorkspaceParent?: string;
   readonly tempWorkspaceRoot?: string;
@@ -323,6 +367,7 @@ export function buildV02CConfigSnapshot(params: {
     v02c: {
       scenario: params.scenario,
       limits: params.limits,
+      ...(params.budgetPolicy !== undefined ? { budgetPolicy: params.budgetPolicy } : {}),
       ...(params.roleMaxLaunches !== undefined ? { roleMaxLaunches: params.roleMaxLaunches } : {}),
       faults: params.faults,
     },
@@ -584,10 +629,18 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
 
   if (options.resumeOnly !== true) await mkdir(evidenceBaseDir, { recursive: true });
   const store = new SqliteStateStore({ dbPath: stateDbPath });
+  const executorBudgetCapability = {
+    hardCapEnforced: false,
+    verified: false,
+    source: options.external ? "external_cli_adapters" : "offline_mock_runner",
+    executorKind: mode,
+    note: "Offline mock and external CLI adapters do not enforce a verified provider hard monetary cap.",
+  } as const;
   let workspaceLeaseToken: string | null = options.preAcquiredWorkspaceLeaseToken ?? null;
   const runContext = {
     now: () => clock.now(),
     writerToken: () => workspaceLeaseToken,
+    executorBudgetCapability,
     ...(options.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: options.feishuDispatchPolicy } : {}),
   };
   let orchestrator = new V02COrchestrator(store, evidenceBaseDir, runContext);
@@ -630,6 +683,11 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
     }
   }, 20);
   cancelPollTimer.unref();
+
+  const assertBudgetIntegrity = (): void => {
+    const current = store.getTask(activeTaskId);
+    if (!current || !auditUsageHistory(orchestrator, current).valid) throw new BudgetLedgerMismatchError();
+  };
 
   const finalizeReport = async (params: FinalReportInput): Promise<V02CRunResult> => {
     const finishedAt = new Date(clock.now()).toISOString();
@@ -700,28 +758,41 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
     const initialLimits: V02CLimits = initialLimitRes.ok
       ? initialLimitRes.limits
       : { ...V02C_LIMIT_CEILINGS };
-    const fallbackUsage: V02CUsageSummary = {
-          roleStarts: 0,
-          roleStartsByRole: { designer: 0, developer: 0, tester: 0, reviewer: 0, verifier: 0 },
-          roleLaunchLimits: { designer: null, developer: null, tester: null, reviewer: null, verifier: null },
-          remainingRoleLaunches: { designer: null, developer: null, tester: null, reviewer: null, verifier: null },
-          developerReworkRounds: 0,
-          programmaticVerifications: 0,
-          safeRetryAttempts: 0,
-          modelApiRequests: 0,
-          elapsedExecutionMs: 0,
-          costUsd: null,
-          costBasis: "unknown",
-          costNote: "Offline mock/programmatic runs expose no verified monetary usage; cost is unknown and is never reported as zero.",
-          limits: initialLimits,
-          remaining: { taskExecutionMs: 0, reworkRounds: 0, roleStarts: 0, safeRetries: 0 },
+    const fallbackUsage: V02CUsageSummary = summarizeV02CUsage(
+      [],
+      initialLimits,
+      options.roleMaxLaunches,
+    );
+    if (params.deliveryEligible && taskSnap) assertBudgetIntegrity();
+    let ledger: V02CUsageSummary;
+    try {
+      ledger = taskPersisted ? orchestrator.getUsage(activeTaskId) : fallbackUsage;
+    } catch (error) {
+      if (!taskPersisted || !(error instanceof InvalidUsageRowError || error instanceof BudgetPolicyUnavailableError)) throw error;
+      // A report requires a complete ledger. Return task diagnostics without inventing a balance.
+      const code = error instanceof BudgetPolicyUnavailableError ? "budget_policy_missing" : "budget_ledger_mismatch";
+      if (workspaceLeaseToken === null) orchestrator.inspectRecovery(activeTaskId);
+      else orchestrator.markNeedsInspection(activeTaskId, error.message, code);
+      return {
+        taskId: activeTaskId, stateDbPath, evidenceDir: reportEvidenceBaseDir, resumed,
+        paused: false, waitingForDecision: false, report: null,
+        detail: orchestrator.getBaseOrchestrator().getTaskDetail(activeTaskId),
+      };
+    }
+    const participants = options.external && taskPersisted
+      ? participantHistory(store, activeTaskId, !params.deliveryEligible) : [];
+    const usage: V02CUsageSummary = mode === "mock"
+      ? ledger
+      : {
+          ...ledger,
+          ...(mode === "real_cli" && ledger.roleStarts === 0
+            ? { modelApiRequests: null, modelApiRequestsCompleteness: "unknown" as const }
+            : {}),
+          costNote:
+            ledger.costCompleteness === "unknown"
+              ? "See participants for CLI usage, cache and billing sources. Aggregate upstream cost is unverified."
+              : ledger.costNote,
         };
-    const ledger = taskPersisted ? orchestrator.getUsage(activeTaskId) : fallbackUsage;
-    const participants = options.external && taskPersisted ? participantHistory(store, activeTaskId) : [];
-    const usage: V02CUsageSummary = mode === "mock" ? ledger : {
-      ...ledger, modelApiRequests: mode === "fake_cli" ? 0 : null,
-      costNote: "See participants for CLI usage, cache and billing sources. Aggregate upstream cost is unverified.",
-    };
     const finalAuthorization = finalTrace?.authorization ?? null;
     const effectiveDelivery = params.deliveryEligible && finalAuthorization?.authorized === true;
     const reportRelPath = toRelativeEvidencePath(collabId, "report.json");
@@ -823,6 +894,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           try {
             store.runInTransaction(() => {
               if (!stillOwnsWorkspace()) return;
+              if (report.deliveryEligible) assertBudgetIntegrity();
               orchestrator.getBaseOrchestrator().recordTaskEvidence(activeTaskId, {
                 evidenceType: "collab_report",
                 filePath: reportRelPath,
@@ -840,7 +912,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
                 orchestrator.getBaseOrchestrator().setTaskCollabId(activeTaskId, collabId);
               }
             });
-          } catch {
+          } catch (error) {
+            if (error instanceof BudgetLedgerMismatchError) throw error;
             // Final report persistence is best-effort if task is already terminal or integrity is under inspection.
           }
         }
@@ -910,6 +983,37 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
     }
     if (existing && (existing.configSnapshot["sourceMode"] ?? "mock") !== mode)
       throw new Error("Execution mode mismatch: provide all four original role profiles and renew authorization.");
+    if (existing?.workflowMode === "four_role_v02c") {
+      const frozen = store.getV02CTaskPolicy(existing.taskId);
+      if (!frozen || (options.budgetPolicy !== undefined && (options.budgetPolicy.countAndTimeLimitsAccepted === false ||
+          !budgetPolicySnapshotMatches(options.budgetPolicy, frozen)))) {
+        resumed = true;
+        taskPersisted = true;
+        reportEvidenceBaseDir = path.resolve(existing.evidenceDir);
+        orchestrator = new V02COrchestrator(store, reportEvidenceBaseDir, runContext);
+        return await finalizeReport({
+          status: "blocked", deliveryEligible: false, failureCode: "config_snapshot_mismatch",
+          stopReason: "Resume budget conflicts with the frozen task policy.",
+          orchestratorDecision: "Resume rejected before role preflight or dispatch.",
+          writeReport: true, preserveTaskReportPointer: true,
+        });
+      }
+    }
+    let resolvedBudgetPolicy: BudgetPolicyConfig | undefined;
+    if (!existing && (options.external || options.budgetPolicy !== undefined)) {
+      const budgetPolicyRes = resolveV02CBudgetPolicy(options.budgetPolicy, executorBudgetCapability);
+      if (!budgetPolicyRes.ok) {
+        return await finalizeReport({
+          status: "blocked",
+          deliveryEligible: false,
+          failureCode: budgetPolicyRes.failureCode,
+          stopReason: budgetPolicyRes.reason,
+          orchestratorDecision: "Blocked by V04-C budget guardrail before task creation.",
+          writeReport: true,
+        });
+      }
+      resolvedBudgetPolicy = budgetPolicyRes.policy;
+    }
     if (options.external) {
       const saved = existing?.configSnapshot["independencePolicy"];
       if (saved === "strict_cross_model" || saved === "independent_session") {
@@ -1120,6 +1224,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         baselineRef,
         scenario: effectiveScenario,
         limits: profileRes.limits,
+        ...(resolvedBudgetPolicy !== undefined ? { budgetPolicy: resolvedBudgetPolicy } : {}),
         ...(options.roleMaxLaunches !== undefined ? { roleMaxLaunches: options.roleMaxLaunches } : {}),
         ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceParent: effectiveTempWorkspaceParent } : {}),
         ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceRoot: path.resolve(os.tmpdir()) } : {}),
@@ -1133,6 +1238,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         configSnapshot: runtime ? { ...configSnapshot, sourceMode: mode, simulated: source.simulated, roles: runtime.snapshot } : configSnapshot,
         evidenceDir: evidenceBaseDir,
         limits: profileRes.limits,
+        ...(resolvedBudgetPolicy !== undefined ? { budgetPolicy: resolvedBudgetPolicy } : {}),
       });
       activeTaskId = created.task.taskId;
       taskPersisted = true;
@@ -1456,10 +1562,15 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       attempt: ExecutionAttemptRecord,
       startedClockMs: number,
       message: string,
+      cancelOpts?: { readonly confirmedNotStarted?: boolean },
     ): Promise<V02CRunResult> => {
       const liveAttempt = store.getAttempt(attempt.attemptId);
       if (liveAttempt?.status === "running") {
-        const elapsedMs = Math.max(0, clock.now() - startedClockMs);
+        const confirmedNotStarted =
+          cancelOpts?.confirmedNotStarted === true &&
+          liveAttempt.childPid === null &&
+          (liveAttempt.cliLaunchCount === null || liveAttempt.cliLaunchCount === 0);
+        const elapsedMs = confirmedNotStarted ? 0 : Math.max(0, clock.now() - startedClockMs);
         try {
           orchestrator.abortAttempt({
             taskId: activeTaskId,
@@ -1469,10 +1580,21 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             outcome: "cancelled",
             failureCode: "cancelled",
             errorSummary: message,
-            resultSummary: "Cancelled before completion artifact/state commit; no candidate or evidence was sealed.",
+            resultSummary: confirmedNotStarted
+              ? "Cancelled before process launch; reservation released and CLI launches recorded as 0."
+              : "Cancelled before completion artifact/state commit; no candidate or evidence was sealed.",
             exitConfirmed: true,
             artifactSealed: false,
             elapsedMs,
+            ...(confirmedNotStarted
+              ? {
+                  telemetry: {
+                    cliLaunchCount: 0,
+                    modelApiRequests: 0,
+                    releaseReservation: true,
+                  },
+                }
+              : {}),
           });
         } catch {
           unconfirmedExitOccurred = true;
@@ -1660,12 +1782,20 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         }
       }
 
+      const stageTelemetryOverride =
+        readyNode.nodeType !== "verify"
+          ? effectiveFaults.stageTelemetry?.[readyNode.nodeType]
+          : undefined;
+      const stageCommitTelemetry = toAttemptTelemetry(stageTelemetryOverride);
       const startRes = orchestrator.startAttempt({
         taskId: activeTaskId,
         nodeId: readyNode.nodeId,
         executorKind: readyNode.role === "verifier" ? "programmatic_verifier" : options.external?.profiles[readyNode.role].tool.kind ?? "mock",
         executionMode: readyNode.role === "verifier" ? "programmatic" : mode,
         workspaceLeaseToken,
+        ...(stageTelemetryOverride?.requestedModel !== undefined ? { requestedModel: stageTelemetryOverride.requestedModel } : {}),
+        ...(stageTelemetryOverride?.billingMode !== undefined ? { billingMode: stageTelemetryOverride.billingMode } : {}),
+        ...(stageTelemetryOverride?.estimatedReserveCostUsd !== undefined ? { estimatedReserveCostUsd: stageTelemetryOverride.estimatedReserveCostUsd } : {}),
       });
       if (!startRes.started) {
         const timeLimitDenied = startRes.quotaDenied && startRes.failureCode === "task_time_limit";
@@ -1677,8 +1807,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             startRes.failureCode,
           );
         }
+        const taskAfterDeny = store.getTask(activeTaskId);
         return await finalizeReport({
-          status: timeLimitDenied ? "timed_out" : startRes.quotaDenied ? "blocked" : "failed",
+          status: timeLimitDenied ? "timed_out" : (startRes.quotaDenied || taskAfterDeny?.status === "needs_inspection") ? "blocked" : "failed",
           deliveryEligible: false,
           failureCode: startRes.failureCode,
           stopReason: timeLimitDenied ? "task_execution_time_exhausted" : startRes.reason,
@@ -1705,15 +1836,23 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       const plannedMs = effectiveFaults.stageDurationsMs?.[node.nodeType] ?? null;
       const startedClockMs = clock.now();
       pendingUnconfirmedVerifierReason = null;
+      let processConfirmedNotStarted = true;
       const runRole = async (payload: unknown, root?: string) => {
         if (!runtime || node.role === "verifier") throw new Error("Invalid external role dispatch.");
-        const remaining = availableMs - (clock.now() - startedClockMs);
-        if (remaining <= 0) throw new RoleFailure("stage_timeout", "Stage budget exhausted.");
-        return runtime.execute(node.role, attempt.attemptId, store, remaining, payload, root);
+        if (executionAbort.signal.aborted) throw new RoleFailure("cancelled", "Cancelled before external role launch.", false, true);
+        const beforeLaunch = (): number => {
+          assertBudgetIntegrity();
+          const remaining = availableMs - (clock.now() - startedClockMs);
+          if (remaining <= 0) throw new RoleFailure("stage_timeout", "Stage budget exhausted.");
+          processConfirmedNotStarted = false;
+          return remaining;
+        };
+        return runtime.execute(node.role, attempt.attemptId, store, beforeLaunch, payload, root);
       };
 
       try {
         await options.testHooks?.onStageStarted?.(stageHookInfo);
+        assertNotCancelled(`${node.nodeType} pre-launch`);
         const realRoleDelayMs =
           node.nodeType === "verify"
             ? 0
@@ -1734,6 +1873,9 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             }
           });
           assertNotCancelled(`${node.nodeType} real execution delay`);
+        }
+        if (!runtime) {
+          processConfirmedNotStarted = false;
         }
         const hasResolvedDecisionForIssue = (issueKey: string, requirementVersion: number): boolean =>
           store
@@ -1893,6 +2035,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               node, attempt, elapsedMs: settled.elapsedMs, frozenRequirementSummary: isoDesign.summary, acceptanceCriteria: isoDesign.criteria, sourceDesignId: designId,
               evidence: { evidenceType: "design_report", filePath: reportRel, contentSha256: sha256(designJson), requirementVersion: node.requirementVersion, summary: { designId, criteriaCount: isoDesign.criteria.length, requirementVersion: node.requirementVersion, entryFile: isoDesign.entryFile } },
               resultSummary: `Designer froze isolated-project requirement v${String(node.requirementVersion)} (${isoDesign.entryFile}) with ${String(isoDesign.criteria.length)} acceptance criteria.`,
+              ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
             });
           } else {
           const design = runtime ? await runRole({ requirement: req.rawRequirement, mandatory: V02B_FROZEN_ACCEPTANCE_CRITERIA }) : null;
@@ -1959,6 +2102,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             node, attempt, elapsedMs: settled.elapsedMs, frozenRequirementSummary: summary, acceptanceCriteria: criteria, sourceDesignId: designId,
             evidence: { evidenceType: "design_report", filePath: reportRel, contentSha256: sha256(designJson), requirementVersion: node.requirementVersion, summary: { designId, criteriaCount: criteria.length, requirementVersion: node.requirementVersion } },
             resultSummary: `Designer froze requirement v${String(node.requirementVersion)} with ${String(criteria.length)} acceptance criteria.`,
+            ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
           });
           }
         } else if (node.nodeType === "test_plan") {
@@ -2061,6 +2205,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           orchestrator.commitTestPlan({
             node, attempt, elapsedMs: settled.elapsedMs, plan: sealed.plan, planRelPath: sealed.planRelPath, planSha256: sealed.planSha256, casesRelPath: sealed.casesRelPath, casesSha256: sealed.plan.casesSha256, revision, previousPlanVersion, changeReason, supplementalCandidateId: currentCandidate?.candidateId ?? null,
             resultSummary: revision > 1 ? `Tester sealed supplemental plan ${sealed.plan.verificationPlanVersion} (${String(sealed.plan.expectedCases.length)} cases); candidate unchanged.` : `Tester sealed independent plan ${sealed.plan.verificationPlanVersion} (${String(sealed.plan.expectedCases.length)} cases).`,
+            ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
           });
         } else if (node.nodeType === "develop") {
           const preTimeout = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
@@ -2280,6 +2425,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const candidateId = makeId(`cand-v02c-r${String(node.round)}`, clock.now());
           orchestrator.commitDevelop({
             node, attempt, elapsedMs: settled.elapsedMs, candidate: { candidateId, sourceRunId: devRunId, candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, diffSha256, snapshotSha256, changedFiles, diffPath: diffRelPath, reportPath: reportRelPath }, developerReportPath: reportRelPath, developerReportSha256: sha256(devReportJson), diffSha256, changedFiles, resultSummary: `Developer delivered round ${String(node.round)} candidate ${candidateId} (${devRunId}).`,
+            ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
           });
         } else if (node.nodeType === "verify") {
           const candidate = node.candidateId !== null ? store.getCandidate(node.candidateId) : null;
@@ -2514,6 +2660,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               },
               beforeDecisionPauseCommit: () => options.testHooks?.beforeDecisionPauseCommit?.(stageHookInfo),
             } : {}),
+            ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
           });
           if (action.kind === "approved") {
             await options.testHooks?.afterStageCommitted?.(stageHookInfo);
@@ -2566,6 +2713,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           }
         }
       } catch (stageErr: unknown) {
+        if (stageErr instanceof BudgetLedgerMismatchError || stageErr instanceof InvalidUsageRowError ||
+            stageErr instanceof BudgetPolicyUnavailableError) throw stageErr;
         const safe = sanitizeThrownError(stageErr);
         if (stageErr instanceof RoleFailure && stageErr.unconfirmed) {
           unconfirmedExitOccurred = true;
@@ -2585,8 +2734,15 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             evidenceAnomaly: `unexpected error after verifier reported exitConfirmed=false: ${safe.message}`,
           });
         }
+        if (stageErr instanceof RoleFailure && stageErr.code === "cancelled") {
+          return await abortStageForCancellation(node, attempt, startedClockMs, safe.message, {
+            confirmedNotStarted: stageErr.preLaunch || processConfirmedNotStarted,
+          });
+        }
         if (stageErr instanceof V02CRunCancelled) {
-          return await abortStageForCancellation(node, attempt, startedClockMs, safe.message);
+          return await abortStageForCancellation(node, attempt, startedClockMs, safe.message, {
+            confirmedNotStarted: processConfirmedNotStarted,
+          });
         }
         const taskDuringError = store.getTask(activeTaskId);
         if (
@@ -2599,6 +2755,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             attempt,
             startedClockMs,
             `Cancellation observed while handling stage error: ${safe.message}`,
+            { confirmedNotStarted: processConfirmedNotStarted },
           );
         }
         const timedOut = stageErr instanceof RoleFailure && stageErr.code === "stage_timeout";
@@ -2606,9 +2763,11 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           ? "task_time_limit" : stageErr instanceof RoleFailure ? stageErr.code : "verifier_error";
         const liveAttempt = store.getAttempt(attempt.attemptId);
         if (liveAttempt?.status === "running") {
-          const budget = await settleStage({ node, attempt, startedClockMs, availableMs, plannedMs: null });
+          const confirmedNotStarted = node.role !== "verifier" && runtime !== undefined &&
+            (processConfirmedNotStarted || (stageErr instanceof RoleFailure && stageErr.preLaunch));
+          const budget = await settleStage({ node, attempt, startedClockMs, availableMs, plannedMs: null, confirmedNotStarted });
           if (budget.timedOut) return budget.result;
-          orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: timedOut ? "timed_out" : "failed", failureCode: stageCode, errorSummary: safe.message, resultSummary: safe.message, exitConfirmed: true, artifactSealed: false, elapsedMs: Math.max(0, clock.now() - startedClockMs) });
+          orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: timedOut ? "timed_out" : "failed", confirmedNotStarted, failureCode: stageCode, errorSummary: safe.message, resultSummary: safe.message, exitConfirmed: true, artifactSealed: false, elapsedMs: Math.max(0, clock.now() - startedClockMs) });
         }
         orchestrator.markStopped(activeTaskId, "failed", `Unexpected V02-C stage error: ${safe.message}`, stageCode);
         return await finalizeReport({ status: timedOut ? "timed_out" : "failed", deliveryEligible: false, failureCode: stageCode, stopReason: stageCode, orchestratorDecision: `Unexpected stage error contained; no blind retry was issued: ${safe.message}`, sanitizedError: safe.message, writeReport: true });
@@ -2616,6 +2775,15 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
     }
     return await finalizeReport({ status: "failed", deliveryEligible: false, failureCode: "workflow_stalled", stopReason: "stage_budget_loop_ended", orchestratorDecision: "Invocation reached max stage iterations.", writeReport: true });
   } catch (err: unknown) {
+    if ((err instanceof BudgetLedgerMismatchError || err instanceof InvalidUsageRowError ||
+        err instanceof BudgetPolicyUnavailableError) && taskPersisted) {
+      orchestrator.markNeedsInspection(activeTaskId, err.message, "budget_ledger_mismatch");
+      return await finalizeReport({
+        status: "blocked", deliveryEligible: false, failureCode: "budget_ledger_mismatch",
+        stopReason: err.message, orchestratorDecision: "Settlement rejected. Inspect the usage ledger before continuing.",
+        writeReport: true, preserveTaskReportPointer: true,
+      });
+    }
     const safe = sanitizeThrownError(err);
     return await finalizeReport({ status: "failed", deliveryEligible: false, failureCode: "verifier_error", stopReason: "unexpected_runner_error", orchestratorDecision: "Unexpected V02-C runner error was contained and reported as structured failure.", sanitizedError: safe.message, writeReport: taskPersisted });
   } finally {

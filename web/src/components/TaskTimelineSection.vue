@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
+import { decisionOptionDisplayLabel } from "../reviewTypes";
 import type { EvidenceInspectRequest, ReviewTimelineNode, TaskReviewBundle } from "../reviewTypes";
 
 const props = defineProps<{
@@ -159,7 +160,7 @@ function disagreementCategoryLabel(cat: string): string {
         </dl>
         <ul class="option-list">
           <li v-for="opt in dec.options" :key="opt.option">
-            <code>{{ opt.option }}</code> {{ opt.label }}<span v-if="opt.recommended">（建议）</span> — {{ opt.impact }}
+            <code>{{ opt.option }}</code> {{ decisionOptionDisplayLabel(opt.label) }}<span v-if="opt.recommended">（建议）</span> — {{ opt.impact }}
           </li>
         </ul>
       </article>

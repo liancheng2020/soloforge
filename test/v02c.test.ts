@@ -831,7 +831,10 @@ describe("SoloForge V02-C offline disagreements, local adjudication and executio
         assert.deepEqual(migrated.listAppliedMigrations().map((item) => item.version), [1]);
         assert.deepEqual(
           migrated.listAppliedAddonMigrations().map((item) => [item.version, item.name]),
-          [[2, "v02c_disagreements_decisions_and_limits"]],
+          [
+            [1, "v04c_cost_and_budget_ledger"],
+            [2, "v02c_disagreements_decisions_and_limits"],
+          ],
         );
         assert.equal(migrated.getV02CTaskPolicy("missing"), null, "Additive V02-C tables are present after upgrading a v1 DB.");
         assert.equal(migrated.listTasks().length, 1);

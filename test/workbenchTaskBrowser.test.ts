@@ -175,6 +175,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.locator("#budget-rework").fill("1");
       await page.locator("#budget-roles").fill("8");
       await page.locator("#budget-retries").fill("1");
+      await page.locator("#budget-accept-count-time").check();
 
       await page.locator("#task-override-role").selectOption("developer");
       await page.locator("#task-override-model").fill("gemini-task-a-only");
@@ -401,6 +402,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.getByRole("button", { name: "＋ 新建离线任务" }).click();
       await page.locator("#task-title").fill("残缺响应");
       await page.locator("#task-requirement").fill("只能恢复原任务");
+      await page.locator("#budget-accept-count-time").check();
       const check = page.getByRole("button", { name: "检查项目、配置与预算" });
       await page.route("**/api/tasks/preview", async route => {
         const response = await route.fetch();
@@ -473,6 +475,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.getByRole("button", { name: "＋ 新建离线任务" }).click();
       await page.locator("#task-title").fill("多标签恢复");
       await page.locator("#task-requirement").fill("第一次提交丢失响应");
+      await page.locator("#budget-accept-count-time").check();
       await page.getByRole("button", { name: "检查项目、配置与预算" }).click();
       await page.locator(".confirm-check input").check();
       let posts = 0;
@@ -545,6 +548,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.locator("#task-title").fill(`  ${normalizedTitle}  `);
       await page.locator("#task-requirement").fill(`  ${normalizedRequirement}  `);
       await page.locator("#task-constraints").fill("   ");
+      await page.locator("#budget-accept-count-time").check();
       await page.getByRole("button", { name: "检查项目、配置与预算", exact: true }).click();
       const preview = page.locator(".preview-panel");
       await preview.waitFor({ timeout: 15_000 });
@@ -629,6 +633,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.locator("#task-title").fill(`  ${normalizedTitle}  `);
       await page.locator("#task-requirement").fill(`  ${normalizedRequirement}  `);
       await page.locator("#task-constraints").fill("   ");
+      await page.locator("#budget-accept-count-time").check();
       await page.getByRole("button", { name: "检查项目、配置与预算", exact: true }).click();
       await preview.waitFor({ timeout: 15_000 });
       await preview.locator(".confirm-check input").check();
@@ -672,6 +677,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.getByRole("button", { name: "＋ 新建离线任务", exact: true }).click();
       await page.locator("#task-title").fill("  重新预览竞态任务  ");
       await page.locator("#task-requirement").fill("旧确认状态和新预览响应不能交叉使用。");
+      await page.locator("#budget-accept-count-time").check();
       const initialPreview = page.waitForResponse((response) =>
         new URL(response.url()).pathname === "/api/tasks/preview" && response.request().method() === "POST" && response.status() === 200,
       );
@@ -744,6 +750,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.getByRole("button", { name: "＋ 新建离线任务", exact: true }).click();
       await page.locator("#task-title").fill("慢轮询也必须更新终态");
       await page.locator("#task-requirement").fill("接口响应比轮询间隔慢时，串行请求仍须持续刷新到终态。");
+      await page.locator("#budget-accept-count-time").check();
       await page.getByRole("button", { name: "检查项目、配置与预算", exact: true }).click();
       const preview = page.locator(".preview-panel");
       await preview.waitFor({ timeout: 15_000 });
@@ -792,6 +799,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.getByRole("button", { name: "＋ 新建离线任务", exact: true }).click();
       await page.locator("#task-title").fill("失败退避后继续刷新终态");
       await page.locator("#task-requirement").fill("连续两次状态查询失败后按退避间隔重试，并最终显示离线演练终态。");
+      await page.locator("#budget-accept-count-time").check();
       await page.getByRole("button", { name: "检查项目、配置与预算", exact: true }).click();
       await preview.waitFor({ timeout: 15_000 });
       await preview.locator(".confirm-check input").check();
@@ -807,6 +815,7 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
       await page.getByRole("button", { name: "＋ 新建离线任务", exact: true }).click();
       await page.locator("#task-title").fill("卸载后停止轮询的活跃任务");
       await page.locator("#task-requirement").fill("启动后切换页面，组件卸载时必须清理尚未触发的轮询定时器。");
+      await page.locator("#budget-accept-count-time").check();
       await page.getByRole("button", { name: "检查项目、配置与预算", exact: true }).click();
       await preview.waitFor({ timeout: 15_000 });
       await preview.locator(".confirm-check input").check();

@@ -391,7 +391,7 @@ async function previewAndCreateViaHttp(params: {
     title: params.title,
     requirement: params.requirement,
     executionMode: params.executionMode,
-    budgets: { ...V02C_LIMIT_DEFAULTS },
+    budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
   };
   const previewRes = await jsonRequest(`${params.baseUrl}/api/tasks/preview`, {
     method: "POST",

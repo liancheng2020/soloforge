@@ -5,22 +5,41 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { redactText, resolveEvidencePath } from "./redaction.js";
 import { getDefaultEvidenceBaseDir } from "./runner.js";
-import { isCandidateStatus, isTaskStatus } from "./stateTypes.js";
+import { isCandidateStatus, isNodeRole, isTaskStatus, type NodeRole } from "./stateTypes.js";
 import { deriveV02BIndependenceOutcome } from "./v02bContracts.js";
 import {
+  COST_BASES,
+  isBillingMode,
   isCrossModelIndependenceReport,
+  isModelVerificationStatus,
   isRoleParticipantSummary,
   isIndependencePolicy,
   isRecord,
   isSafeRelativePosixPath,
   isSafeRunId,
+  isUsageDataSource,
   SAFE_RUN_ID_PATTERN,
+  type BillingMode,
+  type CostBasis,
+  type ModelVerificationStatus,
+  type UsageDataSource,
 } from "./types.js";
 import {
+  BUDGET_ENFORCEMENT_MODES,
+  LEDGER_SETTLEMENT_STATUSES,
+  USAGE_COMPLETENESS_VALUES,
+  USAGE_LEDGER_ROLES,
   V02C_SCENARIOS,
+  type BudgetEnforcementMode,
+  type BudgetPolicyConfig,
+  type LedgerSettlementStatus,
+  type UsageCompleteness,
   type V02CCandidateTrace,
   type V02CFourRoleReport,
+  type V02CLimits,
+  type V02CUsageLedgerEntry,
 } from "./v02cTypes.js";
+import { isTrustedVerifiableCostSource, lacksUsageExtension, matchesLegacyParticipantApi, matchesParticipantUsage, summarizeV02CUsage } from "./v02cPolicies.js";
 
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
@@ -128,12 +147,169 @@ function isDisagreement(value: unknown): boolean {
   );
 }
 
-function isUsage(value: unknown): boolean {
+const REPORT_COST_BASIS_SET = new Set<string>([
+  "verified_actual",
+  "cli_reported",
+  "cli_estimated",
+  "simulated",
+  "partial_subtotal",
+  "unknown",
+]);
+const VALID_COST_SOURCE_SET = new Set<string>(COST_BASES);
+const COMPLETENESS_SET = new Set<string>(USAGE_COMPLETENESS_VALUES);
+const SETTLEMENT_STATUS_SET = new Set<string>(LEDGER_SETTLEMENT_STATUSES);
+const BUDGET_MODE_SET = new Set<string>(BUDGET_ENFORCEMENT_MODES);
+const V04C_EXTENDED_USAGE_KEYS = [
+  "cliLaunches",
+  "knownModelApiRequestsSubtotal",
+  "modelApiRequestsCompleteness",
+  "tokens",
+  "knownCostSubtotalUsd",
+  "costCompleteness",
+  "costKnownAttemptCount",
+  "costUnknownAttemptCount",
+  "costSources",
+  "monetary",
+  "byRole",
+  "entries",
+] as const;
+
+function isNullableNonNegativeInteger(value: unknown): value is number | null {
+  return value === null || isNonNegativeInteger(value);
+}
+
+function isNullableNonNegativeUsd(value: unknown): value is number | null {
+  return value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
+function isValidReportCostSource(value: unknown): value is CostBasis | UsageDataSource {
+  return typeof value === "string" && (VALID_COST_SOURCE_SET.has(value) || isUsageDataSource(value));
+}
+
+function isCompletenessValue(value: unknown): value is UsageCompleteness {
+  return typeof value === "string" && COMPLETENESS_SET.has(value);
+}
+
+function parseReportUsageEntry(value: unknown, taskId: string): V02CUsageLedgerEntry | null {
+  if (!isRecord(value)) return null;
+  const quotaKey = value["quotaKey"];
+  const nodeId = value["nodeId"];
+  const attemptId = value["attemptId"];
+  const role = value["role"];
+  const category = value["category"];
+  const units = value["units"];
+  const logicalRound = value["logicalRound"];
+  const safeRetry = value["safeRetry"];
+  const cliLaunches = value["cliLaunches"];
+  const modelApiRequests = value["modelApiRequests"];
+  const requestedModel = value["requestedModel"];
+  const returnedModel = value["returnedModel"];
+  const verifiedUpstreamModel = value["verifiedUpstreamModel"];
+  const modelVerificationStatus = value["modelVerificationStatus"];
+  const inputTokens = value["inputTokens"];
+  const outputTokens = value["outputTokens"];
+  const cacheReadTokens = value["cacheReadTokens"];
+  const cacheCreationTokens = value["cacheCreationTokens"];
+  const totalTokens = value["totalTokens"];
+  const usageSource = value["usageSource"];
+  const billingMode = value["billingMode"];
+  const costSource = value["costSource"];
+  const reservedCostUsd = value["reservedCostUsd"];
+  const settledCostUsd = value["settledCostUsd"];
+  const settlementStatus = value["settlementStatus"];
+  const elapsedMs = value["elapsedMs"];
+  const startedAt = value["startedAt"];
+  const finishedAt = value["finishedAt"];
+  if (
+    !nonEmptyString(quotaKey) ||
+    (nodeId !== null && !nonEmptyString(nodeId)) ||
+    (attemptId !== null && !nonEmptyString(attemptId)) ||
+    (role !== null && (typeof role !== "string" || !isNodeRole(role))) ||
+    (category !== "role_start" && category !== "programmatic_verify") ||
+    !isNonNegativeInteger(units) ||
+    (logicalRound !== null && !isNonNegativeInteger(logicalRound)) ||
+    typeof safeRetry !== "boolean" ||
+    !isNullableNonNegativeInteger(cliLaunches) ||
+    !isNullableNonNegativeInteger(modelApiRequests) ||
+    (requestedModel !== null && !nonEmptyString(requestedModel)) ||
+    (returnedModel !== null && !nonEmptyString(returnedModel)) ||
+    (verifiedUpstreamModel !== null && !nonEmptyString(verifiedUpstreamModel)) ||
+    (modelVerificationStatus !== null && (typeof modelVerificationStatus !== "string" || !isModelVerificationStatus(modelVerificationStatus))) ||
+    !isNullableNonNegativeInteger(inputTokens) ||
+    !isNullableNonNegativeInteger(outputTokens) ||
+    !isNullableNonNegativeInteger(cacheReadTokens) ||
+    !isNullableNonNegativeInteger(cacheCreationTokens) ||
+    !isNullableNonNegativeInteger(totalTokens) ||
+    (usageSource !== null && (typeof usageSource !== "string" || !isUsageDataSource(usageSource))) ||
+    (billingMode !== null && (typeof billingMode !== "string" || !isBillingMode(billingMode))) ||
+    (costSource !== null && !isValidReportCostSource(costSource)) ||
+    !isNullableNonNegativeUsd(reservedCostUsd) ||
+    !isNullableNonNegativeUsd(settledCostUsd) ||
+    typeof settlementStatus !== "string" ||
+    !SETTLEMENT_STATUS_SET.has(settlementStatus) ||
+    !isNonNegativeInteger(elapsedMs) ||
+    !isIsoTimestamp(startedAt) ||
+    (finishedAt !== null && !isIsoTimestamp(finishedAt))
+  ) {
+    return null;
+  }
+  if (settlementStatus === "released" && (settledCostUsd !== null || finishedAt === null || (cliLaunches !== null && cliLaunches !== 0))) {
+    return null;
+  }
+  if (settledCostUsd !== null && (settlementStatus !== "settled" || finishedAt === null || !isTrustedVerifiableCostSource(costSource))) {
+    return null;
+  }
+  if (settlementStatus === "settled" && finishedAt === null) {
+    return null;
+  }
+  if (settlementStatus === "settled" && settledCostUsd === null && reservedCostUsd !== null) {
+    return null;
+  }
+  return {
+    quotaKey,
+    taskId,
+    nodeId,
+    attemptId,
+    role: role as NodeRole | null,
+    category,
+    units,
+    cliLaunches,
+    modelApiRequests,
+    safeRetry,
+    logicalRound,
+    requestedModel,
+    returnedModel,
+    verifiedUpstreamModel,
+    modelVerificationStatus: modelVerificationStatus as ModelVerificationStatus | null,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    totalTokens,
+    usageSource: usageSource as UsageDataSource | null,
+    billingMode: billingMode as BillingMode | null,
+    costSource: costSource as CostBasis | UsageDataSource | null,
+    reservedCostUsd,
+    settledCostUsd,
+    settlementStatus: settlementStatus as LedgerSettlementStatus,
+    startedAt,
+    finishedAt,
+    elapsedMs,
+    unknownCost: settledCostUsd === null,
+    createdAt: startedAt,
+  };
+}
+
+function isUsage(
+  value: unknown,
+  executionMode: "mock" | "fake_cli" | "real_cli",
+  taskId: string,
+): boolean {
   if (!isRecord(value) || !isRecord(value["limits"]) || !isRecord(value["remaining"])) return false;
-  const limits = value["limits"];
+  const limitsRaw = value["limits"];
   const remaining = value["remaining"];
-  const byRole = value["roleStartsByRole"];
-  if (!isRecord(byRole)) return false;
+  const byRoleCounts = value["roleStartsByRole"];
+  if (!isRecord(byRoleCounts)) return false;
   const numericFields: readonly string[] = [
     "roleStarts",
     "developerReworkRounds",
@@ -151,33 +327,168 @@ function isUsage(value: unknown): boolean {
     "decisionTtlMs",
   ];
   if (
-    numericFields.every((field) => isNonNegativeInteger(value[field])) &&
-    Object.values(byRole).every((count) => isNonNegativeInteger(count)) &&
-    limitFields.every((field) => isNonNegativeInteger(limits[field])) &&
-    ["taskExecutionMs", "reworkRounds", "roleStarts", "safeRetries"].every((field) =>
+    !numericFields.every((field) => isNonNegativeInteger(value[field])) ||
+    !Object.values(byRoleCounts).every((count) => isNonNegativeInteger(count)) ||
+    !limitFields.every((field) => isNonNegativeInteger(limitsRaw[field])) ||
+    !["taskExecutionMs", "reworkRounds", "roleStarts", "safeRetries"].every((field) =>
       isNonNegativeInteger(remaining[field]),
-    ) &&
-    value["costUsd"] === null &&
-    value["costBasis"] === "unknown" &&
-    nonEmptyString(value["costNote"])
+    ) ||
+    !nonEmptyString(value["costNote"])
   ) {
-    const roleStarts = value["roleStarts"] as number;
-    const elapsed = value["elapsedExecutionMs"] as number;
-    const byRoleSum = Object.values(byRole).reduce<number>(
-      (sum, count) => sum + (typeof count === "number" ? count : 0),
-      0,
-    );
+    return false;
+  }
+  const roleStarts = value["roleStarts"] as number;
+  const elapsed = value["elapsedExecutionMs"] as number;
+  const developerReworkRounds = value["developerReworkRounds"] as number;
+  const safeRetryAttempts = value["safeRetryAttempts"] as number;
+  const limits: V02CLimits = {
+    maxStageMs: limitsRaw["maxStageMs"] as number,
+    maxTaskMs: limitsRaw["maxTaskMs"] as number,
+    maxReworkRounds: limitsRaw["maxReworkRounds"] as number,
+    maxRoleStarts: limitsRaw["maxRoleStarts"] as number,
+    maxSafeRetries: limitsRaw["maxSafeRetries"] as number,
+    decisionTtlMs: limitsRaw["decisionTtlMs"] as number,
+  };
+  const byRoleSum = Object.values(byRoleCounts).reduce<number>(
+    (sum, count) => sum + (typeof count === "number" ? count : 0),
+    0,
+  );
+  if (
+    byRoleSum !== roleStarts ||
+    remaining["taskExecutionMs"] !== Math.max(0, limits.maxTaskMs - elapsed) ||
+    remaining["roleStarts"] !== Math.max(0, limits.maxRoleStarts - roleStarts) ||
+    remaining["reworkRounds"] !== Math.max(0, limits.maxReworkRounds - developerReworkRounds) ||
+    remaining["safeRetries"] !== Math.max(0, limits.maxSafeRetries - safeRetryAttempts)
+  ) {
+    return false;
+  }
+
+  const hasV04CFields = V04C_EXTENDED_USAGE_KEYS.some((field) => value[field] !== undefined);
+  if (!hasV04CFields) {
+    // Historical pre-V04-C report compatibility: preserve exact legacy invariants.
     return (
-      byRoleSum === roleStarts &&
-      remaining["taskExecutionMs"] === Math.max(0, (limits["maxTaskMs"] as number) - elapsed) &&
-      remaining["roleStarts"] === (limits["maxRoleStarts"] as number) - roleStarts &&
-      remaining["reworkRounds"] ===
-        (limits["maxReworkRounds"] as number) - (value["developerReworkRounds"] as number) &&
-      remaining["safeRetries"] ===
-        (limits["maxSafeRetries"] as number) - (value["safeRetryAttempts"] as number)
+      value["costUsd"] === null &&
+      value["costBasis"] === "unknown" &&
+      (executionMode === "real_cli" ? value["modelApiRequests"] === null : value["modelApiRequests"] === 0)
     );
   }
-  return false;
+
+  // V04-C extended report: require all fields and verify full consistency with persisted ledger entries.
+  if (
+    !isNullableNonNegativeInteger(value["cliLaunches"]) ||
+    !isNullableNonNegativeInteger(value["knownModelApiRequestsSubtotal"]) ||
+    !isCompletenessValue(value["modelApiRequestsCompleteness"]) ||
+    !isRecord(value["tokens"]) ||
+    !isNullableNonNegativeUsd(value["costUsd"]) ||
+    !isNullableNonNegativeUsd(value["knownCostSubtotalUsd"]) ||
+    !isCompletenessValue(value["costCompleteness"]) ||
+    !isNonNegativeInteger(value["costKnownAttemptCount"]) ||
+    !isNonNegativeInteger(value["costUnknownAttemptCount"]) ||
+    !Array.isArray(value["costSources"]) ||
+    !(value["costSources"] as unknown[]).every(isValidReportCostSource) ||
+    typeof value["costBasis"] !== "string" ||
+    !REPORT_COST_BASIS_SET.has(value["costBasis"]) ||
+    !isRecord(value["monetary"]) ||
+    !Array.isArray(value["byRole"]) ||
+    !Array.isArray(value["entries"])
+  ) {
+    return false;
+  }
+  const rawEntries = value["entries"] as readonly unknown[];
+  const parsedEntries: V02CUsageLedgerEntry[] = [];
+  const seenQuotaKeys = new Set<string>();
+  for (const item of rawEntries) {
+    const parsed = parseReportUsageEntry(item, taskId);
+    if (parsed === null || seenQuotaKeys.has(parsed.quotaKey)) return false;
+    seenQuotaKeys.add(parsed.quotaKey);
+    parsedEntries.push(parsed);
+  }
+  const monetaryRaw = value["monetary"];
+  const enforcementMode = monetaryRaw["enforcementMode"];
+  const maxBudgetUsd = monetaryRaw["maxBudgetUsd"];
+  const estimatedAttemptCostUsd = monetaryRaw["estimatedAttemptCostUsd"];
+  const hardCapEnforced = monetaryRaw["hardCapEnforced"];
+  const countAndTimeLimitsAccepted = monetaryRaw["countAndTimeLimitsAccepted"];
+  if (
+    typeof enforcementMode !== "string" ||
+    !BUDGET_MODE_SET.has(enforcementMode) ||
+    !isNullableNonNegativeUsd(maxBudgetUsd) ||
+    !isNullableNonNegativeUsd(estimatedAttemptCostUsd) ||
+    typeof hardCapEnforced !== "boolean" ||
+    typeof countAndTimeLimitsAccepted !== "boolean"
+  ) {
+    return false;
+  }
+  const policyConfig: BudgetPolicyConfig = {
+    enforcementMode: enforcementMode as BudgetEnforcementMode,
+    maxBudgetUsd,
+    estimatedAttemptCostUsd,
+    hardCapEnforced,
+    countAndTimeLimitsAccepted,
+  };
+  const roleLaunchLimitsRaw = value["roleLaunchLimits"];
+  const roleMaxLaunches: Partial<Record<NodeRole, number>> = {};
+  if (roleLaunchLimitsRaw !== undefined) {
+    if (!isRecord(roleLaunchLimitsRaw)) return false;
+    for (const role of USAGE_LEDGER_ROLES) {
+      const rawLimit = roleLaunchLimitsRaw[role];
+      if (rawLimit !== undefined && rawLimit !== null) {
+        if (!isNonNegativeInteger(rawLimit) || rawLimit < 1) return false;
+        roleMaxLaunches[role] = rawLimit;
+      }
+    }
+  }
+  const recomputed = summarizeV02CUsage(parsedEntries, limits, roleMaxLaunches, policyConfig);
+
+  // Reconcile core counts & durations against entries.
+  if (
+    roleStarts !== recomputed.roleStarts ||
+    developerReworkRounds !== recomputed.developerReworkRounds ||
+    value["programmaticVerifications"] !== recomputed.programmaticVerifications ||
+    safeRetryAttempts !== recomputed.safeRetryAttempts ||
+    elapsed !== recomputed.elapsedExecutionMs ||
+    value["cliLaunches"] !== recomputed.cliLaunches ||
+    !isDeepStrictEqual(byRoleCounts, recomputed.roleStartsByRole)
+  ) {
+    return false;
+  }
+  // Reconcile modelApiRequests & completeness against entries (and real_cli zero-start rule).
+  const zeroStartRealCli = executionMode === "real_cli" && recomputed.roleStarts === 0;
+  const expectedApiTotal = zeroStartRealCli ? null : recomputed.modelApiRequests;
+  const expectedApiSubtotal = zeroStartRealCli ? null : recomputed.knownModelApiRequestsSubtotal;
+  const expectedApiCompleteness = zeroStartRealCli ? "unknown" : recomputed.modelApiRequestsCompleteness;
+  if (
+    value["modelApiRequests"] !== expectedApiTotal ||
+    value["knownModelApiRequestsSubtotal"] !== expectedApiSubtotal ||
+    value["modelApiRequestsCompleteness"] !== expectedApiCompleteness
+  ) {
+    return false;
+  }
+  // Reconcile tokens, cost completeness, subtotals, sources, basis, monetary summary & role breakdown.
+  const reportedCostSources = value["costSources"] as readonly string[];
+  if (
+    new Set(reportedCostSources).size !== reportedCostSources.length ||
+    !isDeepStrictEqual([...reportedCostSources].sort(), [...recomputed.costSources].sort()) ||
+    value["costUsd"] !== recomputed.costUsd ||
+    value["knownCostSubtotalUsd"] !== recomputed.knownCostSubtotalUsd ||
+    value["costCompleteness"] !== recomputed.costCompleteness ||
+    value["costKnownAttemptCount"] !== recomputed.costKnownAttemptCount ||
+    value["costUnknownAttemptCount"] !== recomputed.costUnknownAttemptCount ||
+    value["costBasis"] !== recomputed.costBasis ||
+    !isDeepStrictEqual(value["tokens"], recomputed.tokens) ||
+    !isDeepStrictEqual(value["monetary"], recomputed.monetary) ||
+    !isDeepStrictEqual(value["byRole"], recomputed.byRole) ||
+    (value["remainingRoleLaunches"] !== undefined && !isDeepStrictEqual(value["remainingRoleLaunches"], recomputed.remainingRoleLaunches))
+  ) {
+    return false;
+  }
+  if (recomputed.costCompleteness === "partial" && (value["costUsd"] !== null || value["costBasis"] !== "partial_subtotal")) {
+    return false;
+  }
+  if (recomputed.costCompleteness === "unknown" && (value["costUsd"] !== null || value["knownCostSubtotalUsd"] !== null || value["costBasis"] !== "unknown")) {
+    return false;
+  }
+  return true;
 }
 
 const REQUIRED_HARD_CHECKS = [
@@ -306,7 +617,11 @@ export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleRepor
     !Array.isArray(value["failureObservations"]) ||
     !value["failureObservations"].every(isFailureObservation) ||
     !isNonNegativeInteger(value["developerReworkRounds"]) ||
-    !isUsage(value["usage"]) ||
+    !isUsage(
+      value["usage"],
+      value["executionMode"] as "mock" | "fake_cli" | "real_cli",
+      value["taskId"] as string,
+    ) ||
     value["progressQueryCount"] !== 0 ||
     !nonEmptyString(value["orchestratorDecision"]) ||
     (value["sanitizedError"] !== null && typeof value["sanitizedError"] !== "string") ||
@@ -317,7 +632,7 @@ export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleRepor
   const independence = value["independence"];
   const participants = value["participants"];
   const usage = value["usage"] as V02CFourRoleReport["usage"];
-  if (value["executionMode"] === "real_cli" ? usage.modelApiRequests !== null : usage.modelApiRequests !== 0) return false;
+  if (value["developerReworkRounds"] !== usage.developerReworkRounds) return false;
   if (value["executionMode"] === "mock") {
     if (participants !== undefined) return false;
   } else {
@@ -325,6 +640,21 @@ export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleRepor
         participants.some(p => p.executionMode !== value["executionMode"] ||
           p.canonicalModelFamily !== resolveParticipantCanonicalFamily(p.model)) ||
         new Set(participants.map(p => p.runId)).size !== participants.length) return false;
+    if (Array.isArray(usage.entries)) {
+      const entryByAttempt = new Map(
+        usage.entries
+          .filter((entry) => entry.attemptId !== null)
+          .map((entry) => [entry.attemptId as string, entry]),
+      );
+      for (const participant of participants) {
+        const matched = entryByAttempt.get(participant.runId);
+        if (matched === undefined || matched.role !== participant.role) return false;
+        const legacy = usage.monetary.countAndTimeLimitsAccepted === false && !usage.monetary.hardCapEnforced &&
+          lacksUsageExtension(matched);
+        const matches = legacy ? matchesLegacyParticipantApi : matchesParticipantUsage;
+        if (!matches(matched, participant)) return false;
+      }
+    }
     if (value["status"] === "passed") {
       for (const role of ["designer", "tester", "developer", "reviewer"] as const) {
         const count = participants.filter(p => p.role === role).length;

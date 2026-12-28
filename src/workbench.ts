@@ -1070,6 +1070,8 @@ export interface ServerOptions {
   readonly evidenceBaseDir?: string;
   readonly webDistDir?: string;
   readonly quiet?: boolean;
+  /** Optional controllable clock (defaults to Date.now) for deterministic deadline/budget tests. */
+  readonly now?: () => number;
   readonly taskTestHooks?: WorkbenchTaskServiceOptions["testHooks"];
   readonly notifications?: WorkbenchNotificationOptions;
 }
@@ -1390,6 +1392,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
       inspectProject: (projectPath) => service.inspect(projectPath),
       feishuDispatchPolicy,
+      ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.taskTestHooks !== undefined ? { testHooks: options.taskTestHooks } : {}),
     });
     taskServiceToClose = taskService;

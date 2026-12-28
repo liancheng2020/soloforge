@@ -16,6 +16,8 @@ export interface PendingTaskIntent {
     maxReworkRounds: number;
     maxRoleStarts: number;
     maxSafeRetries: number;
+    enforcementMode?: "count_and_time" | "strict_monetary";
+    acceptCountAndTimeLimits?: boolean;
   };
   overrides: TaskOverrideDraft;
 }

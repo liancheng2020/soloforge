@@ -475,7 +475,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
   it("V031-B lists ten isolated waiting tasks within 200ms and isolates damaged rows", async () => {
     const fx = await createFixture();
     try {
-      const req = { projectId: fx.projectId, title: "列表基准", requirement: FEEDRELAY_REQUIREMENT, executionMode: V03C_EXECUTION_MODE };
+      const req = { projectId: fx.projectId, title: "列表基准", requirement: FEEDRELAY_REQUIREMENT, executionMode: V03C_EXECUTION_MODE, budgets: { acceptCountAndTimeLimits: true } };
       const preview = await fx.taskService.preview(req);
       const body = makeCreatePayload(preview, req);
       const ids: string[] = [];
@@ -540,7 +540,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         "投递记录筛选只看结果不确定，刷新后不要仅保留在 URL。",
         FEEDRELAY_REQUIREMENT + " 同时仅保留在 URL 和仅保留在浏览器本地存储。",
       ].entries()) {
-        const req = { projectId: fx.projectId, title: "需求反例", requirement, executionMode: V03C_EXECUTION_MODE };
+        const req = { projectId: fx.projectId, title: "需求反例", requirement, executionMode: V03C_EXECUTION_MODE, budgets: { acceptCountAndTimeLimits: true } };
         const preview = await fx.taskService.preview(req);
         const { task } = await fx.taskService.create(makeCreatePayload(preview, req), `v031-unsupported-${i}`);
         await fx.taskService.waitForTask(task.taskId);
@@ -563,7 +563,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         FEEDRELAY_REQUIREMENT, "重构数据库", FEEDRELAY_REQUIREMENT + " 仅保留在 URL。",
       ].entries()) {
         const req = { projectId: fx.projectId, title: "阶段限额", requirement,
-          executionMode: V03C_EXECUTION_MODE, budgets: { ...V02C_LIMIT_DEFAULTS, maxStageMs: 1 } };
+          executionMode: V03C_EXECUTION_MODE, budgets: { ...V02C_LIMIT_DEFAULTS, maxStageMs: 1, acceptCountAndTimeLimits: true } };
         const preview = await fx.taskService.preview(req);
         const { task } = await fx.taskService.create(makeCreatePayload(preview, req), `v031-stage-budget-${i}`);
         await fx.taskService.waitForTask(task.taskId);
@@ -606,7 +606,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         "禁止修改 web/** 和测试文件。",
       ]) {
         const payload = { projectId: fx.projectId, title: "约束预检", requirement: FEEDRELAY_REQUIREMENT,
-          constraints, executionMode: V03C_EXECUTION_MODE, budgets: { ...V02C_LIMIT_DEFAULTS } };
+          constraints, executionMode: V03C_EXECUTION_MODE, budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true } };
         const preview = await fx.taskService.preview(payload);
         assert.equal(preview.checks.canCreate, false, constraints);
         assert.ok(preview.checks.blockers.some((reason) => reason.startsWith("isolated_constraints_invalid:")));
@@ -755,7 +755,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         projectId: fx.projectId,
         title: "旧版离线 Mock 兼容性回归",
         requirement: "验证默认 offline_mock_fixture 行为不被破坏",
-        budgets: { ...V02C_LIMIT_DEFAULTS },
+        budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
       };
       const legacyPreview = await fx.taskService.preview(legacyReq);
       assert.equal(legacyPreview.execution.mode, V03B1_EXECUTION_MODE);
@@ -775,7 +775,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         requirement: FEEDRELAY_REQUIREMENT,
         constraints: "仅修改 web/** 与 test/**；禁止改动 server/**；禁止执行目标仓库脚本。",
         executionMode: V03C_EXECUTION_MODE,
-        budgets: { ...V02C_LIMIT_DEFAULTS },
+        budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
         overrides: { designer: { maxLaunches: 2 } },
       };
       const isoPreview = await fx.taskService.preview(isoReq);
@@ -930,7 +930,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         title: "FeedRelay 本地存储模式演练",
         requirement: FEEDRELAY_REQUIREMENT,
         executionMode: V03C_EXECUTION_MODE,
-        budgets: { ...V02C_LIMIT_DEFAULTS },
+        budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
       };
       const preview = await fx.taskService.preview(reqPayload);
       const created = await fx.taskService.create(makeCreatePayload(preview, reqPayload), "v03c-local-storage-0001");
@@ -1085,7 +1085,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         requirement: FEEDRELAY_REQUIREMENT,
         constraints,
         executionMode: V03C_EXECUTION_MODE,
-        budgets: { ...V02C_LIMIT_DEFAULTS },
+        budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
       };
       const preview = await fx.taskService.preview(reqPayload);
       const created = await fx.taskService.create(makeCreatePayload(preview, reqPayload), "v03c-constraints-only-app-0001");
@@ -1279,7 +1279,7 @@ describe("V03-C Isolated Project Practice & Rework Regression Suite", () => {
         title: "禁止加载项目可执行配置测试",
         requirement: FEEDRELAY_REQUIREMENT,
         executionMode: V03C_EXECUTION_MODE,
-        budgets: { ...V02C_LIMIT_DEFAULTS },
+        budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
       };
       const preview = await fx.taskService.preview(reqPayload);
       const created = await fx.taskService.create(makeCreatePayload(preview, reqPayload), "v03c-p1-2-safe-configs-0001");
@@ -1414,7 +1414,7 @@ onMounted(() => {
     try {
       const baseReq = { projectId: fx.projectId, requirement: FEEDRELAY_REQUIREMENT, executionMode: V03C_EXECUTION_MODE };
       const tightLimits: V02CLimits = { ...V02C_LIMIT_DEFAULTS, maxRoleStarts: 1 };
-      const tightReq = { ...baseReq, title: "预算耗尽反例", budgets: tightLimits };
+      const tightReq = { ...baseReq, title: "预算耗尽反例", budgets: { ...tightLimits, acceptCountAndTimeLimits: true } };
       const tightPreview = await fx.taskService.preview(tightReq);
       const tightTask = await fx.taskService.create(makeCreatePayload(tightPreview, tightReq), "v03c-counter-budget-0005");
       await fx.taskService.waitForTask(tightTask.task.taskId);
@@ -1445,7 +1445,7 @@ onMounted(() => {
         title: "不支持的需求反例",
         requirement: "重构后端定时任务调度器并增加数据库迁移索引",
         executionMode: V03C_EXECUTION_MODE,
-        budgets: { ...V02C_LIMIT_DEFAULTS },
+        budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
       };
       const unsupportedPreview = await fx.taskService.preview(unsupportedReq);
       const unsupportedCreated = await fx.taskService.create(
@@ -1462,7 +1462,7 @@ onMounted(() => {
         title: "反例演练任务",
         requirement: FEEDRELAY_REQUIREMENT,
         executionMode: V03C_EXECUTION_MODE,
-        budgets: { ...V02C_LIMIT_DEFAULTS },
+        budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
       };
       const preview1 = await fx.taskService.preview(baseReq);
       await fx.projectService.update(fx.projectId, {
@@ -1612,6 +1612,7 @@ onMounted(() => {
         await page.locator("#task-execution-mode").selectOption(V03C_EXECUTION_MODE);
         await page.locator("#task-title").fill("FeedRelay 投递记录只看结果不确定筛选");
         await page.locator("#task-requirement").fill(FEEDRELAY_REQUIREMENT);
+        await page.locator("#budget-accept-count-time").check();
         await page.getByRole("button", { name: "检查项目、配置与预算" }).click();
         await page.locator(".preview-panel").waitFor({ timeout: 15_000 });
         await page.locator(".confirm-check input[type='checkbox']").check();

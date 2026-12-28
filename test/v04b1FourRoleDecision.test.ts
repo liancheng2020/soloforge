@@ -396,7 +396,7 @@ async function previewAndCreateViaHttp(params: {
     title: params.title,
     requirement: params.requirement,
     executionMode: params.executionMode,
-    budgets: { ...V02C_LIMIT_DEFAULTS },
+    budgets: { ...V02C_LIMIT_DEFAULTS, acceptCountAndTimeLimits: true },
   };
   const previewRes = await jsonRequest(`${params.baseUrl}/api/tasks/preview`, {
     method: "POST",
@@ -471,6 +471,7 @@ async function createFakeCliFixture(t: TestContext, params?: {
     independencePolicy: "independent_session" as const,
     ...(params?.maxRoleStarts !== undefined ? { limits: { maxRoleStarts: params.maxRoleStarts } } : {}),
     reviewerEnv,
+    budgetPolicy: { countAndTimeLimitsAccepted: true },
     external: {
       profiles: {
         designer: enable(profiles.designer),

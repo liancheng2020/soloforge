@@ -21,6 +21,7 @@ interface StageWindow {
   readonly availableMs: number;
   readonly allowWallTimeout?: boolean;
   readonly boundaryCountsAsTimeout?: boolean;
+  readonly confirmedNotStarted?: boolean;
 }
 
 export function createStageBudget({
@@ -63,6 +64,7 @@ export function createStageBudget({
       errorSummary: reason,
       resultSummary: reason,
       exitConfirmed: !unconfirmed,
+      confirmedNotStarted: !unconfirmed && params.confirmedNotStarted === true,
       artifactSealed: false,
       elapsedMs,
     });

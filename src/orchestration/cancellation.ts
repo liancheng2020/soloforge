@@ -336,6 +336,9 @@ export function cancelTask(
 
     // Either the current owner is between stages, or no workspace lease is held for this task.
     for (const attempt of runningAttempts) {
+      const confirmedNotStarted =
+        attempt.childPid === null &&
+        (attempt.cliLaunchCount === null || attempt.cliLaunchCount === 0);
       store.updateAttempt({
         attemptId: attempt.attemptId,
         status: "cancelled",
@@ -344,6 +347,15 @@ export function cancelTask(
         failureCode: "cancelled",
         errorSummary: reason,
         finishedAt: now,
+        ...(confirmedNotStarted ? { cliLaunchCount: 0 } : {}),
+        costUsd: null,
+      });
+      store.settleV02CUsage({
+        attemptId: attempt.attemptId,
+        elapsedMs: 0,
+        finishedAt: now,
+        ...(confirmedNotStarted ? { releaseReservation: true, cliLaunches: 0, modelApiRequests: 0 } : {}),
+        settledCostUsd: null,
       });
     }
     for (const node of store.listNodes(taskId)) {

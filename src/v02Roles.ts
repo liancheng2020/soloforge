@@ -9,6 +9,7 @@ import { resolveEffectiveBillingMode } from "./executionConfig.js";
 import { resolveParticipantCanonicalFamily } from "./crossModelIndependence.js";
 import { createExecutionAdapter } from "./runner.js";
 import { redactText } from "./redaction.js";
+import type { ExecutionAttemptRecord } from "./stateTypes.js";
 import type { SqliteStateStore } from "./stateStore.js";
 import { isRecord, isRoleParticipantSummary, type AgentRole, type IndependencePolicy, type RoleParticipantSummary } from "./types.js";
 import { collectV02RealRuntimeSecrets, runV02RealPreflightAndDisclosure, type V02RealRoleProfiles } from "./v02RealExecution.js";
@@ -24,7 +25,12 @@ export interface ExternalOptions {
 }
 
 export class RoleFailure extends Error {
-  constructor(readonly code: string, message: string, readonly unconfirmed = false) {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly unconfirmed = false,
+    readonly preLaunch = false,
+  ) {
     super(message);
   }
 }
@@ -90,21 +96,31 @@ export function parseReview(data: Record<string, unknown>) {
   return { verdict, results, summary: field(data["summary"]) } as const;
 }
 
-export function participantHistory(store: SqliteStateStore, taskId: string) {
+// undefined means no receipt was required. null means required evidence is missing or invalid.
+export function readAttemptParticipant(attempt: ExecutionAttemptRecord): RoleParticipantSummary | null | undefined {
+  const value = attempt.artifactRefs["participant"];
+  if (value == null) {
+    return attempt.status === "completed" && ["real_cli", "fake_cli"].includes(attempt.executionMode) ? null : undefined;
+  }
+  let record: unknown;
+  try { record = JSON.parse(value); } catch { return null; }
+  if (!isRoleParticipantSummary(record) || record.runId !== attempt.attemptId || record.role !== attempt.role ||
+      record.executionMode !== attempt.executionMode || record.adapterName !== attempt.executorKind ||
+      record.cliVersion !== attempt.cliVersion || record.usage.cliLaunchCount !== attempt.cliLaunchCount ||
+      record.usage.source !== attempt.usageSource || (record.billingMode ?? null) !== attempt.billingMode ||
+      record.model.requestedModel !== attempt.requestedModel || record.usage.totalTokens !== attempt.totalTokens ||
+      record.model.returnedModel !== attempt.returnedModel || record.model.verifiedUpstreamModel !== attempt.verifiedUpstreamModel ||
+      record.model.verificationStatus !== attempt.modelVerificationStatus ||
+      record.canonicalModelFamily !== resolveParticipantCanonicalFamily(record.model)) return null;
+  return record;
+}
+
+export function participantHistory(store: SqliteStateStore, taskId: string, diagnostic = false) {
   const records: RoleParticipantSummary[] = [];
   for (const attempt of store.listAttempts(taskId)) {
-    const value = attempt.artifactRefs["participant"];
-    if (!value) {
-      if (attempt.status === "completed" && ["real_cli", "fake_cli"].includes(attempt.executionMode)) throw new Error("Missing role telemetry.");
-      continue;
-    }
-    const record: unknown = JSON.parse(value);
-    if (!isRoleParticipantSummary(record) || record.runId !== attempt.attemptId || record.role !== attempt.role ||
-        record.model.requestedModel !== attempt.requestedModel || record.usage.totalTokens !== attempt.totalTokens ||
-        record.executionMode !== attempt.executionMode || record.adapterName !== attempt.executorKind ||
-        record.model.returnedModel !== attempt.returnedModel || record.model.verifiedUpstreamModel !== attempt.verifiedUpstreamModel ||
-        record.model.verificationStatus !== attempt.modelVerificationStatus) throw new Error("Inconsistent role telemetry.");
-    records.push(record);
+    const record = readAttemptParticipant(attempt);
+    if (record === null && !diagnostic) throw new Error("Missing or inconsistent role telemetry.");
+    if (record) records.push(record);
   }
   return records;
 }
@@ -138,9 +154,8 @@ export async function prepareRoles(options: ExternalOptions, independencePolicy:
     return [role, { toolKind: profile.tool.kind, executionMode: mode, requestedModel: profile.model.requestedModel, fingerprint }];
   }));
   async function execute(role: AgentRole, attemptId: string, store: SqliteStateStore,
-    budgetMs: number, payload: unknown, workspace?: string) {
+    beforeLaunch: () => number, payload: unknown, workspace?: string) {
     const base = profiles[role];
-    const profile = { ...base, policy: { ...base.policy, timeoutMs: Math.max(1, Math.min(base.policy.timeoutMs, budgetMs)) } };
     const config = await mkdtemp(path.join(tmpdir(), "soloforge-v02-role-"));
     let root = workspace;
     let uncertain = false;
@@ -152,9 +167,12 @@ export async function prepareRoles(options: ExternalOptions, independencePolicy:
         role === "developer" ? "" : "Read only. No shell or writes. Respond with one JSON object, no Markdown.",
         instructions[role], JSON.stringify(payload),
       ].join("\n");
-      if (signal.aborted) throw new RoleFailure("cancelled", "Cancelled before launch.");
+      if (signal.aborted) throw new RoleFailure("cancelled", "Cancelled before launch.", false, true);
+      const adapter = createExecutionAdapter(base.tool.kind);
+      const budgetMs = beforeLaunch();
+      const profile = { ...base, policy: { ...base.policy, timeoutMs: Math.max(1, Math.min(base.policy.timeoutMs, budgetMs)) } };
       uncertain = true;
-      const output = await createExecutionAdapter(profile.tool.kind).execute({
+      const output = await adapter.execute({
         runId: attemptId, workspaceDir: root, isolatedConfigDir: config, taskPrompt,
         allowedPaths: role === "developer" ? DELIVERY_FIXTURE_ALLOWED_PATHS : [],
         profile, explicitRealExecutionAuthorized: true, allowV02TesterRole: role === "tester",
@@ -187,7 +205,8 @@ export async function prepareRoles(options: ExternalOptions, independencePolicy:
         const code = output.outcome === "timed_out" ? "stage_timeout"
           : status === 401 ? "authentication_failed" : status === 429 ? "rate_limited"
           : output.outcome === "completed" ? "permission_denied" : output.outcome;
-        throw new RoleFailure(code, role + ": " + reason);
+        const confirmedNotStarted = proc.exitConfirmed && output.usage.cliLaunchCount === 0;
+        throw new RoleFailure(code, role + ": " + reason, false, confirmedNotStarted);
       }
       if (output.executionMode !== mode || !isRoleParticipantSummary(observed)) throw new RoleFailure("identity_mismatch", "Invalid execution source.");
       const identity = evaluateRoleModelIdentityPolicy({ role, profile, model, adapterSource: output.adapterName });

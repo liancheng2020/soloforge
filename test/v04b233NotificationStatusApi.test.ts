@@ -1282,6 +1282,97 @@ describe("V04-B2-3-3 Workbench Notification Status (Service & HTTP API)", () => 
     }
   });
 
+  it("quarantines a missing lease_owner at startup without losing local decisions or replaying sends", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-outbox-schema-"));
+    const db = path.join(tmp, "workbench.sqlite");
+    const evidenceDir = path.join(tmp, "evidence");
+    try {
+      const projectId = await setupProjectAndRoles(db, await createRepo(path.join(tmp, "repo")));
+      const seed = (key: string) => seedTaskInDb({
+        db, evidenceDir, projectId, key, title: "通知表缺列", scenario: "human_ambiguity",
+      });
+      const sending = await seed("schema-sending");
+      const store = new SqliteStateStore({ dbPath: db });
+      try {
+        const claim = claimNextDecisionNotification(store, { workerId: "schema-worker", leaseDurationMs: 100 });
+        assert.equal(claim.claimed?.taskId, sending);
+      } finally {
+        store.close();
+      }
+      const pending = await seed("schema-pending");
+      const raw = new DatabaseSync(db);
+      try {
+        raw.exec("ALTER TABLE decision_notifications DROP COLUMN lease_owner");
+      } finally {
+        raw.close();
+      }
+      const before = snapshotNotificationsTable(db);
+      const adapter = new LocalMockNotificationAdapter();
+      const errors: string[] = [];
+      const start = () => startWorkbenchServer({
+        dbPath: db, evidenceBaseDir: evidenceDir, port: 0, quiet: true,
+        webDistDir: path.join(REPO_ROOT, "web", "dist"),
+        notifications: { adapter, onError: (error) => errors.push(String(error)) },
+      });
+      const server = await start();
+      try {
+        assert.equal(server.notifications.isRunning, false);
+        assert.equal(server.notifications.hasPendingTimer, false);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0]!, /notification_schema_invalid/);
+        assert.ok(!errors[0]!.includes(db));
+        const cookie = await sessionCookie(server);
+        const fresh = await seed("schema-fresh");
+        for (const id of [sending, pending, fresh]) {
+          const route = `/api/tasks/${id}/review`;
+          const response = await jsonRequest(server.url + route, { headers: { Cookie: cookie } });
+          assert.equal(response.status, 200);
+          assert.equal(validWorkbenchResponse(route, "GET", response.json), true);
+          const review = record(record(response.json)["review"]);
+          const decision = (record(review["timeline"])["decisions"] as Record<string, unknown>[])[0]!;
+          assert.equal(record(decision["notification"])["reasonCode"], "notification_schema_invalid");
+          assert.match(String(record(decision["notification"])["reasonSummary"]), /已暂停通知/);
+          assert.equal(server.tasks.get(id).controls.canDecide, true);
+          await server.tasks.decide(id, String(decision["decisionId"]), { option: "url_only", autoResume: false });
+        }
+        await server.tasks.resume(pending, {});
+        await server.tasks.waitForIdle();
+        assert.equal(server.tasks.get(pending).status, "ready_for_delivery");
+        assert.equal((await server.notifications.worker.runOnce()).claimedCount, 0);
+      } finally {
+        await server.close();
+      }
+      const reopened = await start();
+      try {
+        assert.equal(reopened.notifications.isRunning, false);
+        assert.equal(reopened.tasks.get(pending).currentRequirementVersion, 2);
+        assert.equal(adapter.recordedRequests.length, 0);
+        assert.equal(snapshotNotificationsTable(db), before);
+      } finally {
+        await reopened.close();
+      }
+
+      // Only the fixture restores the column. Reopening must not infer the lost owner.
+      const repaired = new DatabaseSync(db);
+      try {
+        repaired.exec("ALTER TABLE decision_notifications ADD COLUMN lease_owner TEXT");
+      } finally {
+        repaired.close();
+      }
+      const healthy = await start();
+      try {
+        assert.equal(healthy.notifications.isRunning, true);
+        assert.equal(healthy.notificationStartupRecovery.isolatedCount, 1);
+        assert.equal(errors.length, 2);
+      } finally {
+        await healthy.close();
+      }
+      assert.equal(adapter.recordedRequests.length, 0);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("isolates broken notification table faults identically across service GET, HTTP GET /review, and HTTP POST /decisions, and validates missing-table independently", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "soloforge-v04b233-api-db-err-"));
     const brokenDb = path.join(tmp, "broken-table.sqlite");

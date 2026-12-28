@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  buildDecisionNotificationDeliveryRequest,
+  buildFeishuDecisionMessageText,
   claimNextDecisionNotification,
   FeishuNotificationConfigService,
   CompositeNotificationAdapter,
@@ -398,6 +400,16 @@ describe("V04-B3 Feishu adapter, Outbox/Worker integration, anti-rerouting, conc
         assert.equal(sentMsg.msgType, "text");
         assert.equal(sentMsg.authorizationHeaderPresent, true);
         assert.ok(sentMsg.text.includes('<at user_id="ou_e2e_target_0001">王工</at>'));
+        assert.equal(sentMsg.text.match(/（建议）/g)?.length, 1);
+        assert.match(sentMsg.text, /^A\. 以 URL 与当前内存为准（建议）$/m);
+        const request = buildDecisionNotificationDeliveryRequest(queued);
+        const options = request.payload.options.map((option) => ({
+          ...option, label: option.recommended ? "保持原样" : "替代方案（建议）",
+        }));
+        const alternate = buildFeishuDecisionMessageText({ ...request, payload: { ...request.payload, options } });
+        assert.match(alternate, /^A\. 保持原样（建议）$/m);
+        assert.doesNotMatch(alternate, /替代方案（建议）/);
+        assert.equal(after2.payloadJson, queued.payloadJson);
         assert.ok(sentMsg.text.includes("不提供远程审批"));
         assert.equal(sentMsg.text.includes(APP_ID), false);
         assert.equal(sentMsg.text.includes(APP_SECRET), false);

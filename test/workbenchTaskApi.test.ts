@@ -101,7 +101,7 @@ describe("V03-B1 task HTTP API, concurrency idempotency and restart recovery", (
         requirement: "实现不确定筛选并保留 URL 状态，清除后显示全部且不触发发送。",
         constraints: "不修改登记仓库。",
         executionMode: "offline_mock_fixture",
-        budgets: { maxStageMs: 120_000, maxTaskMs: 300_000, maxReworkRounds: 1, maxRoleStarts: 8, maxSafeRetries: 1 },
+        budgets: { maxStageMs: 120_000, maxTaskMs: 300_000, maxReworkRounds: 1, maxRoleStarts: 8, maxSafeRetries: 1, acceptCountAndTimeLimits: true },
       };
 
       const missingKey = await jsonRequest(`${server.url}/api/tasks`, { method: "POST", headers: headers(), body: JSON.stringify(request) });

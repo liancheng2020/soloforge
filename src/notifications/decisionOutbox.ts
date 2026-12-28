@@ -1935,6 +1935,15 @@ function runOutboxInvalidation(
   isolateOutboxWriteError: boolean,
   fn: (db: DatabaseSync) => InvalidateDecisionNotificationsResult,
 ): InvalidateDecisionNotificationsResult {
+  if (store.notificationSchemaInvalid) {
+    const reason = "通知表结构异常，已暂停通知处理。";
+    if (!isolateOutboxWriteError) throw new Error(reason);
+    return {
+      invalidatedCount: 0,
+      invalidatedNotificationIds: [],
+      isolatedFailure: { code: "notification_outbox_schema_invalid", reason },
+    };
+  }
   const wasInTransaction = store.isInTransaction();
   try {
     return store.runInTransactionWithConnection(fn);
@@ -2537,7 +2546,7 @@ export function claimNextDecisionNotification(
     const skippedIneligible: SkippedIneligibleNotificationRecord[] = [];
     const invalidatedNotificationIds: string[] = [];
 
-    if (!hasDecisionNotificationsTable(db)) {
+    if (store.notificationSchemaInvalid || !hasDecisionNotificationsTable(db)) {
       return {
         claimed: null,
         leaseOwner: null,
@@ -3376,7 +3385,7 @@ export function computeNextNotificationScheduleWakeMs(
 
   return store.withReadConnection((db) => {
     const nowMs = readTrustedNowMs(input.now);
-    if (!hasDecisionNotificationsTable(db)) {
+    if (store.notificationSchemaInvalid || !hasDecisionNotificationsTable(db)) {
       return { nowMs, nextWakeAtMs: null };
     }
     const statusSql = includeSendingLeases

@@ -58,6 +58,118 @@ const nodeLabels: Readonly<Record<string, string>> = {
   review: "Reviewer · 独立验收",
 };
 
+const USAGE_ROLE_LABELS: Readonly<Record<string, string>> = {
+  designer: "Designer",
+  tester: "Tester",
+  developer: "Developer",
+  reviewer: "Reviewer",
+  verifier: "程序验证器",
+};
+const VERIFICATION_STATUS_LABELS: Readonly<Record<string, string>> = {
+  verified: "已核验",
+  simulated_unverified: "模拟未核验",
+  legacy_unverified: "历史未核验",
+  unverified_gateway_echo: "网关回显未核验",
+  unverified_alias: "别名未核验",
+  unverified_missing_model: "缺少模型字段",
+  alias_mismatch: "模型不匹配",
+  not_applicable: "不适用",
+};
+const SETTLEMENT_STATUS_LABELS: Readonly<Record<string, string>> = {
+  reserved: "已预留",
+  settled: "已结算",
+  released: "已释放",
+};
+
+function usdText(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "未知";
+  const fixed = value.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  return `$${fixed} USD`;
+}
+
+function verificationStatusText(status: string | null | undefined): string {
+  if (status === null || status === undefined) return "未知";
+  return VERIFICATION_STATUS_LABELS[status] ?? status;
+}
+
+function settlementStatusText(status: string | null | undefined): string {
+  if (status === null || status === undefined) return "未知";
+  return SETTLEMENT_STATUS_LABELS[status] ?? status;
+}
+
+function usageRoleLabel(role: string | null | undefined): string {
+  if (role === null || role === undefined) return "未知角色";
+  return USAGE_ROLE_LABELS[role] ?? role;
+}
+
+function usageCliText(usage: TaskView["usage"]): string {
+  if (usage === null) return "未知";
+  if (usage.cliLaunches === undefined) return "0 次";
+  return usage.cliLaunches === null ? "未知" : `${String(usage.cliLaunches)} 次`;
+}
+
+function usageApiText(usage: TaskView["usage"]): string {
+  if (usage === null) return "未知";
+  if (usage.modelApiRequests !== null) return `${String(usage.modelApiRequests)} 次`;
+  if (usage.modelApiRequestsCompleteness === "partial" && usage.knownModelApiRequestsSubtotal !== null && usage.knownModelApiRequestsSubtotal !== undefined) {
+    return `部分已知小计 ${String(usage.knownModelApiRequestsSubtotal)} 次`;
+  }
+  return "未知";
+}
+
+function usageTokensText(usage: TaskView["usage"]): string {
+  const tokens = usage?.tokens;
+  if (tokens === undefined) return "未知（缺失值不记为零）";
+  if (tokens.completeness === "complete" && tokens.totalTokens !== null) {
+    const breakdown = tokens.inputTokens !== null && tokens.outputTokens !== null
+      ? `（输入 ${String(tokens.inputTokens)} / 输出 ${String(tokens.outputTokens)}${tokens.cacheReadTokens !== null ? ` / 缓存读 ${String(tokens.cacheReadTokens)}` : ""}）`
+      : "";
+    return `${String(tokens.totalTokens)} tokens${breakdown}`;
+  }
+  if (tokens.completeness === "partial" && tokens.knownTotalTokensSubtotal !== null) {
+    return `部分已知小计 ${String(tokens.knownTotalTokensSubtotal)} tokens（含 ${String(tokens.unknownAttemptCount)} 次未知，非完整总计）`;
+  }
+  return "未知（缺失值不记为零）";
+}
+
+function usageCostSummaryText(usage: TaskView["usage"]): string {
+  if (usage === null) return "未知（缺失值不记为零）";
+  if (usage.costCompleteness === "complete" && usage.costUsd !== null) {
+    const src = usage.costSources && usage.costSources.length > 0 ? usage.costSources.join("、") : usage.costBasis;
+    return `${usdText(usage.costUsd)}（来源：${src}）`;
+  }
+  if (usage.costCompleteness === "partial" && usage.knownCostSubtotalUsd !== null && usage.knownCostSubtotalUsd !== undefined) {
+    const unknownCount = usage.costUnknownAttemptCount ?? 1;
+    return `部分已知小计 ${usdText(usage.knownCostSubtotalUsd)}（含 ${String(unknownCount)} 次未知费用，不代表完整总费用）`;
+  }
+  return "未知（缺失值不记为零）";
+}
+
+function usageCostStripText(usage: TaskView["usage"]): string {
+  if (usage === null) return "未知";
+  if (usage.costCompleteness === "complete" && usage.costUsd !== null) return usdText(usage.costUsd);
+  if (usage.costCompleteness === "partial" && usage.knownCostSubtotalUsd !== null && usage.knownCostSubtotalUsd !== undefined) {
+    return `小计 ${usdText(usage.knownCostSubtotalUsd)}（部分）`;
+  }
+  return "未知";
+}
+
+function roleCostText(item: NonNullable<NonNullable<TaskView["usage"]>["byRole"]>[number]): string {
+  if (item.costCompleteness === "complete" && item.costUsd !== null) {
+    return `${usdText(item.costUsd)}${item.costSources.length > 0 ? `（${item.costSources.join(", ")}）` : ""}`;
+  }
+  if (item.costCompleteness === "partial" && item.knownCostSubtotalUsd !== null) {
+    return `小计 ${usdText(item.knownCostSubtotalUsd)}（仅部分已知）`;
+  }
+  return "未知";
+}
+
+function roleTokensText(item: NonNullable<NonNullable<TaskView["usage"]>["byRole"]>[number]): string {
+  if (item.tokensCompleteness === "complete" && item.totalTokens !== null) return `${String(item.totalTokens)} tokens`;
+  if (item.tokensCompleteness === "partial" && item.knownTotalTokensSubtotal !== null) return `小计 ${String(item.knownTotalTokensSubtotal)} tokens（部分）`;
+  return "未知";
+}
+
 const activeTab = ref<ReviewTabKey>("timeline");
 const review = ref<TaskReviewBundle | null>(null);
 const reviewLoading = ref(false);
@@ -726,10 +838,10 @@ onBeforeUnmount(() => {
         <strong>{{ effectiveTask.usage?.developerReworkRounds ?? 0 }} / {{ effectiveTask.binding?.budgets.limits.maxReworkRounds ?? effectiveTask.usage?.limits.maxReworkRounds ?? limits.maxReworkRounds }} 轮</strong>
         <small>不含首次开发</small>
       </div>
-      <div>
-        <span>模型 API / 费用</span>
-        <strong>{{ effectiveTask.usage?.modelApiRequests ?? "未知" }} 次 · unknown</strong>
-        <small>离线 Mock 不产生真实模型费用</small>
+      <div data-testid="summary-usage-card">
+        <span>CLI / API / 费用</span>
+        <strong>CLI {{ usageCliText(effectiveTask.usage) }} · API {{ usageApiText(effectiveTask.usage) }} · {{ usageCostStripText(effectiveTask.usage) }}</strong>
+        <small>{{ effectiveTask.usage?.costCompleteness === 'partial' ? '仅部分已知小计，缺失值不记为零' : effectiveTask.usage?.costCompleteness === 'complete' ? '已按可核验用量结算' : '离线 Mock 不产生真实模型费用，缺失值不记为零' }}</small>
       </div>
     </div>
 
@@ -920,19 +1032,72 @@ onBeforeUnmount(() => {
         <div v-else class="inline-banner error"><strong>无有效配置快照</strong><span>角色显示已阻断，不采信旧配置或运行器结果。</span></div>
       </section>
 
-      <section class="detail-section">
-        <h3>持久化额度账本</h3>
-        <dl class="facts usage-facts">
-          <dt>编排角色启动</dt><dd>{{ effectiveTask.usage?.roleStarts ?? 0 }} / {{ effectiveTask.usage?.limits.maxRoleStarts ?? effectiveTask.binding?.budgets.limits.maxRoleStarts ?? limits.maxRoleStarts }} 次（离线 Mock 角色）</dd>
+      <section class="detail-section" data-testid="usage-ledger-section">
+        <h3>持久化额度与成本台账</h3>
+        <dl class="facts usage-facts" data-testid="usage-task-summary">
+          <dt>编排角色启动</dt><dd>{{ effectiveTask.usage?.roleStarts ?? 0 }} / {{ effectiveTask.usage?.limits.maxRoleStarts ?? effectiveTask.binding?.budgets.limits.maxRoleStarts ?? limits.maxRoleStarts }} 次（剩余 {{ effectiveTask.usage?.remaining.roleStarts ?? (effectiveTask.binding?.budgets.limits.maxRoleStarts ?? limits.maxRoleStarts) }} 次）</dd>
           <dt>角色级启动上限</dt><dd>Designer {{ effectiveTask.usage?.roleStartsByRole.designer ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.designer ?? effectiveTask.binding?.budgets.roleMaxLaunches.designer ?? '—' }} · Tester {{ effectiveTask.usage?.roleStartsByRole.tester ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.tester ?? effectiveTask.binding?.budgets.roleMaxLaunches.tester ?? '—' }} · Developer {{ effectiveTask.usage?.roleStartsByRole.developer ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.developer ?? effectiveTask.binding?.budgets.roleMaxLaunches.developer ?? '—' }} · Reviewer {{ effectiveTask.usage?.roleStartsByRole.reviewer ?? 0 }}/{{ effectiveTask.usage?.roleLaunchLimits.reviewer ?? effectiveTask.binding?.budgets.roleMaxLaunches.reviewer ?? '—' }}</dd>
-          <dt>程序验证次数</dt><dd>{{ effectiveTask.usage?.programmaticVerifications ?? 0 }} 次（不计入角色启动）</dd>
-          <dt>只读安全重试</dt><dd>{{ effectiveTask.usage?.safeRetryAttempts ?? 0 }} / {{ effectiveTask.usage?.limits.maxSafeRetries ?? effectiveTask.binding?.budgets.limits.maxSafeRetries ?? limits.maxSafeRetries }} 次</dd>
-          <dt>开发返工轮次</dt><dd>{{ effectiveTask.usage?.developerReworkRounds ?? 0 }} / {{ effectiveTask.usage?.limits.maxReworkRounds ?? effectiveTask.binding?.budgets.limits.maxReworkRounds ?? limits.maxReworkRounds }} 轮</dd>
-          <dt>累计执行时间</dt><dd>{{ durationText(effectiveTask.usage?.elapsedExecutionMs ?? 0) }} / {{ durationText(effectiveTask.usage?.limits.maxTaskMs ?? effectiveTask.binding?.budgets.limits.maxTaskMs ?? limits.maxTaskMs) }}；人工等待不计入</dd>
-          <dt>真实 CLI / API</dt><dd>0 / 0（本任务为离线 Mock，未启动真实 CLI、未调用模型 API）</dd>
-          <dt>Token / 费用</dt><dd>unknown / unknown（不虚构用量、不将未知费用记为零）</dd>
+          <dt>CLI 启动 / API 请求</dt><dd data-testid="usage-cli-api-summary">CLI 启动：{{ usageCliText(effectiveTask.usage) }} ｜ 模型 API 请求：{{ usageApiText(effectiveTask.usage) }}（两者分开记账，不混计）</dd>
+          <dt>程序验证次数</dt><dd>{{ effectiveTask.usage?.programmaticVerifications ?? 0 }} 次（不计入角色启动或 API 请求）</dd>
+          <dt>只读安全重试</dt><dd>{{ effectiveTask.usage?.safeRetryAttempts ?? 0 }} / {{ effectiveTask.usage?.limits.maxSafeRetries ?? effectiveTask.binding?.budgets.limits.maxSafeRetries ?? limits.maxSafeRetries }} 次（剩余 {{ effectiveTask.usage?.remaining.safeRetries ?? (effectiveTask.binding?.budgets.limits.maxSafeRetries ?? limits.maxSafeRetries) }} 次）</dd>
+          <dt>开发返工轮次</dt><dd>{{ effectiveTask.usage?.developerReworkRounds ?? 0 }} / {{ effectiveTask.usage?.limits.maxReworkRounds ?? effectiveTask.binding?.budgets.limits.maxReworkRounds ?? limits.maxReworkRounds }} 轮（剩余 {{ effectiveTask.usage?.remaining.reworkRounds ?? (effectiveTask.binding?.budgets.limits.maxReworkRounds ?? limits.maxReworkRounds) }} 轮）</dd>
+          <dt>累计执行时间</dt><dd>{{ durationText(effectiveTask.usage?.elapsedExecutionMs ?? 0) }} / {{ durationText(effectiveTask.usage?.limits.maxTaskMs ?? effectiveTask.binding?.budgets.limits.maxTaskMs ?? limits.maxTaskMs) }}（剩余 {{ durationText(effectiveTask.usage?.remaining.taskExecutionMs ?? (effectiveTask.binding?.budgets.limits.maxTaskMs ?? limits.maxTaskMs)) }}；单阶段上限 {{ durationText(effectiveTask.usage?.limits.maxStageMs ?? effectiveTask.binding?.budgets.limits.maxStageMs ?? limits.maxStageMs) }}；人工等待不计入）</dd>
+          <dt>裁决等待有效期</dt><dd>{{ Math.round((effectiveTask.usage?.limits.decisionTtlMs ?? effectiveTask.binding?.budgets.limits.decisionTtlMs ?? limits.decisionTtlMs) / 3600000) }} 小时（等待期间不计执行耗时、不轮询模型，到期触发本地提示并使原审批失效）</dd>
+          <dt>Token 用量</dt><dd data-testid="usage-tokens-summary">{{ usageTokensText(effectiveTask.usage) }}</dd>
+          <dt>费用汇总与来源</dt>
+          <dd data-testid="usage-cost-summary">
+            <span>{{ usageCostSummaryText(effectiveTask.usage) }}</span>
+            <span v-if="effectiveTask.usage?.costCompleteness === 'partial'" class="usage-chip warn" data-testid="usage-partial-subtotal-badge">仅部分已知小计 · 非完整总费用</span>
+          </dd>
+          <dt>预算护栏与预留</dt>
+          <dd data-testid="usage-monetary-guardrail">
+            {{ effectiveTask.usage?.monetary?.enforcementMode === 'strict_monetary' ? '严格金额预算' : '次数与时间限额' }} · 硬性金额上限{{ effectiveTask.usage?.monetary?.hardCapEnforced ? '已强制' : '未强制（禁止严格金额预算无人值守）' }}
+            <template v-if="effectiveTask.usage?.monetary && effectiveTask.usage.monetary.maxBudgetUsd !== null">
+              ｜ 上限 {{ usdText(effectiveTask.usage.monetary.maxBudgetUsd) }} · 已预留 {{ usdText(effectiveTask.usage.monetary.reservedCostUsd) }} · 已结算 {{ effectiveTask.usage.monetary.settledKnownCostUsd !== null ? usdText(effectiveTask.usage.monetary.settledKnownCostUsd) : '未知' }} · 剩余 {{ effectiveTask.usage.monetary.hasUnverifiedMonetarySpend || effectiveTask.usage.monetary.remainingBudgetUsd === null ? '未知（存在不可核验费用，禁止继续派发）' : usdText(effectiveTask.usage.monetary.remainingBudgetUsd) }}
+            </template>
+          </dd>
           <dt>额度依据</dt><dd>{{ effectiveTask.usage?.costNote ?? '任务尚未生成额度摘要。' }}</dd>
         </dl>
+
+        <div v-if="effectiveTask.usage?.byRole && effectiveTask.usage.byRole.length > 0" class="usage-subblock" data-testid="usage-role-breakdown">
+          <h4>按角色用量与剩余额度明细</h4>
+          <div class="usage-role-grid">
+            <article v-for="item in effectiveTask.usage.byRole" :key="item.role" class="usage-role-card" :data-testid="`usage-role-card-${item.role}`">
+              <div class="usage-role-head">
+                <strong>{{ usageRoleLabel(item.role) }}</strong>
+                <span class="usage-chip">{{ item.role === 'verifier' ? `验证 ${effectiveTask.usage?.programmaticVerifications ?? 0} 次` : `启动 ${item.roleStarts}${item.launchLimit !== null ? `/${item.launchLimit}` : ''}` }}</span>
+              </div>
+              <dl>
+                <dt v-if="item.role !== 'verifier'">剩余启动</dt><dd v-if="item.role !== 'verifier'">{{ item.remainingLaunches !== null ? `${item.remainingLaunches} 次` : '受任务总额度约束' }}</dd>
+                <dt>CLI / API</dt><dd>{{ item.cliLaunches === null ? '未知' : `${item.cliLaunches} 次` }} / {{ item.modelApiRequests !== null ? `${item.modelApiRequests} 次` : (item.modelApiRequestsCompleteness === 'partial' && item.knownModelApiRequestsSubtotal !== null ? `小计 ${item.knownModelApiRequestsSubtotal} 次` : '未知') }}</dd>
+                <dt>执行耗时</dt><dd>{{ durationText(item.elapsedExecutionMs) }}</dd>
+                <dt>请求模型</dt><dd>{{ item.requestedModels.length > 0 ? item.requestedModels.join('、') : '不适用 / 未知' }}</dd>
+                <dt>核验状态</dt><dd>{{ item.modelVerificationStatuses.length > 0 ? item.modelVerificationStatuses.map(verificationStatusText).join('、') : '未知' }}</dd>
+                <dt>Token</dt><dd>{{ roleTokensText(item) }}</dd>
+                <dt>费用</dt><dd>{{ roleCostText(item) }}</dd>
+              </dl>
+            </article>
+          </div>
+        </div>
+
+        <div v-if="effectiveTask.usage?.entries && effectiveTask.usage.entries.length > 0" class="usage-subblock" data-testid="usage-attempt-ledger">
+          <h4>按尝试持久化台账记录（{{ effectiveTask.usage.entries.length }} 条）</h4>
+          <div class="usage-attempt-list">
+            <article v-for="entry in effectiveTask.usage.entries" :key="entry.quotaKey" class="usage-attempt-card" :data-testid="`usage-attempt-${entry.attemptId ?? entry.quotaKey}`">
+              <div class="usage-attempt-head">
+                <strong>{{ usageRoleLabel(entry.role) }} · {{ entry.category === 'programmatic_verify' ? '程序验证' : '角色派发' }}<span v-if="entry.logicalRound !== null"> · 第 {{ entry.logicalRound }} 轮</span></strong>
+                <span class="usage-chip" :class="entry.settlementStatus">{{ settlementStatusText(entry.settlementStatus) }}</span>
+              </div>
+              <div class="usage-attempt-meta">
+                <span>耗时：{{ durationText(entry.elapsedMs) }}</span>
+                <span>CLI：{{ entry.cliLaunches === null ? '未知' : entry.cliLaunches }} · API：{{ entry.modelApiRequests === null ? '未知' : entry.modelApiRequests }}</span>
+                <span>模型：<code>{{ entry.requestedModel ?? '—' }}</code>（{{ verificationStatusText(entry.modelVerificationStatus) }}）</span>
+                <span>Token：{{ entry.totalTokens === null ? '未知' : `${entry.totalTokens}` }}</span>
+                <span>费用：{{ entry.settledCostUsd !== null ? usdText(entry.settledCostUsd) : '未知' }}（来源：{{ entry.costSource ?? entry.usageSource ?? '未知' }}{{ entry.reservedCostUsd !== null ? ` · 预留上限 ${usdText(entry.reservedCostUsd)}` : '' }}）</span>
+              </div>
+            </article>
+          </div>
+        </div>
       </section>
 
       <section class="detail-section">
@@ -1024,6 +1189,24 @@ onBeforeUnmount(() => {
 .diagnostics{margin:0;padding-left:18px;color:#8e1c14;font-size:12px;display:grid;gap:4px}
 .diagnostics li{overflow-wrap:anywhere}
 .diagnostics li.historical_non_critical{color:#6d5017}
-@media(max-width:980px){.summary-strip,.role-detail-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:700px){.summary-strip,.role-detail-grid,.two-col{grid-template-columns:minmax(0,1fr)}.detail-head{flex-direction:column}.result-box dl,.usage-facts,.facts{grid-template-columns:minmax(90px,auto) minmax(0,1fr)}}
+.usage-subblock{display:grid;gap:8px;min-width:0;margin-top:4px}
+.usage-subblock h4{margin:0;font-size:12px;color:#3d4c63}
+.usage-role-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;min-width:0}
+.usage-role-card{border:1px solid var(--border);border-radius:8px;padding:10px;min-width:0;background:#fbfcfe}
+.usage-role-head{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:7px;font-size:12px;flex-wrap:wrap}
+.usage-role-card dl{display:grid;grid-template-columns:minmax(58px,auto) minmax(0,1fr);gap:4px 8px;margin:0;font-size:11px}
+.usage-role-card dt{color:var(--muted)}
+.usage-role-card dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.usage-attempt-list{display:grid;gap:7px;min-width:0}
+.usage-attempt-card{border:1px solid var(--border);border-radius:7px;padding:9px 10px;display:grid;gap:5px;min-width:0;background:#fff}
+.usage-attempt-head{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;flex-wrap:wrap}
+.usage-attempt-meta{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:11px;color:#405069;overflow-wrap:anywhere}
+.usage-attempt-meta span{min-width:0;overflow-wrap:anywhere}
+.usage-chip{font-size:10px;padding:2px 7px;border-radius:999px;background:#edf1f7;color:#42526b;font-weight:650;white-space:nowrap;display:inline-flex;align-items:center}
+.usage-chip.warn{background:#fff1d8;color:#7c4d0d;margin-left:6px;white-space:normal}
+.usage-chip.settled{background:#e8f6ee;color:#16794f}
+.usage-chip.reserved{background:#fff1d8;color:#7c4d0d}
+.usage-chip.released{background:#edf1f7;color:#42526b}
+@media(max-width:980px){.summary-strip,.role-detail-grid,.usage-role-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){.summary-strip,.role-detail-grid,.usage-role-grid,.two-col{grid-template-columns:minmax(0,1fr)}.detail-head{flex-direction:column}.result-box dl,.usage-facts,.facts{grid-template-columns:minmax(90px,auto) minmax(0,1fr)}}
 </style>

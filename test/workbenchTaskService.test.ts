@@ -10,6 +10,7 @@ import { RoleConfigService, type ProjectConfigurationContext } from "../src/role
 import { RoleConfigStore } from "../src/roleConfigStore.js";
 import type { ConnectionView, RoleConfig, RoleTemplateRecord } from "../src/roleConfigTypes.js";
 import { SqliteStateStore } from "../src/stateStore.js";
+import { budgetPolicyFromTaskPolicy } from "../src/v02cPolicies.js";
 import { V02COrchestrator } from "../src/v02cOrchestrator.js";
 import { computeDeliveryRecordsBaselineRef, V02B_DEFAULT_RAW_REQUIREMENT } from "../src/v02bFixture.js";
 import { buildV02CConfigSnapshot, runV02CFourRoleTask } from "../src/v02cRunner.js";
@@ -195,7 +196,7 @@ function baseRequest(projectId: string) {
     requirement: "在虚构投递记录列表增加只看结果不确定的筛选，刷新后保留筛选并保证清除后显示全部。",
     constraints: "只操作临时虚构副本，不修改登记仓库，不调用真实模型。",
     executionMode: "offline_mock_fixture",
-    budgets: { maxStageMs: 120_000, maxTaskMs: 300_000, maxReworkRounds: 1, maxRoleStarts: 8, maxSafeRetries: 1 },
+    budgets: { maxStageMs: 120_000, maxTaskMs: 300_000, maxReworkRounds: 1, maxRoleStarts: 8, maxSafeRetries: 1, acceptCountAndTimeLimits: true },
   };
 }
 
@@ -433,6 +434,7 @@ describe("V03-B1 Workbench task service, SQLite and real V02-C orchestration", (
         baselineRef: completedRecord.baselineRef,
         rawRequirement: V02B_DEFAULT_RAW_REQUIREMENT,
         configSnapshot: clone,
+        budgetPolicy: budgetPolicyFromTaskPolicy(orchestrator.getPolicy(taskId)),
         evidenceDir,
         limits: { maxStageMs: 120_000, maxTaskMs: 300_000, maxReworkRounds: 1, maxRoleStarts: 8, maxSafeRetries: 1, decisionTtlMs: 86_400_000 },
       });

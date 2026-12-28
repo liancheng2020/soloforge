@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import { decisionOptionDisplayLabel } from "../../shared/contracts/review.js";
 import type { FeishuTransportMode } from "../../shared/contracts/feishuNotification.js";
 import { redactText } from "../redaction.js";
 import { isRecord } from "../types.js";
@@ -198,7 +199,7 @@ export function buildFeishuDecisionMessageText(
   const optionLines = payload.options.map((opt, idx) => {
     const letter = String.fromCharCode(65 + Math.min(idx, 25));
     const recTag = opt.recommended ? "（建议）" : "";
-    const safeLabel = sanitize(opt.label, 120);
+    const safeLabel = sanitize(decisionOptionDisplayLabel(opt.label), 120);
     return `${letter}. ${safeLabel}${recTag}`;
   });
 

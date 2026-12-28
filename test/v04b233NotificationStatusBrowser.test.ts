@@ -110,6 +110,12 @@ function snapshotNotificationsRaw(dbPath: string): string {
 async function assertNoHorizontalOverflow(page: Page, contextLabel: string): Promise<void> {
   for (const width of [1440, 390] as const) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 980 });
+    const titles = await page.locator(".option-card .option-title").allTextContents();
+    const timeline = await page.locator(".decision-card .option-list li").allTextContents();
+    for (const options of [titles, timeline]) {
+      assert.ok(options.length > 1);
+      assert.equal(options.join("").match(/（建议）|推荐/g)?.length, 1, contextLabel);
+    }
     const metrics = await page.evaluate(() => {
       const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
       const box = document.querySelector('[data-testid="decision-notification-status"]');

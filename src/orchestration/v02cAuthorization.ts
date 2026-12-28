@@ -16,6 +16,7 @@ import { resolveTaskPathPolicy } from "../pathPolicy.js";
 import type { V02BMinimalFailureHandoff } from "../v02bVerifier.js";
 import { inspectV02CHardChecks, sortEvidenceByExecutionOrder } from "../v02cPolicies.js";
 import { isIndependencePolicy, isRecord, type IndependencePolicy } from "../types.js";
+import { auditUsageHistory } from "./v02cRecovery.js";
 import { readJsonRecordSync, evidenceDiskOk } from "./v02cEvidence.js";
 import type { V02COrchestrator } from "../v02cOrchestrator.js";
 import { isSupportedFrozenIntent } from "../scenarios/isolatedIntent.js";
@@ -98,7 +99,7 @@ export function persistedIndependenceFacts(
 }
 
 export function authorizeCurrentCandidate(
-  workflow: Pick<V02COrchestrator, "store" | "evidenceBaseDir" | "latestPlanArtifacts" | "resolveReworkHandoff">,
+  workflow: Pick<V02COrchestrator, "store" | "executorBudgetCapability" | "evidenceBaseDir" | "latestPlanArtifacts" | "resolveReworkHandoff">,
   taskId: string,
   candidateId: string,
 ): CandidateAuthorizationResult {
@@ -123,7 +124,8 @@ export function authorizeCurrentCandidate(
   if (task.status !== "ready_for_delivery") {
     return deny("task_cancelled", `Task is ${task.status}; only locally ready_for_delivery tasks can authorize a candidate.`);
   }
-  if (workflow.store.listAttempts(taskId).some((attempt) => attempt.status === "running" || hasUnconfirmedExit(attempt))) {
+  const attempts = workflow.store.listAttempts(taskId);
+  if (attempts.some((attempt) => attempt.status === "running" || hasUnconfirmedExit(attempt))) {
     return deny("exit_unconfirmed", "Cannot authorize a candidate while an execution outcome is unresolved.");
   }
   if (candidate === null || candidate.taskId !== taskId || candidate.requirementVersion !== task.currentRequirementVersion) {
@@ -131,6 +133,9 @@ export function authorizeCurrentCandidate(
   }
   if (candidate.status !== "verified") {
     return deny("candidate_not_authorized", `Candidate status is ${candidate.status}, expected verified.`);
+  }
+  if (!auditUsageHistory(workflow, task, attempts).valid) {
+    return deny("budget_ledger_mismatch", "Candidate usage no longer matches the committed attempts and reservations.");
   }
   const currentCandidates = workflow.store
     .listCandidates(taskId)

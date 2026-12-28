@@ -1,6 +1,6 @@
 import { parseIsolatedProjectConfig } from "../isolatedWorkspace.js";
 import { redactText } from "../redaction.js";
-import type { V02CDecisionRecord, V02CUsageLedgerEntry } from "../v02cTypes.js";
+import type { V02CDecisionRecord, V02CTaskPolicy, V02CUsageLedgerEntry } from "../v02cTypes.js";
 import { isPidAlive } from "../processExecutor.js";
 import {
   canTransitionNode,
@@ -17,9 +17,11 @@ import {
   type TaskRecord,
   type TaskStatus,
 } from "../stateTypes.js";
+import { InvalidUsageRowError } from "../stateStore.js";
+import { readAttemptParticipant } from "../v02Roles.js";
 import { AGENT_ROLES, isRecord } from "../types.js";
 import { createEvidenceValidationContext, validateRegisteredEvidence } from "../workbenchEvidenceValidator.js";
-import { parseStoredRoleLaunchLimits, V02C_LIMIT_CEILINGS } from "../v02cPolicies.js";
+import { lacksUsageExtension, matchesLegacyParticipantApi, matchesParticipantUsage, isV02COfflineFixture, isTrustedVerifiableCostSource, MAX_BUDGET_USD_CEILING, parseStoredRoleLaunchLimits, V02C_LIMIT_CEILINGS } from "../v02cPolicies.js";
 import { computeBufferSha256, computeRequirementDigest, hasUnconfirmedExit, matchesWorkbenchExecutionProfile, ownsWorkspaceLease, validLeaseTime } from "./taskPrimitives.js";
 import { checkEvidenceDiskIntegrity, readJsonRecordSync } from "./v02cEvidence.js";
 import type { V02COrchestrator } from "../v02cOrchestrator.js";
@@ -66,15 +68,27 @@ const LIMIT_KEYS = [
   "decisionTtlMs",
 ] as const;
 
+export function budgetPolicySnapshotMatches(raw: unknown, policy: V02CTaskPolicy): boolean {
+  if (!isRecord(raw)) return false;
+  return (
+    (raw["enforcementMode"] === undefined || raw["enforcementMode"] === policy.budgetMode) &&
+    (raw["maxBudgetUsd"] === undefined || raw["maxBudgetUsd"] === policy.maxBudgetUsd) &&
+    (raw["estimatedAttemptCostUsd"] === undefined || raw["estimatedAttemptCostUsd"] === policy.estimatedAttemptCostUsd) &&
+    (raw["hardCapEnforced"] === undefined || raw["hardCapEnforced"] === policy.hardCapEnforced) &&
+    (raw["countAndTimeLimitsAccepted"] === undefined || raw["countAndTimeLimitsAccepted"] === policy.countAndTimeLimitsAccepted)
+  );
+}
+
 function auditBudgetPolicyIntegrity(
-  workflow: Pick<V02COrchestrator, "store">,
+  workflow: Pick<V02COrchestrator, "store" | "executorBudgetCapability">,
   task: TaskRecord,
-): { readonly blockers: readonly string[]; readonly failureCodes: readonly string[] } {
+): { readonly blockers: readonly string[]; readonly failureCodes: readonly string[]; readonly policy: V02CTaskPolicy | null } {
   const policy = workflow.store.getV02CTaskPolicy(task.taskId);
   if (policy === null) {
     return {
-      blockers: ["Persisted task budget policy (v02c_task_policies) is missing; refusing resume until inspected."],
+      blockers: ["Persisted task budget policy (v02c_task_policies) is missing or malformed; refusing resume until inspected."],
       failureCodes: ["budget_policy_missing"],
+      policy: null,
     };
   }
   for (const key of LIMIT_KEYS) {
@@ -84,8 +98,32 @@ function auditBudgetPolicyIntegrity(
       return {
         blockers: [`Persisted budget policy limit ${key}=${String(value)} is out of allowed bounds (1..${String(ceiling)}).`],
         failureCodes: ["config_snapshot_mismatch"],
+        policy,
       };
     }
+  }
+  if (
+    policy.maxBudgetUsd !== null &&
+    (!Number.isFinite(policy.maxBudgetUsd) || policy.maxBudgetUsd <= 0 || policy.maxBudgetUsd > MAX_BUDGET_USD_CEILING)
+  ) {
+    return {
+      blockers: [`Persisted budget policy maxBudgetUsd=${String(policy.maxBudgetUsd)} is invalid.`],
+      failureCodes: ["config_snapshot_mismatch"],
+      policy,
+    };
+  }
+  if (
+    policy.estimatedAttemptCostUsd !== null &&
+    (!Number.isFinite(policy.estimatedAttemptCostUsd) ||
+      policy.estimatedAttemptCostUsd <= 0 ||
+      policy.estimatedAttemptCostUsd > MAX_BUDGET_USD_CEILING ||
+      (policy.maxBudgetUsd !== null && policy.estimatedAttemptCostUsd > policy.maxBudgetUsd))
+  ) {
+    return {
+      blockers: [`Persisted budget policy estimatedAttemptCostUsd=${String(policy.estimatedAttemptCostUsd)} is invalid.`],
+      failureCodes: ["config_snapshot_mismatch"],
+      policy,
+    };
   }
   const rawV02c = task.configSnapshot["v02c"];
   const roleLimits = isRecord(rawV02c) ? rawV02c["roleMaxLaunches"] : undefined;
@@ -97,7 +135,7 @@ function auditBudgetPolicyIntegrity(
   const bindingMismatch = boundLimits !== undefined && AGENT_ROLES.some(role =>
     bound?.[role] === undefined || (parsed !== null && parsed[role] !== bound[role]));
   if (!matchesWorkbenchExecutionProfile(workflow.store, task) || (roleLimits !== undefined && !parsed) || bindingMismatch) {
-    return { blockers: ["Invalid or conflicting persisted role launch limits."], failureCodes: ["config_snapshot_mismatch"] };
+    return { blockers: ["Invalid or conflicting persisted role launch limits."], failureCodes: ["config_snapshot_mismatch"], policy };
   }
   const rawLimits = isRecord(rawV02c) ? rawV02c["limits"] : undefined;
   if (isRecord(rawLimits)) {
@@ -106,11 +144,60 @@ function auditBudgetPolicyIntegrity(
         return {
           blockers: [`Persisted budget policy ${key} (${String(policy[key])}) conflicts with frozen configSnapshot limit (${String(rawLimits[key])}).`],
           failureCodes: ["config_snapshot_mismatch"],
+          policy,
         };
       }
     }
   }
-  return { blockers: [], failureCodes: [] };
+  const executorHardCapTrusted =
+    workflow.executorBudgetCapability.verified === true && workflow.executorBudgetCapability.hardCapEnforced === true;
+  if (policy.budgetMode === "strict_monetary") {
+    if (!policy.hardCapEnforced || !executorHardCapTrusted) {
+      return {
+        blockers: ["Persisted budget policy enables strict_monetary without trusted executor hard monetary cap enforcement; refusing resume."],
+        failureCodes: ["strict_monetary_budget_unsupported"],
+        policy,
+      };
+    }
+    if (policy.maxBudgetUsd === null || policy.estimatedAttemptCostUsd === null) {
+      return {
+        blockers: ["Persisted strict_monetary budget policy is missing maxBudgetUsd or estimatedAttemptCostUsd; refusing resume."],
+        failureCodes: ["config_snapshot_mismatch"],
+        policy,
+      };
+    }
+  } else if (!policy.hardCapEnforced && !policy.countAndTimeLimitsAccepted && policy.legacyPreV04CPolicy !== true &&
+      !isV02COfflineFixture(task.configSnapshot)) {
+    return {
+      blockers: ["Persisted non-legacy count_and_time budget policy lacks explicit user acceptance; refusing resume."],
+      failureCodes: ["count_and_time_acceptance_required"],
+      policy,
+    };
+  }
+  if (policy.hardCapEnforced && !executorHardCapTrusted) {
+    return {
+      blockers: ["Persisted budget policy claims hardCapEnforced=true without trusted executor capability; refusing resume."],
+      failureCodes: ["strict_monetary_budget_unsupported"],
+      policy,
+    };
+  }
+  const rawBudgetPolicy = isRecord(rawV02c) ? rawV02c["budgetPolicy"] : undefined;
+  if (rawBudgetPolicy !== undefined && !budgetPolicySnapshotMatches(rawBudgetPolicy, policy)) {
+    return {
+      blockers: ["Persisted V04-C budget policy conflicts with frozen configSnapshot.v02c.budgetPolicy."],
+      failureCodes: ["config_snapshot_mismatch"],
+      policy,
+    };
+  }
+  const rawBoundBudgetPolicy = isRecord(budgets) ? budgets["policy"] : undefined;
+  if (rawBoundBudgetPolicy !== undefined && !budgetPolicySnapshotMatches(rawBoundBudgetPolicy, policy)) {
+    return {
+      blockers: ["Persisted V04-C budget policy conflicts with frozen configSnapshot.v03b1.budgets.policy."],
+      failureCodes: ["config_snapshot_mismatch"],
+      policy,
+    };
+  }
+  return { blockers: [], failureCodes: [], policy };
 }
 
 const REQUIRED_EVIDENCE: Record<NodeType, readonly EvidenceType[]> = {
@@ -960,12 +1047,50 @@ export function findAuthorizedDecisionContinuation(
   return audit.continuationsByTarget.get(continuationTargetKey(node.nodeId, attemptNo)) ?? null;
 }
 
+export function auditUsageHistory(
+  workflow: Pick<V02COrchestrator, "store" | "executorBudgetCapability">,
+  task: TaskRecord,
+  attempts = workflow.store.listAttempts(task.taskId),
+) {
+  const { store } = workflow;
+  const budgetAudit = auditBudgetPolicyIntegrity(workflow, task);
+  const taskId = task.taskId;
+  const events = store.listEvents(taskId);
+  const starts = new Map(events.filter(e => e.processingResult === "applied" &&
+    (e.eventType === "attempt_started" || e.eventType === "safe_retry_scheduled")).map(e => [e.attemptId, e]));
+  const finished = new Map(events.filter(e => e.processingResult === "applied" &&
+    (e.eventType === "attempt_completed" || e.eventType === "attempt_failed")).map(e => [e.attemptId, e]));
+  const allNodes = store.listNodes(taskId);
+  const allDecisions = store.listV02CDecisions(taskId);
+  const resolvedAudit = auditResolvedDecisions({
+    store,
+    task,
+    allNodes,
+    attempts,
+    decisions: allDecisions,
+    events,
+    starts,
+    finished,
+  });
+  let ledgerMatches = false;
+  try {
+    ledgerMatches = usageMatchesAttempts(store.listV02CUsage(taskId), attempts, allNodes,
+      resolvedAudit.continuationsByTarget, starts, finished, budgetAudit.policy);
+  } catch (error) {
+    if (!(error instanceof InvalidUsageRowError)) throw error;
+  }
+  const valid = ledgerMatches && budgetAudit.blockers.length === 0;
+  return { events, starts, finished, allNodes, resolvedAudit, ledgerMatches, budgetAudit, valid };
+}
+
 function usageMatchesAttempts(
   usage: readonly V02CUsageLedgerEntry[],
   attempts: readonly ExecutionAttemptRecord[],
   allNodes: readonly ExecutionNodeRecord[],
   continuationsByTarget: ReadonlyMap<string, AuthorizedDecisionContinuation>,
+  starts: ReadonlyMap<string | null, OrchestrationEventRecord>,
   finished: ReadonlyMap<string | null, OrchestrationEventRecord>,
+  policy: V02CTaskPolicy | null,
 ): boolean {
   const charges = new Map(usage.map(row => [row.attemptId, row]));
   const nodeById = new Map(allNodes.map(n => [n.nodeId, n]));
@@ -973,7 +1098,9 @@ function usageMatchesAttempts(
   return usage.length === attempts.length && !attempts.some(attempt => {
     const row = charges.get(attempt.attemptId);
     const verifier = attempt.role === "verifier";
-    const elapsed = finished.get(attempt.attemptId)?.payload["elapsedMs"];
+    const startEvent = starts.get(attempt.attemptId);
+    const finishedEvent = finished.get(attempt.attemptId);
+    const elapsed = finishedEvent?.payload["elapsedMs"];
     const node = nodeById.get(attempt.nodeId);
     let expectedUnits = 1;
     // Only offline mock logical continuation waives a role_start unit.
@@ -985,7 +1112,121 @@ function usageMatchesAttempts(
         expectedUnits = 0;
       }
     }
-    return !row || row.quotaKey !== `attempt:${attempt.attemptId}` ||
+    if (!row || !startEvent || row.taskId !== attempt.taskId) return true;
+    const legacy = policy?.legacyPreV04CPolicy === true && startEvent.payload["reservedCostUsd"] === undefined &&
+      startEvent.payload["reservationDigest"] === undefined && finishedEvent?.payload["settlementStatus"] === undefined &&
+      finishedEvent?.payload["settlementDigest"] === undefined;
+    if (attempt.status === "running" && startEvent.payload["reservationDigest"] !== undefined &&
+        startEvent.payload["reservationDigest"] !== computeBufferSha256(JSON.stringify(row))) return true;
+    if (legacy) {
+      // Pre-V04-C always persisted this field, including unknown requests for real CLI runs.
+      const expectedApi = attempt.executionMode === "real_cli" ? null : 0;
+      if (!lacksUsageExtension(row) || startEvent.payload["modelApiRequests"] !== expectedApi || row.modelApiRequests !== expectedApi ||
+          startEvent.payload["executionMode"] !== attempt.executionMode) return true;
+    }
+    if (attempt.status !== "running") {
+      if (startEvent.payload["reservationDigest"] !== undefined &&
+          finishedEvent?.payload["settlementDigest"] !== computeBufferSha256(JSON.stringify(row))) return true;
+      if (attempt.executionMode === "real_cli" || attempt.executionMode === "fake_cli") {
+        const participant = readAttemptParticipant(attempt);
+        const matches = legacy ? matchesLegacyParticipantApi : matchesParticipantUsage;
+        if (participant === null || (participant && !matches(row, participant))) return true;
+      }
+    }
+    const validAmounts =
+      (row.reservedCostUsd === null || (Number.isFinite(row.reservedCostUsd) && row.reservedCostUsd >= 0)) &&
+      (row.settledCostUsd === null || (Number.isFinite(row.settledCostUsd) && row.settledCostUsd >= 0));
+    if (!validAmounts) return true;
+    if (row.unknownCost !== (row.settledCostUsd === null)) return true;
+
+    // Frozen reservation checks against start event & policy.
+    if (startEvent?.payload["reservedCostUsd"] !== undefined && row.reservedCostUsd !== startEvent.payload["reservedCostUsd"]) {
+      return true;
+    }
+    if ((verifier || expectedUnits === 0) && row.reservedCostUsd !== null) {
+      return true;
+    }
+    if (policy !== null && policy.budgetMode === "strict_monetary" && !verifier && expectedUnits > 0) {
+      if (row.reservedCostUsd === null || row.reservedCostUsd <= 0) return true;
+    }
+
+    // Finished event settlement audit reconciliation.
+    if (finishedEvent !== undefined) {
+      if (finishedEvent.payload["settledCostUsd"] !== undefined && row.settledCostUsd !== finishedEvent.payload["settledCostUsd"]) {
+        return true;
+      }
+      if (finishedEvent.payload["costSource"] !== undefined && row.costSource !== finishedEvent.payload["costSource"]) {
+        return true;
+      }
+      if (finishedEvent.payload["settlementStatus"] !== undefined && row.settlementStatus !== finishedEvent.payload["settlementStatus"]) {
+        return true;
+      }
+      if (finishedEvent.payload["unknownCost"] !== undefined && row.unknownCost !== finishedEvent.payload["unknownCost"]) {
+        return true;
+      }
+      if (finishedEvent.payload["cliLaunches"] !== undefined && row.cliLaunches !== finishedEvent.payload["cliLaunches"]) {
+        return true;
+      }
+    }
+
+    // Settlement status & release state invariants.
+    let validSettlement = false;
+    if (attempt.status === "running") {
+      validSettlement =
+        row.finishedAt === null &&
+        row.settlementStatus === "reserved" &&
+        row.settledCostUsd === null &&
+        row.unknownCost === true;
+    } else if (attempt.status === "unconfirmed_exit" || attempt.exitConfirmed === false) {
+      validSettlement =
+        row.settlementStatus === "reserved" &&
+        row.settledCostUsd === null &&
+        row.unknownCost === true;
+    } else if (row.settlementStatus === "released") {
+      validSettlement =
+        (attempt.status === "cancelled" ||
+          ((attempt.status === "timed_out" || attempt.status === "failed") &&
+            finishedEvent?.payload["confirmedNotStarted"] === true)) &&
+        row.modelApiRequests === 0 &&
+        attempt.exitConfirmed === true &&
+        attempt.artifactSealed === false &&
+        attempt.childPid === null &&
+        row.finishedAt !== null &&
+        row.settledCostUsd === null &&
+        row.unknownCost === true &&
+        row.cliLaunches === 0 &&
+        (attempt.cliLaunchCount === null || attempt.cliLaunchCount === 0) &&
+        (finishedEvent === undefined || finishedEvent.payload["releaseReservation"] === true);
+    } else if (row.settlementStatus === "settled") {
+      validSettlement =
+        row.finishedAt !== null &&
+        attempt.exitConfirmed === true &&
+        (row.settledCostUsd !== null
+          ? !row.unknownCost && isTrustedVerifiableCostSource(row.costSource)
+          : row.unknownCost && row.reservedCostUsd === null);
+    } else if (row.settlementStatus === "reserved") {
+      validSettlement =
+        row.finishedAt !== null &&
+        row.reservedCostUsd !== null &&
+        row.settledCostUsd === null &&
+        row.unknownCost === true;
+    }
+    if (!validSettlement) return true;
+
+    // Attempt record telemetry reconciliation.
+    const attemptMismatch =
+      (attempt.costUsd ?? null) !== (row.settledCostUsd ?? null) ||
+      attempt.totalTokens !== row.totalTokens ||
+      (attempt.cliLaunchCount !== null && row.cliLaunches !== null && attempt.cliLaunchCount !== row.cliLaunches) ||
+      (attempt.requestedModel !== null && row.requestedModel !== null && attempt.requestedModel !== row.requestedModel) ||
+      (attempt.returnedModel !== null && row.returnedModel !== null && attempt.returnedModel !== row.returnedModel) ||
+      (attempt.verifiedUpstreamModel !== null && row.verifiedUpstreamModel !== null && attempt.verifiedUpstreamModel !== row.verifiedUpstreamModel) ||
+      (attempt.modelVerificationStatus !== null && row.modelVerificationStatus !== null && attempt.modelVerificationStatus !== row.modelVerificationStatus) ||
+      (attempt.usageSource !== null && row.usageSource !== null && attempt.usageSource !== row.usageSource) ||
+      (attempt.billingMode !== null && row.billingMode !== null && attempt.billingMode !== row.billingMode);
+    if (attempt.status !== "running" && !legacy && attemptMismatch) return true;
+
+    return row.quotaKey !== `attempt:${attempt.attemptId}` ||
       row.nodeId !== attempt.nodeId || row.role !== attempt.role || row.logicalRound !== attempt.round ||
       row.units !== expectedUnits || row.category !== (verifier ? "programmatic_verify" : "role_start") ||
       row.safeRetry !== (verifier && attempt.attemptNo > 1) || row.startedAt !== attempt.startedAt ||
@@ -1118,24 +1359,8 @@ export function inspectWorkflowRecovery(
     .map((att) => att.attemptId);
   const runningAttemptRecords = attempts.filter((att) => att.status === "running");
   const runningAttempts = runningAttemptRecords.map((att) => att.attemptId);
-  const budgetAudit = auditBudgetPolicyIntegrity(workflow, task);
-  const events = workflow.store.listEvents(taskId);
-  const starts = new Map(events.filter(e => e.processingResult === "applied" &&
-    (e.eventType === "attempt_started" || e.eventType === "safe_retry_scheduled")).map(e => [e.attemptId, e]));
-  const finished = new Map(events.filter(e => e.processingResult === "applied" &&
-    (e.eventType === "attempt_completed" || e.eventType === "attempt_failed")).map(e => [e.attemptId, e]));
-  const allNodes = workflow.store.listNodes(taskId);
-  const allDecisions = workflow.store.listV02CDecisions(taskId);
-  const resolvedAudit = auditResolvedDecisions({
-    store: workflow.store,
-    task,
-    allNodes,
-    attempts,
-    decisions: allDecisions,
-    events,
-    starts,
-    finished,
-  });
+  const { events, starts, finished, allNodes, resolvedAudit, ledgerMatches, budgetAudit } =
+    auditUsageHistory(workflow, task, attempts);
   if (!resolvedAudit.ok) {
     blockers.push(...resolvedAudit.blockers);
     failureCodes.push("decision_state_invalid");
@@ -1150,9 +1375,8 @@ export function inspectWorkflowRecovery(
       failureCodes.push("decision_state_invalid");
     }
   }
-  const usage = workflow.store.listV02CUsage(taskId);
-  if (!usageMatchesAttempts(usage, attempts, allNodes, resolvedAudit.continuationsByTarget, finished)) {
-    blockers.push("Usage ledger disagrees with persisted attempts or their completion events.");
+  if (!ledgerMatches) {
+    blockers.push("Usage ledger disagrees with persisted attempts, frozen reservations, cost sources, release states, or completion events.");
     failureCodes.push("budget_ledger_mismatch");
   }
 

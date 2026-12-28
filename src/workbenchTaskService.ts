@@ -13,8 +13,28 @@ import { buildV02CConfigSnapshot, resumeV02CFourRoleTask, runV02CFourRoleTask } 
 import { ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
 import { MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote, V02COrchestrator } from "./v02cOrchestrator.js";
 import { matchesWorkbenchExecutionProfile } from "./taskOrchestrator.js";
-import { resolveV02CLimits } from "./v02cPolicies.js";
-import { V02C_LIMIT_DEFAULTS, V02C_SCENARIOS, type V02CDecisionRecord, type V02CLimits, type V02CRunTestHooks, type V02CScenario, type V02CTaskPolicy, type V02CUsageSummary } from "./v02cTypes.js";
+import {
+  buildBudgetGuardrailSummary,
+  MAX_BUDGET_USD_CEILING,
+  resolveV02CBudgetPolicy,
+  resolveV02CLimits,
+  roundUsd,
+} from "./v02cPolicies.js";
+import {
+  BUDGET_ENFORCEMENT_MODES,
+  V02C_LIMIT_DEFAULTS,
+  V02C_SCENARIOS,
+  type BudgetEnforcementMode,
+  type BudgetGuardrailSummary,
+  type BudgetPolicyConfig,
+  type V02CBudgetPolicyInput,
+  type V02CDecisionRecord,
+  type V02CLimits,
+  type V02CRunTestHooks,
+  type V02CScenario,
+  type V02CTaskPolicy,
+  type V02CUsageSummary,
+} from "./v02cTypes.js";
 import { isPidAlive } from "./processExecutor.js";
 import {
   computeDeliveryRecordsBaselineRef,
@@ -125,6 +145,8 @@ export interface WorkbenchTaskServiceOptions {
   readonly evidenceBaseDir: string;
   readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
   readonly feishuDispatchPolicy?: import("./notifications/types.js").FeishuNotificationDispatchPolicy;
+  /** Optional controllable clock (defaults to Date.now) used for decision deadlines & orchestration. */
+  readonly now?: () => number;
   readonly testHooks?: V02CRunTestHooks & {
     readonly afterSnapshotInserted?: () => void;
   };
@@ -146,6 +168,7 @@ interface TaskRequestInput {
   readonly expectedRepositoryIdentity?: RepositoryIdentity;
   readonly overrides: Readonly<Partial<Record<AgentRole, Readonly<Record<string, unknown>>>>>;
   readonly budgets: V02CLimits;
+  readonly budgetPolicy?: V02CBudgetPolicyInput;
   readonly executionMode: WorkbenchTaskExecutionMode;
   readonly expectedPreviewDigest?: string;
 }
@@ -195,6 +218,8 @@ interface Evaluation {
   readonly input: TaskRequestInput;
   readonly project: ProjectBindingView;
   readonly resolution: RoleConfigurationResolution;
+  readonly budgetGuardrail: BudgetGuardrailSummary;
+  readonly budgetPolicy: BudgetPolicyConfig;
   readonly previewDigest: string;
   readonly canCreate: boolean;
   readonly blockers: readonly string[];
@@ -228,6 +253,7 @@ export interface StoredTaskBinding {
   readonly budgets: {
     readonly limits: V02CLimits;
     readonly roleMaxLaunches: Readonly<Record<AgentRole, number>>;
+    readonly policy?: BudgetPolicyConfig;
   };
   readonly idempotency: {
     readonly keyHash: string;
@@ -552,10 +578,20 @@ function sameIdentity(left: RepositoryIdentity, right: RepositoryIdentity): bool
     sameIdentityEntry(left.commonDir, right.commonDir);
 }
 
-function cleanBudgets(value: unknown): V02CLimits {
-  if (value === undefined || value === null) return { ...DEFAULT_BUDGETS };
+const OPTIONAL_BUDGET_POLICY_KEYS = new Set<string>([
+  "enforcementMode",
+  "maxBudgetUsd",
+  "estimatedAttemptCostUsd",
+  "acceptCountAndTimeLimits",
+]);
+
+function cleanBudgets(value: unknown): {
+  readonly limits: V02CLimits;
+  readonly budgetPolicy?: V02CBudgetPolicyInput;
+} {
+  if (value === undefined || value === null) return { limits: { ...DEFAULT_BUDGETS } };
   if (!isRecord(value)) throw new WorkbenchTaskError(400, "validation_error", "budgets 必须是对象。");
-  const allowed = new Set(Object.keys(DEFAULT_BUDGETS));
+  const allowed = new Set([...Object.keys(DEFAULT_BUDGETS), ...OPTIONAL_BUDGET_POLICY_KEYS]);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) throw new WorkbenchTaskError(400, "validation_error", `budgets 含未知字段：${key}。`);
   }
@@ -573,7 +609,66 @@ function cleanBudgets(value: unknown): V02CLimits {
   }
   const resolved = resolveV02CLimits(merged);
   if (!resolved.ok) throw new WorkbenchTaskError(400, "budget_invalid", resolved.reason);
-  return resolved.limits;
+
+  let hasPolicyFields = false;
+  let enforcementMode: BudgetEnforcementMode | undefined;
+  if (value["enforcementMode"] !== undefined) {
+    hasPolicyFields = true;
+    const rawMode = value["enforcementMode"];
+    if (typeof rawMode !== "string" || !(BUDGET_ENFORCEMENT_MODES as readonly string[]).includes(rawMode)) {
+      throw new WorkbenchTaskError(400, "budget_invalid", "budgets.enforcementMode 仅允许 count_and_time 或 strict_monetary。");
+    }
+    enforcementMode = rawMode as BudgetEnforcementMode;
+  }
+  let maxBudgetUsd: number | null | undefined;
+  if (value["maxBudgetUsd"] !== undefined) {
+    hasPolicyFields = true;
+    const rawMax = value["maxBudgetUsd"];
+    if (rawMax === null) {
+      maxBudgetUsd = null;
+    } else if (typeof rawMax !== "number" || !Number.isFinite(rawMax) || rawMax <= 0 || rawMax > MAX_BUDGET_USD_CEILING) {
+      throw new WorkbenchTaskError(400, "budget_invalid", `budgets.maxBudgetUsd 必须是大于 0 且不超过 ${String(MAX_BUDGET_USD_CEILING)} 的数字或 null。`);
+    } else {
+      maxBudgetUsd = roundUsd(rawMax);
+    }
+  }
+  let estimatedAttemptCostUsd: number | null | undefined;
+  if (value["estimatedAttemptCostUsd"] !== undefined) {
+    hasPolicyFields = true;
+    const rawEst = value["estimatedAttemptCostUsd"];
+    if (rawEst === null) {
+      estimatedAttemptCostUsd = null;
+    } else if (typeof rawEst !== "number" || !Number.isFinite(rawEst) || rawEst <= 0 || rawEst > MAX_BUDGET_USD_CEILING) {
+      throw new WorkbenchTaskError(400, "budget_invalid", `budgets.estimatedAttemptCostUsd 必须是大于 0 且不超过 ${String(MAX_BUDGET_USD_CEILING)} 的数字或 null。`);
+    } else {
+      estimatedAttemptCostUsd = roundUsd(rawEst);
+    }
+  }
+  if (maxBudgetUsd !== undefined && maxBudgetUsd !== null && estimatedAttemptCostUsd !== undefined && estimatedAttemptCostUsd !== null && estimatedAttemptCostUsd > maxBudgetUsd) {
+    throw new WorkbenchTaskError(400, "budget_invalid", "budgets.estimatedAttemptCostUsd 不能超过 budgets.maxBudgetUsd。");
+  }
+  let countAndTimeLimitsAccepted: boolean | undefined;
+  if (value["acceptCountAndTimeLimits"] !== undefined) {
+    hasPolicyFields = true;
+    const rawAccepted = value["acceptCountAndTimeLimits"];
+    if (typeof rawAccepted !== "boolean") {
+      throw new WorkbenchTaskError(400, "budget_invalid", "budgets.acceptCountAndTimeLimits 必须是布尔值。");
+    }
+    countAndTimeLimitsAccepted = rawAccepted;
+  }
+  return {
+    limits: resolved.limits,
+    ...(hasPolicyFields
+      ? {
+          budgetPolicy: {
+            ...(enforcementMode !== undefined ? { enforcementMode } : {}),
+            ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+            ...(estimatedAttemptCostUsd !== undefined ? { estimatedAttemptCostUsd } : {}),
+            ...(countAndTimeLimitsAccepted !== undefined ? { countAndTimeLimitsAccepted } : {}),
+          },
+        }
+      : {}),
+  };
 }
 
 function cleanOverrides(value: unknown): Readonly<Partial<Record<AgentRole, Readonly<Record<string, unknown>>>>> {
@@ -635,6 +730,7 @@ function cleanTaskInput(raw: unknown, requireExpectations: boolean): TaskRequest
       throw new WorkbenchTaskError(400, "preview_required", "启动任务前必须提交当前项目版本、基线、仓库身份及服务端预览摘要。");
     }
   }
+  const cleanedBudgets = cleanBudgets(raw["budgets"]);
   return {
     projectId,
     title,
@@ -644,7 +740,8 @@ function cleanTaskInput(raw: unknown, requireExpectations: boolean): TaskRequest
     ...(projectHeadSha !== undefined ? { expectedProjectHeadSha: projectHeadSha } : {}),
     ...(repositoryIdentity !== undefined ? { expectedRepositoryIdentity: repositoryIdentity } : {}),
     overrides: cleanOverrides(raw["overrides"]),
-    budgets: cleanBudgets(raw["budgets"]),
+    budgets: cleanedBudgets.limits,
+    ...(cleanedBudgets.budgetPolicy !== undefined ? { budgetPolicy: cleanedBudgets.budgetPolicy } : {}),
     executionMode,
     ...(expectedPreviewDigest !== undefined ? { expectedPreviewDigest } : {}),
   };
@@ -677,7 +774,13 @@ function projectBindingFrom(project: ProjectRecord, inspected: RepositoryInspect
   };
 }
 
-function taskPreviewDigest(input: TaskRequestInput, project: ProjectBindingView, resolution: RoleConfigurationResolution, limits: V02CLimits): string {
+function taskPreviewDigest(
+  input: TaskRequestInput,
+  project: ProjectBindingView,
+  resolution: RoleConfigurationResolution,
+  limits: V02CLimits,
+  resolvedBudgetPolicy: BudgetPolicyConfig,
+): string {
   return sha256(canonicalJson({
     schemaVersion: V03B1_PREVIEW_SCHEMA,
     project,
@@ -685,6 +788,7 @@ function taskPreviewDigest(input: TaskRequestInput, project: ProjectBindingView,
     configurationPreviewDigest: resolution.previewDigest,
     independencePolicy: resolution.independencePolicy,
     budgets: limits,
+    budgetPolicy: resolvedBudgetPolicy,
     executionMode: input.executionMode,
   }));
 }
@@ -693,7 +797,59 @@ function taskRequestDigest(input: TaskRequestInput): string {
   return sha256(canonicalJson({ schemaVersion: V03B1_TASK_SCHEMA, request: input }));
 }
 
-function budgetProjection(limits: V02CLimits, resolution: RoleConfigurationResolution, mode: WorkbenchTaskExecutionMode) {
+function evaluateBudgetPolicyForWorkbench(
+  input: TaskRequestInput,
+  resolution: RoleConfigurationResolution,
+): {
+  readonly guardrail: BudgetGuardrailSummary;
+  readonly resolvedPolicy: BudgetPolicyConfig;
+  readonly blocker: string | null;
+} {
+  // Codex CLI / Claude Code CLI and offline workbench runs do not enforce a trusted provider hard monetary cap.
+  const roleKinds = ROLE_KEYS.map((role) => resolution.roles[role].config.toolKind);
+  const executorCapability = {
+    hardCapEnforced: false,
+    verified: false,
+    source: "workbench_role_adapters",
+    executorKind: [...new Set(roleKinds)].join(","),
+    note: "Workbench role adapters cannot enforce a verified provider hard monetary cap.",
+  } as const;
+  const enforcementMode: BudgetEnforcementMode = input.budgetPolicy?.enforcementMode ?? "count_and_time";
+  const maxBudgetUsd = input.budgetPolicy?.maxBudgetUsd ?? null;
+  const estimatedAttemptCostUsd = input.budgetPolicy?.estimatedAttemptCostUsd ?? null;
+  // Missing or declined explicit acceptance MUST NOT be recorded as accepted.
+  const countAndTimeLimitsAccepted = input.budgetPolicy?.countAndTimeLimitsAccepted === true;
+  const hardCapEnforced = executorCapability.verified && executorCapability.hardCapEnforced;
+  const resolvedPolicy: BudgetPolicyConfig = {
+    enforcementMode,
+    maxBudgetUsd,
+    estimatedAttemptCostUsd,
+    hardCapEnforced,
+    countAndTimeLimitsAccepted,
+  };
+  const guardrail = buildBudgetGuardrailSummary(resolvedPolicy);
+  const checked = resolveV02CBudgetPolicy(
+    {
+      enforcementMode,
+      maxBudgetUsd,
+      estimatedAttemptCostUsd,
+      countAndTimeLimitsAccepted,
+    },
+    executorCapability,
+  );
+  return {
+    guardrail,
+    resolvedPolicy,
+    blocker: checked.ok ? null : `${checked.failureCode}: ${checked.reason}`,
+  };
+}
+
+function budgetProjection(
+  limits: V02CLimits,
+  resolution: RoleConfigurationResolution,
+  mode: WorkbenchTaskExecutionMode,
+  guardrail: BudgetGuardrailSummary,
+) {
   const label = mode === V03C_EXECUTION_MODE ? "隔离项目演练使用离线角色替身，" : "离线 Mock ";
   return {
     limits,
@@ -703,6 +859,7 @@ function budgetProjection(limits: V02CLimits, resolution: RoleConfigurationResol
       tester: resolution.roles.tester.config.maxLaunches,
       reviewer: resolution.roles.reviewer.config.maxLaunches,
     } satisfies Readonly<Record<AgentRole, number>>,
+    guardrail,
     accounting: {
       cliLaunches: { value: 0, source: mode, note: `${label}不启动真实 Codex/Claude CLI。` },
       modelApiRequests: { value: 0, source: mode, note: `${label}不调用模型或付费 API。` },
@@ -925,6 +1082,37 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
       ...(typeof item["verificationMethod"] === "string" ? { verificationMethod: item["verificationMethod"] } : {}),
     });
   }
+  const rawBudgetPolicy = budgets["policy"];
+  let parsedBudgetPolicy: BudgetPolicyConfig | undefined;
+  if (rawBudgetPolicy !== undefined) {
+    if (!isRecord(rawBudgetPolicy)) return null;
+    const enforcementMode = rawBudgetPolicy["enforcementMode"];
+    const maxBudgetUsd = rawBudgetPolicy["maxBudgetUsd"];
+    const estimatedAttemptCostUsd = rawBudgetPolicy["estimatedAttemptCostUsd"];
+    const hardCapEnforced = rawBudgetPolicy["hardCapEnforced"];
+    const countAndTimeLimitsAccepted = rawBudgetPolicy["countAndTimeLimitsAccepted"];
+    if (
+      (enforcementMode !== "count_and_time" && enforcementMode !== "strict_monetary") ||
+      (maxBudgetUsd !== null && (typeof maxBudgetUsd !== "number" || !Number.isFinite(maxBudgetUsd) || maxBudgetUsd <= 0)) ||
+      (estimatedAttemptCostUsd !== null && (typeof estimatedAttemptCostUsd !== "number" || !Number.isFinite(estimatedAttemptCostUsd) || estimatedAttemptCostUsd <= 0)) ||
+      typeof hardCapEnforced !== "boolean" ||
+      typeof countAndTimeLimitsAccepted !== "boolean"
+    ) return null;
+    if (
+      policy.budgetMode !== enforcementMode ||
+      policy.maxBudgetUsd !== maxBudgetUsd ||
+      policy.estimatedAttemptCostUsd !== estimatedAttemptCostUsd ||
+      policy.hardCapEnforced !== hardCapEnforced ||
+      policy.countAndTimeLimitsAccepted !== countAndTimeLimitsAccepted
+    ) return null;
+    parsedBudgetPolicy = {
+      enforcementMode,
+      maxBudgetUsd,
+      estimatedAttemptCostUsd,
+      hardCapEnforced,
+      countAndTimeLimitsAccepted,
+    };
+  }
   const binding: StoredTaskBinding = {
     schemaVersion: V03B1_TASK_SCHEMA,
     taskId: task.taskId,
@@ -949,6 +1137,7 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
     budgets: {
       limits,
       roleMaxLaunches: { designer, developer, tester, reviewer },
+      ...(parsedBudgetPolicy !== undefined ? { policy: parsedBudgetPolicy } : {}),
     },
     idempotency: { keyHash: idempotency["keyHash"], requestDigest: idempotency["requestDigest"] },
     authorization: isIsolated
@@ -1075,6 +1264,7 @@ export class WorkbenchTaskService {
   private readonly evidenceBaseDir: string;
   private readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
   private readonly feishuDispatchPolicy: WorkbenchTaskServiceOptions["feishuDispatchPolicy"];
+  private readonly now: () => number;
   private readonly testHooks: WorkbenchTaskServiceOptions["testHooks"];
   private readonly inFlight = new Map<string, InFlightTaskEntry>();
   private startupReconciliation: StartupReconciliationReport | null = null;
@@ -1087,7 +1277,12 @@ export class WorkbenchTaskService {
     this.evidenceBaseDir = path.resolve(options.evidenceBaseDir);
     this.inspectProject = options.inspectProject;
     this.feishuDispatchPolicy = options.feishuDispatchPolicy;
+    this.now = options.now ?? Date.now;
     this.testHooks = options.testHooks;
+  }
+
+  nowMs(): number {
+    return this.now();
   }
 
   getStartupReconciliation(): StartupReconciliationReport | null {
@@ -1123,7 +1318,7 @@ export class WorkbenchTaskService {
       try {
         let remainingBudget: StartupTaskReconciliationEntry["remainingBudget"] = null;
         const evidenceDirValid = isPathInsideOrEqual(task.evidenceDir, this.evidenceBaseDir);
-        const orchestrator = evidenceDirValid ? new V02COrchestrator(this.stateStore, task.evidenceDir) : null;
+        const orchestrator = evidenceDirValid ? new V02COrchestrator(this.stateStore, task.evidenceDir, { now: this.now }) : null;
         if (orchestrator !== null) {
           try {
             const usage = orchestrator.getUsage(task.taskId);
@@ -1492,9 +1687,13 @@ export class WorkbenchTaskService {
       if (error instanceof RoleConfigError) throw error;
       throw error;
     }
-    const previewDigest = taskPreviewDigest(input, projectBinding, resolution, input.budgets);
+    const budgetEval = evaluateBudgetPolicyForWorkbench(input, resolution);
+    const previewDigest = taskPreviewDigest(input, projectBinding, resolution, input.budgets, budgetEval.resolvedPolicy);
     const blockers: string[] = [];
     const warnings: string[] = [...resolution.checks.warnings];
+    if (budgetEval.blocker !== null) {
+      blockers.push(budgetEval.blocker);
+    }
     if (pathIsolationIssues.length > 0) {
       blockers.push(`runtime_path_overlap: ${this.runtimePathOverlapError(pathIsolationIssues).message}`);
     }
@@ -1541,6 +1740,8 @@ export class WorkbenchTaskService {
       input,
       project: projectBinding,
       resolution,
+      budgetGuardrail: budgetEval.guardrail,
+      budgetPolicy: budgetEval.resolvedPolicy,
       previewDigest,
       canCreate: blockers.length === 0,
       blockers: [...new Set(blockers)],
@@ -1560,7 +1761,7 @@ export class WorkbenchTaskService {
         constraints: evaluation.input.constraints,
       },
       configuration: evaluation.resolution,
-      budgets: budgetProjection(evaluation.input.budgets, evaluation.resolution, evaluation.input.executionMode),
+      budgets: budgetProjection(evaluation.input.budgets, evaluation.resolution, evaluation.input.executionMode, evaluation.budgetGuardrail),
       execution: executionProjection(evaluation.input.executionMode, evaluation.input.requirement),
       checks: {
         canCreate: evaluation.canCreate,
@@ -1698,7 +1899,7 @@ export class WorkbenchTaskService {
     let orchestrator: V02COrchestrator | null = null;
     let configuration = this.readConfiguration(binding);
     try {
-      orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+      orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir, { now: this.now });
       detail = orchestrator.getBaseOrchestrator().getTaskDetail(task.taskId);
       usage = orchestrator.getUsage(task.taskId);
     } catch (error: unknown) {
@@ -1734,7 +1935,7 @@ export class WorkbenchTaskService {
     const inFlight = this.executionInFlight(task);
     const viewOnlyAfterRestart = !inFlight && (task.status === "queued" || task.status === "running" || task.status === "cancelling");
     const decisions: readonly V02CDecisionRecord[] = this.stateStore.listV02CDecisions(task.taskId);
-    const nowMs = Date.now();
+    const nowMs = this.now();
     const activePendingDecisions = decisions.filter(
       (item) => item.status === "pending" && Date.parse(item.expiresAt) > nowMs,
     );
@@ -2125,6 +2326,7 @@ export class WorkbenchTaskService {
     readonly snapshot: ConfigurationSnapshotRecord;
     readonly project: ProjectBindingView;
     readonly input: TaskRequestInput;
+    readonly budgetPolicy: BudgetPolicyConfig;
     readonly keyHash: string;
     readonly requestDigest: string;
   }): Readonly<Record<string, unknown>> {
@@ -2136,6 +2338,12 @@ export class WorkbenchTaskService {
       tester: params.resolution.roles.tester.config.maxLaunches,
       reviewer: params.resolution.roles.reviewer.config.maxLaunches,
     };
+    const roleRequestedModels: Readonly<Record<AgentRole, string>> = {
+      designer: params.resolution.roles.designer.display.requestedModel,
+      developer: params.resolution.roles.developer.display.requestedModel,
+      tester: params.resolution.roles.tester.display.requestedModel,
+      reviewer: params.resolution.roles.reviewer.display.requestedModel,
+    };
     const base = buildV02CConfigSnapshot({
       customTaskId: false,
       workspaceKey: params.workspaceKey,
@@ -2145,6 +2353,7 @@ export class WorkbenchTaskService {
       baselineRef,
       scenario: "normal",
       limits: params.input.budgets,
+      budgetPolicy: params.budgetPolicy,
       roleMaxLaunches,
       tempWorkspaceParent: params.workspaceParent,
       tempWorkspaceRoot: os.tmpdir(),
@@ -2175,6 +2384,7 @@ export class WorkbenchTaskService {
       budgets: {
         limits: params.input.budgets,
         roleMaxLaunches,
+        policy: params.budgetPolicy,
       },
       idempotency: { keyHash: params.keyHash, requestDigest: params.requestDigest },
       authorization: isIsolated
@@ -2214,6 +2424,7 @@ export class WorkbenchTaskService {
     return {
       ...base,
       ...(isIsolated ? { fixtureKind: "isolated_project_workspace", v03cPractice: practiceConfig } : {}),
+      roleRequestedModels,
       sourceMode: "mock",
       simulated: true,
       v03b1BindingDigest: computeStoredBindingDigest(redactUnknown(binding)),
@@ -2286,6 +2497,7 @@ export class WorkbenchTaskService {
             scenario: "normal",
             limits,
             faults: {},
+            clock: { now: this.now },
             signal: abortController.signal,
             maxStagesToExecute: params.maxStagesToExecute ?? 30,
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
@@ -2300,6 +2512,7 @@ export class WorkbenchTaskService {
             stateDbPath: this.stateDbPath,
             evidenceBaseDir: params.taskEvidenceDir,
             workspaceKey: params.workspaceKey,
+            clock: { now: this.now },
             signal: abortController.signal,
             maxStagesToExecute: params.maxStagesToExecute ?? 30,
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
@@ -2319,7 +2532,7 @@ export class WorkbenchTaskService {
             const lease = this.stateStore.getWorkspaceLease(task.workspaceKey);
             const token = params.preAcquiredWorkspaceLeaseToken;
             if (token ? !ownsWorkspaceLease(lease, task.taskId, token) : lease !== null) return;
-            const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+            const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir, { now: this.now });
             orchestrator.markStopped(
               params.taskId,
               "failed",
@@ -2422,10 +2635,11 @@ export class WorkbenchTaskService {
           snapshot,
           project: evaluation.project,
           input,
+          budgetPolicy: evaluation.budgetPolicy,
           keyHash,
           requestDigest,
         });
-        const orchestrator = new V02COrchestrator(this.stateStore, taskEvidenceDir);
+        const orchestrator = new V02COrchestrator(this.stateStore, taskEvidenceDir, { now: this.now });
         orchestrator.createTask({
           taskId,
           workspaceKey,
@@ -2434,6 +2648,7 @@ export class WorkbenchTaskService {
           configSnapshot,
           evidenceDir: taskEvidenceDir,
           limits: input.budgets,
+          budgetPolicy: evaluation.budgetPolicy,
         });
         const createdTask = this.readTask(taskId);
         if (createdTask === null) throw new Error(`Failed to reload committed task ${taskId}.`);
@@ -2532,7 +2747,7 @@ export class WorkbenchTaskService {
     if (beforeView.binding !== null && beforeView.binding.executionMode === V03C_EXECUTION_MODE) {
       await this.assertIsolatedProjectMatchesBinding(beforeView.binding, "提交人工裁决");
     }
-    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir, { now: this.now });
     type DecideTxResult =
       | {
           readonly ok: true;
@@ -2663,7 +2878,7 @@ export class WorkbenchTaskService {
   async cancel(taskId: string, raw: unknown): Promise<TaskCancelActionResult> {
     const input = cleanCancelActionInput(raw);
     const initialTask = this.loadTask(taskId);
-    const orchestrator = new V02COrchestrator(this.stateStore, initialTask.evidenceDir);
+    const orchestrator = new V02COrchestrator(this.stateStore, initialTask.evidenceDir, { now: this.now });
     type CancelTxResult =
       | { readonly kind: "already_cancelled"; readonly task: TaskRecord; readonly preservedEvidenceCount: number }
       | { readonly kind: "error"; readonly error: WorkbenchTaskError }
@@ -2865,7 +3080,7 @@ export class WorkbenchTaskService {
         );
       }
     }
-    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir, { now: this.now });
     type ResumeTxResult =
       | {
           readonly ok: true;

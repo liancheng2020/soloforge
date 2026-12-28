@@ -37,6 +37,45 @@ const strings = array(text);
 const objects = array(record);
 const id: Check = v => typeof v === "string" && /^[\w.-]{1,120}$/.test(v);
 const mode: Check = v => v === "offline_mock_fixture" || v === "isolated_project_practice";
+const money: Check = v => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const completeness: Check = v => v === "complete" || v === "partial" || v === "unknown";
+const enforcementMode: Check = v => v === "count_and_time" || v === "strict_monetary";
+const settlementStatus: Check = v => v === "reserved" || v === "settled" || v === "released";
+const budgetGuardrail = shape({
+  enforcementMode, maxBudgetUsd: nullable(money), estimatedAttemptCostUsd: nullable(money),
+  hardCapEnforced: flag, unattendedStrictMonetaryAllowed: flag, countAndTimeLimitsAccepted: flag, policyNote: text,
+});
+const tokenTotals = shape({
+  inputTokens: nullable(count), outputTokens: nullable(count), cacheReadTokens: nullable(count),
+  cacheCreationTokens: nullable(count), totalTokens: nullable(count), knownTotalTokensSubtotal: nullable(count),
+  completeness, knownAttemptCount: count, unknownAttemptCount: count,
+});
+const monetarySummary = shape({
+  enforcementMode, maxBudgetUsd: nullable(money), estimatedAttemptCostUsd: nullable(money),
+  hardCapEnforced: flag, unattendedStrictMonetaryAllowed: flag, countAndTimeLimitsAccepted: flag,
+  reservedCostUsd: money, settledKnownCostUsd: nullable(money), committedCostUsd: money,
+  remainingBudgetUsd: nullable(money), unknownCostExposureUsd: money, hasUnverifiedMonetarySpend: flag, policyNote: text,
+});
+const roleBreakdown = shape({
+  role: nonempty, roleStarts: count, launchLimit: nullable(count), remainingLaunches: nullable(count),
+  cliLaunches: nullable(count), modelApiRequests: nullable(count), knownModelApiRequestsSubtotal: nullable(count),
+  modelApiRequestsCompleteness: completeness, elapsedExecutionMs: count,
+  totalTokens: nullable(count), knownTotalTokensSubtotal: nullable(count), tokensCompleteness: completeness,
+  costUsd: nullable(money), knownCostSubtotalUsd: nullable(money), costCompleteness: completeness,
+  reservedCostUsd: money, requestedModels: strings, modelVerificationStatuses: strings, costSources: strings,
+});
+const attemptLedgerDetail = shape({
+  quotaKey: nonempty, nodeId: nullable(text), attemptId: nullable(text), role: nullable(text),
+  category: v => v === "role_start" || v === "programmatic_verify", units: count, logicalRound: nullable(count),
+  safeRetry: flag, cliLaunches: nullable(count), modelApiRequests: nullable(count),
+  requestedModel: nullable(text), returnedModel: nullable(text), verifiedUpstreamModel: nullable(text),
+  modelVerificationStatus: nullable(text), inputTokens: nullable(count), outputTokens: nullable(count),
+  cacheReadTokens: nullable(count), cacheCreationTokens: nullable(count), totalTokens: nullable(count),
+  usageSource: nullable(text), billingMode: nullable(text), costSource: nullable(text),
+  reservedCostUsd: nullable(money), settledCostUsd: nullable(money), settlementStatus,
+  elapsedMs: count, startedAt: text, finishedAt: nullable(text),
+});
+const optional = (check: Check): Check => v => v === undefined || check(v);
 const limits = shape({
   maxStageMs: count, maxTaskMs: count, maxReworkRounds: count, maxRoleStarts: count, maxSafeRetries: count, decisionTtlMs: count,
 });
@@ -81,7 +120,8 @@ const taskProject = fieldsOf<Task.TaskProjectBinding>({
 const fixtureKind: Check = v => v === "fictional_delivery_records" || v === "isolated_project_workspace";
 const preview = fieldsOf<Task.TaskPreview>({
   schemaVersion: v => v === "v03b1.task-preview.1", previewDigest: digest,
-  project: taskProject, configuration: resolution, budgets: fieldsOf<Task.TaskBudgets>({ ...budgets, accounting }),
+  project: taskProject, configuration: resolution,
+  budgets: fieldsOf<Task.TaskBudgets>({ ...budgets, guardrail: optional(budgetGuardrail), accounting }),
   request: shape({ title: text, requirement: text, constraints: nullable(text) }),
   execution: fieldsOf<Task.TaskExecutionDisclosure>({ mode, fixtureKind, label: text, fixtureRequirement: text,
     description: text, callsRealModel: disabled, startsRealCli: disabled, realDeliveryAuthorized: disabled,
@@ -118,7 +158,16 @@ const task = fieldsOf<Task.TaskView>({
   configuration: fieldsOf<Task.TaskView["configuration"]>({ valid: flag, snapshotId: nullable(id),
     resolution: nullable(resolution), independencePolicy: nonempty, diagnostic: nullable(record) }),
   progress: v => progress(v) && shape({ nodes: array(node) })(v),
-  usage: nullable(shape({ limits, remaining: record, roleStartsByRole: record, roleLaunchLimits: record, modelApiRequests: nullable(count) })),
+  usage: nullable(shape({
+    limits, remaining: record, roleStartsByRole: record, roleLaunchLimits: record,
+    cliLaunches: optional(nullable(count)), modelApiRequests: nullable(count),
+    knownModelApiRequestsSubtotal: optional(nullable(count)), modelApiRequestsCompleteness: optional(completeness),
+    tokens: optional(tokenTotals), costUsd: optional(nullable(money)),
+    knownCostSubtotalUsd: optional(nullable(money)), costCompleteness: optional(completeness),
+    costKnownAttemptCount: optional(count), costUnknownAttemptCount: optional(count),
+    costSources: optional(strings), monetary: optional(monetarySummary),
+    byRole: optional(array(roleBreakdown)), entries: optional(array(attemptLedgerDetail)),
+  })),
   result: fieldsOf<Task.TaskView["result"]>({ available: flag, integrityValid: flag, simulated: v => v === true,
     reportEvidenceId: nullable(text), reportPath: nullable(text), fixtureStatus: nullable(text), fixtureDeliveryEligible: flag, realDeliveryAuthorized: disabled, diagnostic }),
   evidence: shape({ total: count, valid: count, invalid: count, diagnostics: objects }),

@@ -1,4 +1,13 @@
-import type { V02CLimits } from "./budget.js";
+import type {
+  BudgetGuardrailSummary,
+  BudgetPolicyConfig,
+  MonetaryBudgetSummary,
+  UsageAttemptDetail,
+  UsageCompleteness,
+  UsageRoleBreakdown,
+  UsageTokenTotals,
+  V02CLimits,
+} from "./budget.js";
 import type { AgentRole, IndependencePolicy, RoleConfigPatch, RoleResolution } from "./configuration.js";
 
 export interface TaskProjectBinding {
@@ -31,6 +40,7 @@ export interface TaskProjectBinding {
 export interface TaskBudgets {
   limits: V02CLimits;
   roleMaxLaunches: Record<AgentRole, number>;
+  guardrail?: BudgetGuardrailSummary;
   accounting: {
     cliLaunches: { value: number; source: string; note: string };
     modelApiRequests: { value: number; source: string; note: string };
@@ -94,6 +104,7 @@ export interface TaskBinding {
   budgets: {
     limits: TaskBudgets["limits"];
     roleMaxLaunches: Record<AgentRole, number>;
+    policy?: BudgetPolicyConfig;
   };
   idempotency: { keyHash: string; requestDigest: string };
   authorization: {
@@ -181,11 +192,23 @@ export interface TaskView {
     developerReworkRounds: number;
     programmaticVerifications: number;
     safeRetryAttempts: number;
+    cliLaunches?: number | null;
     modelApiRequests: number | null;
+    knownModelApiRequestsSubtotal?: number | null;
+    modelApiRequestsCompleteness?: UsageCompleteness;
     elapsedExecutionMs: number;
+    tokens?: UsageTokenTotals;
     costUsd: number | null;
+    knownCostSubtotalUsd?: number | null;
+    costCompleteness?: UsageCompleteness;
+    costKnownAttemptCount?: number;
+    costUnknownAttemptCount?: number;
+    costSources?: readonly string[];
     costBasis: string;
     costNote: string;
+    monetary?: MonetaryBudgetSummary;
+    byRole?: readonly UsageRoleBreakdown[];
+    entries?: readonly UsageAttemptDetail[];
     limits: TaskBudgets["limits"];
     remaining: { taskExecutionMs: number; reworkRounds: number; roleStarts: number; safeRetries: number };
   } | null;

@@ -102,6 +102,7 @@ Run / Preflight / Design / Review / Collab / Task options:
   --independence-policy <mode>   Cross-model policy (${INDEPENDENCE_POLICIES.join(", ")}; default: strict_cross_model)
   --check-freshness              With report <reviewId|path>: evaluate current freshness & reusability vs historical status
   --disclosure                   With preflight or collab: display exact fixture payload, model, permissions, timeout & cost bounds
+  --accept-count-and-time-limits Accept count and time limits without a hard monetary cap for a new four-role task
   --allow-real-execution         Explicitly authorize real AI CLI execution (must also be enabled in profile)
   --scenario <name>              Mock scenario (${MOCK_SCENARIOS.join(", ")})
   --evidence-dir <dir>           Directory for per-run/design/review/collab reports/logs (default: .soloforge/runs)
@@ -145,6 +146,7 @@ interface ParsedFlags {
   readonly independencePolicy: IndependencePolicy;
   readonly independencePolicyExplicit: boolean;
   readonly checkFreshness: boolean;
+  readonly acceptCountAndTimeLimits: boolean;
   readonly allowRealExecution: boolean;
   readonly disclosure: boolean;
   readonly scenario: MockScenario;
@@ -190,6 +192,7 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
   let independencePolicy: IndependencePolicy = "strict_cross_model";
   let independencePolicyExplicit = false;
   let checkFreshness = false;
+  let acceptCountAndTimeLimits = false;
   let allowRealExecution = false;
   let disclosure = false;
   let scenario: MockScenario = "fix_valid";
@@ -293,6 +296,8 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
       i += 1;
     } else if (token === "--check-freshness") {
       checkFreshness = true;
+    } else if (token === "--accept-count-and-time-limits") {
+      acceptCountAndTimeLimits = true;
     } else if (token === "--allow-real-execution") {
       allowRealExecution = true;
     } else if (token === "--disclosure") {
@@ -486,6 +491,7 @@ function parseFlags(argv: readonly string[]): ParsedFlags {
     independencePolicy,
     independencePolicyExplicit,
     checkFreshness,
+    acceptCountAndTimeLimits,
     allowRealExecution,
     disclosure,
     scenario,
@@ -1120,6 +1126,7 @@ async function main(): Promise<void> {
           : {}),
         independencePolicy: taskFlags.independencePolicy,
         independencePolicyExplicit: taskFlags.independencePolicyExplicit,
+        acceptCountAndTimeLimits: taskFlags.acceptCountAndTimeLimits,
         allowRealExecution: taskFlags.allowRealExecution,
         scenario: taskFlags.scenario,
         ...(taskFlags.timeoutMs !== undefined ? { timeoutMs: taskFlags.timeoutMs } : {}),

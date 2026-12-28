@@ -20,7 +20,7 @@ import {
 } from "./notifications/index.js";
 import { resolveTaskPathPolicy } from "./pathPolicy.js";
 import { redactText, redactUnknown } from "./redaction.js";
-import type { SqliteStateStore } from "./stateStore.js";
+import { InvalidUsageRowError, type SqliteStateStore } from "./stateStore.js";
 import type {
   CandidateAuthorizationResult,
   CandidateRecord,
@@ -102,6 +102,13 @@ export interface ReviewTimelineAttempt {
   readonly modelVerificationStatus: ExecutionAttemptRecord["modelVerificationStatus"];
   readonly usageSource: ExecutionAttemptRecord["usageSource"];
   readonly billingMode: ExecutionAttemptRecord["billingMode"];
+  readonly cliLaunches?: number | null;
+  readonly modelApiRequests?: number | null;
+  readonly totalTokens?: number | null;
+  readonly costUsd?: number | null;
+  readonly costSource?: string | null;
+  readonly reservedCostUsd?: number | null;
+  readonly settlementStatus?: string | null;
   readonly exitConfirmed: boolean | null;
   readonly artifactSealed: boolean;
   readonly failureCode: string | null;
@@ -427,6 +434,7 @@ export interface ReviewDeliverySummary {
 export type ReviewDecisionNotificationSummary = ReadonlyDto<Review.ReviewDecisionNotificationSummary>;
 
 export interface ReviewDecisionRecord extends V02CDecisionRecord {
+  readonly expired?: boolean;
   readonly notification: ReviewDecisionNotificationSummary;
 }
 
@@ -692,6 +700,12 @@ export function projectDecisionNotificationSummary(
     return buildMissingNotificationSummary();
   }
   try {
+    if (store.notificationSchemaInvalid) {
+      return {
+        ...buildCorruptedNotificationSummary("notification_schema_invalid"),
+        reasonSummary: "通知表缺列，已暂停通知。可继续本地裁决，请修复通知表后重启工作台。",
+      };
+    }
     const inspected = inspectDecisionNotificationsWithStateCheck(store, {
       taskId,
       decisionId: decision.decisionId,
@@ -933,7 +947,7 @@ export class WorkbenchReviewService {
     assertSafeId(taskId, "taskId");
     const task = this.taskService.getTaskRecord(taskId);
     let taskView = this.taskService.get(taskId);
-    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir);
+    const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir, { now: () => this.taskService.nowMs() });
     const detail = orchestrator.getBaseOrchestrator().getTaskDetail(taskId);
     if (detail === null) {
       throw new WorkbenchTaskError(500, "task_detail_unavailable", "任务运行明细不可读取，无法构建审阅视图。");
@@ -942,14 +956,21 @@ export class WorkbenchReviewService {
     const disagreements = this.stateStore.listV02CDisagreements(taskId);
     const planRevisions = this.stateStore.listV02CPlanRevisions(taskId);
     const failureObservations = this.stateStore.listV02CFailureObservations(taskId);
-    const usageEntries = this.stateStore.listV02CUsage(taskId);
+    let usageEntries: ReturnType<SqliteStateStore["listV02CUsage"]>;
+    try { usageEntries = this.stateStore.listV02CUsage(taskId); }
+    catch (error) {
+      if (!(error instanceof InvalidUsageRowError)) throw error;
+      throw new WorkbenchTaskError(409, "budget_ledger_mismatch", "任务用量台账损坏，请核查原始记录。");
+    }
 
     const validationCtx = createEvidenceValidationContext(task, detail, orchestrator, planRevisions);
     const { reqByVersion, nodeById } = validationCtx;
     const usageMsByAttemptId = new Map<string, number>();
+    const usageEntryByAttemptId = new Map<string, (typeof usageEntries)[number]>();
     for (const entry of usageEntries) {
       if (entry.attemptId !== null) {
         usageMsByAttemptId.set(entry.attemptId, (usageMsByAttemptId.get(entry.attemptId) ?? 0) + entry.elapsedMs);
+        usageEntryByAttemptId.set(entry.attemptId, entry);
       }
     }
 
@@ -1765,6 +1786,7 @@ export class WorkbenchReviewService {
         .map((att) => {
           const prov = provenanceForAttempt(att);
           const ledgerMs = usageMsByAttemptId.get(att.attemptId);
+          const ledgerEntry = usageEntryByAttemptId.get(att.attemptId);
           const computedMs = att.finishedAt !== null
             ? Math.max(0, Date.parse(att.finishedAt) - Date.parse(att.startedAt))
             : null;
@@ -1779,12 +1801,19 @@ export class WorkbenchReviewService {
             startedAt: att.startedAt,
             finishedAt: att.finishedAt,
             durationMs: ledgerMs ?? computedMs,
-            requestedModel: att.requestedModel,
-            returnedModel: att.returnedModel,
-            verifiedUpstreamModel: att.verifiedUpstreamModel,
-            modelVerificationStatus: att.modelVerificationStatus,
-            usageSource: att.usageSource,
-            billingMode: att.billingMode,
+            requestedModel: ledgerEntry?.requestedModel ?? att.requestedModel,
+            returnedModel: ledgerEntry?.returnedModel ?? att.returnedModel,
+            verifiedUpstreamModel: ledgerEntry?.verifiedUpstreamModel ?? att.verifiedUpstreamModel,
+            modelVerificationStatus: ledgerEntry?.modelVerificationStatus ?? att.modelVerificationStatus,
+            usageSource: ledgerEntry?.usageSource ?? att.usageSource,
+            billingMode: ledgerEntry?.billingMode ?? att.billingMode,
+            cliLaunches: ledgerEntry !== undefined ? ledgerEntry.cliLaunches : att.cliLaunchCount,
+            modelApiRequests: ledgerEntry !== undefined ? ledgerEntry.modelApiRequests : null,
+            totalTokens: ledgerEntry !== undefined ? ledgerEntry.totalTokens : att.totalTokens,
+            costUsd: ledgerEntry !== undefined ? ledgerEntry.settledCostUsd : att.costUsd,
+            costSource: ledgerEntry?.costSource ?? null,
+            reservedCostUsd: ledgerEntry?.reservedCostUsd ?? null,
+            settlementStatus: ledgerEntry?.settlementStatus ?? null,
             exitConfirmed: att.exitConfirmed,
             artifactSealed: att.artifactSealed,
             failureCode: att.failureCode,
@@ -1893,7 +1922,7 @@ export class WorkbenchReviewService {
       activeBlockers.push(redactText(taskView.result.diagnostic.message));
     }
     const pendingDecisions = decisions.filter((d) => d.status === "pending");
-    const nowMs = Date.now();
+    const nowMs = this.taskService.nowMs();
     for (const pending of pendingDecisions) {
       const expired = Date.parse(pending.expiresAt) <= nowMs;
       activeBlockers.push(
@@ -2141,15 +2170,19 @@ export class WorkbenchReviewService {
         })),
       timeline: {
         nodes: timelineNodes,
-        decisions: decisions.map((decision) => ({
-          ...decision,
-          notification: projectNotificationSchedule(
-            projectDecisionNotificationSummary(this.stateStore, taskId, decision),
-            task,
-            decision,
-            nowMs,
-          ),
-        })),
+        decisions: decisions.map((decision) => {
+          const expired = decision.status === "expired" || (decision.status === "pending" && Date.parse(decision.expiresAt) <= nowMs);
+          return {
+            ...decision,
+            expired,
+            notification: projectNotificationSchedule(
+              projectDecisionNotificationSummary(this.stateStore, taskId, decision),
+              task,
+              { ...decision, expired },
+              nowMs,
+            ),
+          };
+        }),
         disagreements,
         planRevisions: sortedPlanRevs,
         failureObservations,

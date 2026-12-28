@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from "node:sqlite";
 import { applyFeishuNotificationBindingMigration } from "./notifications/feishuBindingSchema.js";
-import { applyDecisionNotificationOutboxMigration } from "./notifications/outboxSchema.js";
+import { applyDecisionNotificationOutboxMigration, hasIncompleteNotificationSchema } from "./notifications/outboxSchema.js";
 import { isPidAlive } from "./processExecutor.js";
 import { redactText, redactUnknown } from "./redaction.js";
 import {
@@ -39,18 +39,23 @@ import {
   type WorkspaceLeaseRecord,
   type WorkspaceLeaseStatus,
 } from "./stateTypes.js";
-import type {
-  V02CDecisionOption,
-  V02CDecisionRecord,
-  V02CDecisionStatus,
-  V02CDisagreementCategory,
-  V02CDisagreementRecord,
-  V02CFailureObservation,
-  V02CPlanRevisionRecord,
-  V02CTaskPolicy,
-  V02CUsageLedgerEntry,
+import {
+  BUDGET_ENFORCEMENT_MODES,
+  LEDGER_SETTLEMENT_STATUSES,
+  type BudgetEnforcementMode,
+  type LedgerSettlementStatus,
+  type V02CDecisionOption,
+  type V02CDecisionRecord,
+  type V02CDecisionStatus,
+  type V02CDisagreementCategory,
+  type V02CDisagreementRecord,
+  type V02CFailureObservation,
+  type V02CPlanRevisionRecord,
+  type V02CTaskPolicy,
+  type V02CUsageLedgerEntry,
 } from "./v02cTypes.js";
 import {
+  COST_BASES,
   isBillingMode,
   isExecutionMode,
   isModelVerificationStatus,
@@ -60,6 +65,7 @@ import {
   type AgentRole,
   type BillingMode,
   type CandidateDigestVersion,
+  type CostBasis,
   type ExecutionMode,
   type ModelVerificationStatus,
   type NumberedAcceptanceCriterion,
@@ -453,8 +459,52 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
           ON v02c_failure_observations(task_id, requirement_version, id);
       `);
       // Historical policies stay unbound. Never infer a frozen budget from a mutable snapshot.
-      if (!db.prepare("SELECT 1 FROM pragma_table_info('v02c_task_policies') WHERE name='profile_binding'").get()) {
+      const policyColumns = new Set(
+        (db.prepare("PRAGMA table_info(v02c_task_policies)").all() as SqlRow[]).map((row) => asString(row, "name")),
+      );
+      if (!policyColumns.has("profile_binding")) {
         db.exec("ALTER TABLE v02c_task_policies ADD COLUMN profile_binding TEXT;");
+      }
+      if (!policyColumns.has("budget_mode")) {
+        db.exec("ALTER TABLE v02c_task_policies ADD COLUMN budget_mode TEXT;");
+      }
+      if (!policyColumns.has("max_budget_usd")) {
+        db.exec("ALTER TABLE v02c_task_policies ADD COLUMN max_budget_usd REAL;");
+      }
+      if (!policyColumns.has("estimated_attempt_cost_usd")) {
+        db.exec("ALTER TABLE v02c_task_policies ADD COLUMN estimated_attempt_cost_usd REAL;");
+      }
+      if (!policyColumns.has("hard_cap_enforced")) {
+        db.exec("ALTER TABLE v02c_task_policies ADD COLUMN hard_cap_enforced INTEGER;");
+      }
+      if (!policyColumns.has("count_time_accepted")) {
+        db.exec("ALTER TABLE v02c_task_policies ADD COLUMN count_time_accepted INTEGER;");
+      }
+      const usageColumns = new Set(
+        (db.prepare("PRAGMA table_info(v02c_usage_ledger)").all() as SqlRow[]).map((row) => asString(row, "name")),
+      );
+      const additiveUsageColumns: readonly (readonly [string, string])[] = [
+        ["cli_launches", "INTEGER"],
+        ["requested_model", "TEXT"],
+        ["returned_model", "TEXT"],
+        ["verified_upstream_model", "TEXT"],
+        ["model_verification_status", "TEXT"],
+        ["input_tokens", "INTEGER"],
+        ["output_tokens", "INTEGER"],
+        ["cache_read_tokens", "INTEGER"],
+        ["cache_creation_tokens", "INTEGER"],
+        ["total_tokens", "INTEGER"],
+        ["usage_source", "TEXT"],
+        ["billing_mode", "TEXT"],
+        ["cost_source", "TEXT"],
+        ["reserved_cost_usd", "REAL"],
+        ["settled_cost_usd", "REAL"],
+        ["settlement_status", "TEXT"],
+      ];
+      for (const [colName, colType] of additiveUsageColumns) {
+        if (!usageColumns.has(colName)) {
+          db.exec(`ALTER TABLE v02c_usage_ledger ADD COLUMN ${colName} ${colType};`);
+        }
       }
       const decisionColumns = new Set(
         (db.prepare("PRAGMA table_info(v02c_decisions)").all() as SqlRow[]).map((row) => asString(row, "name")),
@@ -566,6 +616,9 @@ function parseJsonStringRecord(
   for (const [key, val] of Object.entries(rec)) {
     if (val === null || typeof val === "string") {
       out[key] = val;
+    } else if (key === "participant" && column === "artifact_refs_json") {
+      // A non-string receipt is unusable. Keep other evidence readable for inspection.
+      out[key] = null;
     } else {
       throw new Error(`StateStore expected string|null map in column "${column}".`);
     }
@@ -1025,7 +1078,81 @@ function parseV02CDecisionRow(row: SqlRow): V02CDecisionRecord {
   };
 }
 
+const COST_BASIS_SET = new Set<string>(COST_BASES);
+const BUDGET_MODE_SET = new Set<string>(BUDGET_ENFORCEMENT_MODES);
+const LEDGER_SETTLEMENT_STATUS_SET = new Set<string>(LEDGER_SETTLEMENT_STATUSES);
+const TRUSTED_SETTLEMENT_COST_SOURCES = new Set<string>(["verified_actual", "cli_reported"]);
+
+function isValidCostSource(value: string): value is CostBasis | UsageDataSource {
+  return COST_BASIS_SET.has(value) || isUsageDataSource(value);
+}
+
+function isTrustedSettlementCostSource(value: string | null | undefined): boolean {
+  return typeof value === "string" && TRUSTED_SETTLEMENT_COST_SOURCES.has(value);
+}
+
+function isBudgetEnforcementMode(value: string): value is BudgetEnforcementMode {
+  return BUDGET_MODE_SET.has(value);
+}
+
+function isLedgerSettlementStatus(value: string): value is LedgerSettlementStatus {
+  return LEDGER_SETTLEMENT_STATUS_SET.has(value);
+}
+
+function normalizeOptionalNonNegativeInt(value: number | null | undefined, label: string): number | null {
+  if (value === undefined || value === null) return null;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`StateStore invalid ${label}: expected non-negative safe integer or null.`);
+  }
+  return value;
+}
+
+function normalizeOptionalNonNegativeUsd(value: number | null | undefined, label: string): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new Error(`StateStore invalid ${label}: expected non-negative finite USD amount or null.`);
+  }
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+export class InvalidUsageRowError extends Error {
+  constructor() {
+    super("Invalid persisted usage ledger row. Inspect the original task ledger.");
+  }
+}
+
+function readUsageRows<T>(read: () => T): T {
+  try { return read(); }
+  catch (error) {
+    // node:sqlite rejects 64-bit integers outside the safe range before the row decoder runs.
+    if (error instanceof RangeError && "code" in error && error.code === "ERR_OUT_OF_RANGE") {
+      throw new InvalidUsageRowError();
+    }
+    throw error;
+  }
+}
+
 function parseV02CUsageRow(row: SqlRow): V02CUsageLedgerEntry {
+  // Keep raw column values out of diagnostics. Database read errors remain distinct.
+  try {
+    const entry = decodeV02CUsageRow(row);
+    for (const value of [entry.units, entry.cliLaunches, entry.modelApiRequests, entry.logicalRound, entry.elapsedMs,
+      entry.inputTokens, entry.outputTokens, entry.cacheReadTokens, entry.cacheCreationTokens, entry.totalTokens]) {
+      if (value !== null && (!Number.isSafeInteger(value) || value < 0)) throw new InvalidUsageRowError();
+    }
+    for (const value of [entry.reservedCostUsd, entry.settledCostUsd]) {
+      if (value !== null && (value < 0 || !Number.isSafeInteger(Math.round(value * 1_000_000)))) throw new InvalidUsageRowError();
+    }
+    for (const flag of [row["unknown_cost"], row["safe_retry"]]) {
+      if (flag !== 0 && flag !== 1) throw new InvalidUsageRowError();
+    }
+    if (row["settlement_status"] == null && (row["cli_launches"] != null || entry.reservedCostUsd !== null ||
+        entry.settledCostUsd !== null || entry.costSource !== null)) throw new InvalidUsageRowError();
+    return entry;
+  } catch { throw new InvalidUsageRowError(); }
+}
+
+function decodeV02CUsageRow(row: SqlRow): V02CUsageLedgerEntry {
   const category = asString(row, "category");
   if (category !== "role_start" && category !== "programmatic_verify") {
     throw new Error(`StateStore invalid v02c usage category: ${category}`);
@@ -1034,6 +1161,38 @@ function parseV02CUsageRow(row: SqlRow): V02CUsageLedgerEntry {
   if (roleRaw !== null && !isNodeRole(roleRaw)) {
     throw new Error(`StateStore invalid v02c usage role: ${roleRaw}`);
   }
+  const modelVerificationStatusRaw = asNullableString(row, "model_verification_status");
+  if (modelVerificationStatusRaw !== null && !isModelVerificationStatus(modelVerificationStatusRaw)) {
+    throw new Error(`StateStore invalid v02c usage model_verification_status: ${modelVerificationStatusRaw}`);
+  }
+  const usageSourceRaw = asNullableString(row, "usage_source");
+  if (usageSourceRaw !== null && !isUsageDataSource(usageSourceRaw)) {
+    throw new Error(`StateStore invalid v02c usage usage_source: ${usageSourceRaw}`);
+  }
+  const billingModeRaw = asNullableString(row, "billing_mode");
+  if (billingModeRaw !== null && !isBillingMode(billingModeRaw)) {
+    throw new Error(`StateStore invalid v02c usage billing_mode: ${billingModeRaw}`);
+  }
+  const costSourceRaw = asNullableString(row, "cost_source");
+  if (costSourceRaw !== null && !isValidCostSource(costSourceRaw)) {
+    throw new Error(`StateStore invalid v02c usage cost_source: ${costSourceRaw}`);
+  }
+  const finishedAt = asNullableString(row, "finished_at");
+  const settlementStatusRaw = asNullableString(row, "settlement_status");
+  let settlementStatus: LedgerSettlementStatus;
+  if (settlementStatusRaw === null) {
+    settlementStatus = finishedAt !== null ? "settled" : "reserved";
+  } else if (isLedgerSettlementStatus(settlementStatusRaw)) {
+    settlementStatus = settlementStatusRaw;
+  } else {
+    throw new Error(`StateStore invalid v02c usage settlement_status: ${settlementStatusRaw}`);
+  }
+  const rawCliLaunches = asNullableNumber(row, "cli_launches");
+  const cliLaunches =
+    rawCliLaunches !== null ? rawCliLaunches : category === "programmatic_verify" ? 0 : null;
+  const settledCostUsd = asNullableNumber(row, "settled_cost_usd");
+  const reservedCostUsd = asNullableNumber(row, "reserved_cost_usd");
+  const unknownCost = asBooleanInt(row, "unknown_cost");
   return {
     quotaKey: asString(row, "quota_key"),
     taskId: asString(row, "task_id"),
@@ -1042,13 +1201,29 @@ function parseV02CUsageRow(row: SqlRow): V02CUsageLedgerEntry {
     role: roleRaw,
     category,
     units: asNumber(row, "units"),
+    cliLaunches,
     modelApiRequests: row["model_api_requests"] === -1 ? null : asNumber(row, "model_api_requests"),
     safeRetry: asBooleanInt(row, "safe_retry"),
     logicalRound: asNullableNumber(row, "logical_round"),
+    requestedModel: asNullableString(row, "requested_model"),
+    returnedModel: asNullableString(row, "returned_model"),
+    verifiedUpstreamModel: asNullableString(row, "verified_upstream_model"),
+    modelVerificationStatus: modelVerificationStatusRaw,
+    inputTokens: asNullableNumber(row, "input_tokens"),
+    outputTokens: asNullableNumber(row, "output_tokens"),
+    cacheReadTokens: asNullableNumber(row, "cache_read_tokens"),
+    cacheCreationTokens: asNullableNumber(row, "cache_creation_tokens"),
+    totalTokens: asNullableNumber(row, "total_tokens"),
+    usageSource: usageSourceRaw,
+    billingMode: billingModeRaw,
+    costSource: costSourceRaw,
+    reservedCostUsd,
+    settledCostUsd,
+    settlementStatus,
     startedAt: asString(row, "started_at"),
-    finishedAt: asNullableString(row, "finished_at"),
+    finishedAt,
     elapsedMs: asNumber(row, "elapsed_ms"),
-    unknownCost: true,
+    unknownCost,
     createdAt: asString(row, "created_at"),
   };
 }
@@ -1175,6 +1350,8 @@ export class TaskRowError extends Error {
 }
 
 export class SqliteStateStore {
+  /** A damaged outbox stays isolated for this connection, until repair and reopen. */
+  readonly notificationSchemaInvalid: boolean;
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly busyTimeoutMs: number;
@@ -1190,6 +1367,7 @@ export class SqliteStateStore {
     if (options.readOnly) {
       this.db = new DatabaseSync(this.dbPath, { readOnly: true });
       this.db.exec("PRAGMA query_only = ON;");
+      this.notificationSchemaInvalid = hasIncompleteNotificationSchema(this.db);
       return;
     }
     if (this.dbPath !== ":memory:") {
@@ -1204,7 +1382,7 @@ export class SqliteStateStore {
         this.db.exec(`PRAGMA synchronous = FULL;`);
       });
     }
-    this.applyMigrations();
+    this.notificationSchemaInvalid = this.applyMigrations();
   }
 
   private runWithBusyRetry<T>(fn: () => T): T {
@@ -1252,8 +1430,8 @@ export class SqliteStateStore {
     return JSON.stringify(redactUnknown(value, this.extraSecrets));
   }
 
-  private applyMigrations(): void {
-    this.runInTransaction(() => {
+  private applyMigrations(): boolean {
+    return this.runInTransaction(() => {
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS schema_migrations (
           version INTEGER PRIMARY KEY,
@@ -1301,7 +1479,9 @@ export class SqliteStateStore {
       }
       v02cAddon.up(this.db);
       // V04-B2-1 additive Transactional Outbox migration: idempotent and never backfills historical decisions.
-      applyDecisionNotificationOutboxMigration(this.db);
+      // Check before creating indexes. Never reconstruct missing lease or delivery facts.
+      const notificationSchemaInvalid = hasIncompleteNotificationSchema(this.db);
+      if (!notificationSchemaInvalid) applyDecisionNotificationOutboxMigration(this.db);
       // V04-B3 additive project-level Feishu recipient binding table (disabled by default).
       applyFeishuNotificationBindingMigration(this.db);
       this.db.exec(`
@@ -1316,7 +1496,13 @@ export class SqliteStateStore {
           "INSERT OR IGNORE INTO addon_migrations (name, version, applied_at) VALUES (?, ?, ?)",
         )
         .run("v02c_disagreements_decisions_and_limits", 2, new Date().toISOString());
+      this.db
+        .prepare(
+          "INSERT OR IGNORE INTO addon_migrations (name, version, applied_at) VALUES (?, ?, ?)",
+        )
+        .run("v04c_cost_and_budget_ledger", 1, new Date().toISOString());
       this.db.exec(`PRAGMA user_version = ${String(CURRENT_STATE_SCHEMA_VERSION)};`);
+      return notificationSchemaInvalid;
     });
   }
 
@@ -2647,18 +2833,46 @@ export class SqliteStateStore {
     readonly maxRoleStarts: number;
     readonly maxSafeRetries: number;
     readonly decisionTtlMs: number;
+    readonly budgetMode?: BudgetEnforcementMode;
+    readonly maxBudgetUsd?: number | null;
+    readonly estimatedAttemptCostUsd?: number | null;
+    readonly hardCapEnforced?: boolean;
+    readonly countAndTimeLimitsAccepted?: boolean | null;
     readonly createdAt?: string;
   }): V02CTaskPolicy {
     this.ensureOpen();
-    const existing = this.getV02CTaskPolicy(input.taskId);
+    const existing = this.readBudgetPolicy(input.taskId, true);
     const now = new Date().toISOString();
     const createdAt = input.createdAt ?? existing?.createdAt ?? now;
+    const budgetMode: BudgetEnforcementMode = input.budgetMode ?? existing?.budgetMode ?? "count_and_time";
+    if (!isBudgetEnforcementMode(budgetMode)) {
+      throw new Error(`StateStore invalid budgetMode: ${String(budgetMode)}`);
+    }
+    const maxBudgetUsd =
+      input.maxBudgetUsd !== undefined
+        ? normalizeOptionalNonNegativeUsd(input.maxBudgetUsd, "max_budget_usd")
+        : (existing?.maxBudgetUsd ?? null);
+    const estimatedAttemptCostUsd =
+      input.estimatedAttemptCostUsd !== undefined
+        ? normalizeOptionalNonNegativeUsd(input.estimatedAttemptCostUsd, "estimated_attempt_cost_usd")
+        : (existing?.estimatedAttemptCostUsd ?? null);
+    const hardCapEnforced = input.hardCapEnforced ?? existing?.hardCapEnforced ?? false;
+    const countTimeAcceptedDbVal: number | null =
+      input.countAndTimeLimitsAccepted === null
+        ? null
+        : input.countAndTimeLimitsAccepted !== undefined
+          ? (input.countAndTimeLimitsAccepted ? 1 : 0)
+          : existing !== null
+            ? (existing.legacyPreV04CPolicy === true ? null : (existing.countAndTimeLimitsAccepted ? 1 : 0))
+            : 0;
     this.db
       .prepare(
         `INSERT INTO v02c_task_policies (
           task_id, max_stage_ms, max_task_ms, max_rework_rounds, max_role_starts,
-          max_safe_retries, decision_ttl_ms, profile_binding, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          max_safe_retries, decision_ttl_ms, profile_binding,
+          budget_mode, max_budget_usd, estimated_attempt_cost_usd, hard_cap_enforced, count_time_accepted,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(task_id) DO UPDATE SET
           max_stage_ms = excluded.max_stage_ms,
           max_task_ms = excluded.max_task_ms,
@@ -2666,6 +2880,11 @@ export class SqliteStateStore {
           max_role_starts = excluded.max_role_starts,
           max_safe_retries = excluded.max_safe_retries,
           decision_ttl_ms = excluded.decision_ttl_ms,
+          budget_mode = excluded.budget_mode,
+          max_budget_usd = excluded.max_budget_usd,
+          estimated_attempt_cost_usd = excluded.estimated_attempt_cost_usd,
+          hard_cap_enforced = excluded.hard_cap_enforced,
+          count_time_accepted = excluded.count_time_accepted,
           updated_at = excluded.updated_at`,
       )
       .run(
@@ -2677,6 +2896,11 @@ export class SqliteStateStore {
         input.maxSafeRetries,
         input.decisionTtlMs,
         input.profileBinding,
+        budgetMode,
+        maxBudgetUsd,
+        estimatedAttemptCostUsd,
+        hardCapEnforced ? 1 : 0,
+        countTimeAcceptedDbVal,
         createdAt,
         now,
       );
@@ -2688,11 +2912,42 @@ export class SqliteStateStore {
   }
 
   getV02CTaskPolicy(taskId: string): V02CTaskPolicy | null {
+    return this.readBudgetPolicy(taskId, false);
+  }
+
+  private readBudgetPolicy(taskId: string, forUpdate: boolean): V02CTaskPolicy | null {
     this.ensureOpen();
-    const row = this.db
-      .prepare("SELECT * FROM v02c_task_policies WHERE task_id = ?")
-      .get(taskId) as SqlRow | undefined;
+    const query = this.db.prepare("SELECT * FROM v02c_task_policies WHERE task_id = ?");
+    let row: SqlRow | undefined;
+    try {
+      row = readUsageRows(() => query.get(taskId));
+    } catch (error) {
+      if (!(error instanceof InvalidUsageRowError) || forUpdate) throw error;
+      return null;
+    }
     if (row === undefined) return null;
+    try {
+      return this.decodeBudgetPolicy(row);
+    } catch {
+      // Missing and malformed policies both block authorization. Never upsert over corruption.
+      if (forUpdate) throw new Error("Cannot update an invalid persisted budget policy.");
+      return null;
+    }
+  }
+
+  private decodeBudgetPolicy(row: SqlRow): V02CTaskPolicy {
+    const rawBudgetMode = asNullableString(row, "budget_mode");
+    if (rawBudgetMode !== null && !isBudgetEnforcementMode(rawBudgetMode)) {
+      throw new Error(`StateStore invalid v02c_task_policies budget_mode: ${rawBudgetMode}`);
+    }
+    const rawHardCap = asNullableNumber(row, "hard_cap_enforced");
+    const rawCountTimeAccepted = asNullableNumber(row, "count_time_accepted");
+    const legacy = rawCountTimeAccepted === null && rawBudgetMode === null && rawHardCap === null &&
+      row["max_budget_usd"] == null && row["estimated_attempt_cost_usd"] == null;
+    if (!legacy && (rawBudgetMode === null || (rawHardCap !== 0 && rawHardCap !== 1) ||
+        (rawCountTimeAccepted !== 0 && rawCountTimeAccepted !== 1))) {
+      throw new Error("Incomplete or invalid budget policy flags.");
+    }
     return {
       taskId: asString(row, "task_id"),
       maxStageMs: asNumber(row, "max_stage_ms"),
@@ -2702,6 +2957,12 @@ export class SqliteStateStore {
       maxSafeRetries: asNumber(row, "max_safe_retries"),
       decisionTtlMs: asNumber(row, "decision_ttl_ms"),
       profileBinding: asNullableString(row, "profile_binding"),
+      budgetMode: rawBudgetMode ?? "count_and_time",
+      maxBudgetUsd: asNullableNumber(row, "max_budget_usd"),
+      estimatedAttemptCostUsd: asNullableNumber(row, "estimated_attempt_cost_usd"),
+      hardCapEnforced: rawHardCap === 1,
+      countAndTimeLimitsAccepted: rawCountTimeAccepted === 1,
+      ...(legacy ? { legacyPreV04CPolicy: true } : {}),
       createdAt: asString(row, "created_at"),
       updatedAt: asString(row, "updated_at"),
     };
@@ -2715,21 +2976,56 @@ export class SqliteStateStore {
     readonly role?: NodeRole | null;
     readonly category: V02CUsageLedgerEntry["category"];
     readonly units?: number;
+    readonly cliLaunches?: number | null;
     readonly modelApiRequests?: number | null;
     readonly safeRetry?: boolean;
     readonly logicalRound?: number | null;
+    readonly requestedModel?: string | null;
+    readonly returnedModel?: string | null;
+    readonly verifiedUpstreamModel?: string | null;
+    readonly modelVerificationStatus?: ModelVerificationStatus | null;
+    readonly inputTokens?: number | null;
+    readonly outputTokens?: number | null;
+    readonly cacheReadTokens?: number | null;
+    readonly cacheCreationTokens?: number | null;
+    readonly totalTokens?: number | null;
+    readonly usageSource?: UsageDataSource | null;
+    readonly billingMode?: BillingMode | null;
+    readonly costSource?: CostBasis | UsageDataSource | null;
+    readonly reservedCostUsd?: number | null;
+    readonly settledCostUsd?: number | null;
+    readonly settlementStatus?: LedgerSettlementStatus;
     readonly startedAt: string;
     readonly createdAt?: string;
   }): V02CUsageLedgerEntry {
     this.ensureOpen();
     const createdAt = input.createdAt ?? new Date().toISOString();
+    const cliLaunches = normalizeOptionalNonNegativeInt(
+      input.cliLaunches !== undefined ? input.cliLaunches : input.category === "programmatic_verify" ? 0 : null,
+      "cli_launches",
+    );
+    const modelApiRequests =
+      input.modelApiRequests === null
+        ? -1
+        : input.modelApiRequests === undefined
+          ? 0
+          : (normalizeOptionalNonNegativeInt(input.modelApiRequests, "model_api_requests") ?? 0);
+    const reservedCostUsd = normalizeOptionalNonNegativeUsd(input.reservedCostUsd, "reserved_cost_usd");
+    const rawSettledCostUsd = normalizeOptionalNonNegativeUsd(input.settledCostUsd, "settled_cost_usd");
+    const trustedInitialCost = rawSettledCostUsd !== null && isTrustedSettlementCostSource(input.costSource ?? null);
+    const settledCostUsd = trustedInitialCost ? rawSettledCostUsd : null;
+    const settlementStatus: LedgerSettlementStatus = input.settlementStatus ?? "reserved";
+    const unknownCost = settledCostUsd === null ? 1 : 0;
     this.db
       .prepare(
         `INSERT INTO v02c_usage_ledger (
           quota_key, task_id, node_id, attempt_id, role, category, units,
-          model_api_requests, safe_retry, logical_round, started_at,
-          finished_at, elapsed_ms, unknown_cost, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, 1, ?)
+          cli_launches, model_api_requests, safe_retry, logical_round,
+          requested_model, returned_model, verified_upstream_model, model_verification_status,
+          input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, total_tokens,
+          usage_source, billing_mode, cost_source, reserved_cost_usd, settled_cost_usd, settlement_status,
+          started_at, finished_at, elapsed_ms, unknown_cost, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)
         ON CONFLICT(quota_key) DO NOTHING`,
       )
       .run(
@@ -2740,11 +3036,28 @@ export class SqliteStateStore {
         input.role ?? null,
         input.category,
         input.units ?? 1,
+        cliLaunches,
         // Existing V02-C databases require a NOT NULL integer. Reserve -1 for unknown.
-        input.modelApiRequests === null ? -1 : input.modelApiRequests ?? 0,
+        modelApiRequests,
         input.safeRetry === true ? 1 : 0,
         input.logicalRound ?? null,
+        this.sanitizeNullableText(input.requestedModel),
+        this.sanitizeNullableText(input.returnedModel),
+        this.sanitizeNullableText(input.verifiedUpstreamModel),
+        input.modelVerificationStatus ?? null,
+        normalizeOptionalNonNegativeInt(input.inputTokens, "input_tokens"),
+        normalizeOptionalNonNegativeInt(input.outputTokens, "output_tokens"),
+        normalizeOptionalNonNegativeInt(input.cacheReadTokens, "cache_read_tokens"),
+        normalizeOptionalNonNegativeInt(input.cacheCreationTokens, "cache_creation_tokens"),
+        normalizeOptionalNonNegativeInt(input.totalTokens, "total_tokens"),
+        input.usageSource ?? null,
+        input.billingMode ?? null,
+        input.costSource ?? null,
+        reservedCostUsd,
+        settledCostUsd,
+        settlementStatus,
         input.startedAt,
+        unknownCost,
         createdAt,
       );
     const stored = this.getV02CUsageEntry(input.quotaKey);
@@ -2756,33 +3069,196 @@ export class SqliteStateStore {
 
   getV02CUsageEntry(quotaKey: string): V02CUsageLedgerEntry | null {
     this.ensureOpen();
-    const row = this.db
+    const row = readUsageRows(() => this.db
       .prepare("SELECT * FROM v02c_usage_ledger WHERE quota_key = ?")
-      .get(quotaKey) as SqlRow | undefined;
+      .get(quotaKey));
     return row !== undefined ? parseV02CUsageRow(row) : null;
   }
 
   listV02CUsage(taskId: string): readonly V02CUsageLedgerEntry[] {
     this.ensureOpen();
-    const rows = this.db
+    const rows = readUsageRows(() => this.db
       .prepare("SELECT * FROM v02c_usage_ledger WHERE task_id = ? ORDER BY created_at ASC, quota_key ASC")
-      .all(taskId) as SqlRow[];
+      .all(taskId));
     return rows.map(parseV02CUsageRow);
   }
 
-  completeV02CUsage(attemptId: string, elapsedMs: number, finishedAt: string): V02CUsageLedgerEntry | null {
+  settleV02CUsage(input: {
+    readonly attemptId: string;
+    readonly elapsedMs: number;
+    readonly finishedAt: string;
+    readonly releaseReservation?: boolean;
+    readonly keepReservation?: boolean;
+    readonly cliLaunches?: number | null;
+    readonly modelApiRequests?: number | null;
+    readonly requestedModel?: string | null;
+    readonly returnedModel?: string | null;
+    readonly verifiedUpstreamModel?: string | null;
+    readonly modelVerificationStatus?: ModelVerificationStatus | null;
+    readonly inputTokens?: number | null;
+    readonly outputTokens?: number | null;
+    readonly cacheReadTokens?: number | null;
+    readonly cacheCreationTokens?: number | null;
+    readonly totalTokens?: number | null;
+    readonly usageSource?: UsageDataSource | null;
+    readonly billingMode?: BillingMode | null;
+    readonly costSource?: CostBasis | UsageDataSource | null;
+    readonly settledCostUsd?: number | null;
+  }): { readonly settled: boolean; readonly idempotent: boolean; readonly entry: V02CUsageLedgerEntry | null } {
     this.ensureOpen();
-    this.db
+    const existingRow = readUsageRows(() => this.db
+      .prepare("SELECT * FROM v02c_usage_ledger WHERE attempt_id = ?")
+      .get(input.attemptId));
+    if (existingRow === undefined) {
+      return { settled: false, idempotent: false, entry: null };
+    }
+    const existing = parseV02CUsageRow(existingRow);
+    const elapsedMs = Math.max(0, Math.floor(input.elapsedMs));
+    const nextCliLaunches =
+      input.cliLaunches !== undefined
+        ? normalizeOptionalNonNegativeInt(input.cliLaunches, "cli_launches")
+        : existing.cliLaunches;
+    const nextModelApiRequests =
+      input.modelApiRequests !== undefined
+        ? (input.modelApiRequests === null
+            ? -1
+            : (normalizeOptionalNonNegativeInt(input.modelApiRequests, "model_api_requests") ?? 0))
+        : (existing.modelApiRequests === null ? -1 : existing.modelApiRequests);
+    const nextRequestedModel =
+      input.requestedModel !== undefined ? this.sanitizeNullableText(input.requestedModel) : existing.requestedModel;
+    const nextReturnedModel =
+      input.returnedModel !== undefined ? this.sanitizeNullableText(input.returnedModel) : existing.returnedModel;
+    const nextVerifiedUpstreamModel =
+      input.verifiedUpstreamModel !== undefined
+        ? this.sanitizeNullableText(input.verifiedUpstreamModel)
+        : existing.verifiedUpstreamModel;
+    const nextModelVerificationStatus =
+      input.modelVerificationStatus !== undefined ? input.modelVerificationStatus : existing.modelVerificationStatus;
+    const nextInputTokens =
+      input.inputTokens !== undefined
+        ? normalizeOptionalNonNegativeInt(input.inputTokens, "input_tokens")
+        : existing.inputTokens;
+    const nextOutputTokens =
+      input.outputTokens !== undefined
+        ? normalizeOptionalNonNegativeInt(input.outputTokens, "output_tokens")
+        : existing.outputTokens;
+    const nextCacheReadTokens =
+      input.cacheReadTokens !== undefined
+        ? normalizeOptionalNonNegativeInt(input.cacheReadTokens, "cache_read_tokens")
+        : existing.cacheReadTokens;
+    const nextCacheCreationTokens =
+      input.cacheCreationTokens !== undefined
+        ? normalizeOptionalNonNegativeInt(input.cacheCreationTokens, "cache_creation_tokens")
+        : existing.cacheCreationTokens;
+    const nextTotalTokens =
+      input.totalTokens !== undefined
+        ? normalizeOptionalNonNegativeInt(input.totalTokens, "total_tokens")
+        : existing.totalTokens;
+    const nextUsageSource = input.usageSource !== undefined ? input.usageSource : existing.usageSource;
+    const nextBillingMode = input.billingMode !== undefined ? input.billingMode : existing.billingMode;
+    const nextCostSource = input.costSource !== undefined ? input.costSource : existing.costSource;
+    const rawCandidateCostUsd =
+      input.releaseReservation === true || input.keepReservation === true
+        ? null
+        : input.settledCostUsd !== undefined
+          ? normalizeOptionalNonNegativeUsd(input.settledCostUsd, "settled_cost_usd")
+          : existing.settledCostUsd;
+    const verifiedCost =
+      rawCandidateCostUsd !== null && isTrustedSettlementCostSource(nextCostSource);
+    const nextSettledCostUsd = verifiedCost ? rawCandidateCostUsd : null;
+    const nextSettlementStatus: LedgerSettlementStatus =
+      input.releaseReservation === true
+        ? "released"
+        : input.keepReservation === true
+          ? "reserved"
+          : !verifiedCost && existing.reservedCostUsd !== null
+            ? "reserved"
+            : "settled";
+    const nextUnknownCost = nextSettledCostUsd === null ? 1 : 0;
+    const matchesSettlement = (row: V02CUsageLedgerEntry): boolean =>
+      row.finishedAt === input.finishedAt && row.elapsedMs === elapsedMs &&
+      row.cliLaunches === nextCliLaunches && row.modelApiRequests === (nextModelApiRequests === -1 ? null : nextModelApiRequests) &&
+      row.requestedModel === nextRequestedModel && row.returnedModel === nextReturnedModel &&
+      row.verifiedUpstreamModel === nextVerifiedUpstreamModel && row.modelVerificationStatus === nextModelVerificationStatus &&
+      row.inputTokens === nextInputTokens && row.outputTokens === nextOutputTokens &&
+      row.cacheReadTokens === nextCacheReadTokens && row.cacheCreationTokens === nextCacheCreationTokens &&
+      row.totalTokens === nextTotalTokens && row.usageSource === nextUsageSource && row.billingMode === nextBillingMode &&
+      row.costSource === nextCostSource && row.settledCostUsd === nextSettledCostUsd &&
+      row.settlementStatus === nextSettlementStatus && row.unknownCost === (nextUnknownCost === 1);
+    if (existing.finishedAt !== null || existing.settlementStatus !== "reserved") {
+      return { settled: false, idempotent: matchesSettlement(existing), entry: existing };
+    }
+    const updateRes = this.db
       .prepare(
         `UPDATE v02c_usage_ledger
-         SET elapsed_ms = ?, finished_at = ?
-         WHERE attempt_id = ? AND finished_at IS NULL`,
+         SET elapsed_ms = ?,
+             finished_at = ?,
+             cli_launches = ?,
+             model_api_requests = ?,
+             requested_model = ?,
+             returned_model = ?,
+             verified_upstream_model = ?,
+             model_verification_status = ?,
+             input_tokens = ?,
+             output_tokens = ?,
+             cache_read_tokens = ?,
+             cache_creation_tokens = ?,
+             total_tokens = ?,
+             usage_source = ?,
+             billing_mode = ?,
+             cost_source = ?,
+             settled_cost_usd = ?,
+             settlement_status = ?,
+             unknown_cost = ?
+         WHERE attempt_id = ?
+           AND finished_at IS NULL
+           AND (settlement_status IS NULL OR settlement_status = 'reserved')`,
       )
-      .run(Math.max(0, Math.floor(elapsedMs)), finishedAt, attemptId);
-    const row = this.db
+      .run(
+        elapsedMs,
+        input.finishedAt,
+        nextCliLaunches,
+        nextModelApiRequests,
+        nextRequestedModel,
+        nextReturnedModel,
+        nextVerifiedUpstreamModel,
+        nextModelVerificationStatus,
+        nextInputTokens,
+        nextOutputTokens,
+        nextCacheReadTokens,
+        nextCacheCreationTokens,
+        nextTotalTokens,
+        nextUsageSource,
+        nextBillingMode,
+        nextCostSource,
+        nextSettledCostUsd,
+        nextSettlementStatus,
+        nextUnknownCost,
+        input.attemptId,
+      );
+    const updatedRow = readUsageRows(() => this.db
       .prepare("SELECT * FROM v02c_usage_ledger WHERE attempt_id = ?")
-      .get(attemptId) as SqlRow | undefined;
-    return row !== undefined ? parseV02CUsageRow(row) : null;
+      .get(input.attemptId));
+    const updated = updatedRow !== undefined ? parseV02CUsageRow(updatedRow) : null;
+    return {
+      settled: Number(updateRes.changes) === 1 && updated !== null && matchesSettlement(updated),
+      idempotent: Number(updateRes.changes) === 0 && updated !== null && matchesSettlement(updated),
+      entry: updated,
+    };
+  }
+
+  completeV02CUsage(
+    attemptId: string,
+    elapsedMs: number,
+    finishedAt: string,
+    details?: Omit<Parameters<SqliteStateStore["settleV02CUsage"]>[0], "attemptId" | "elapsedMs" | "finishedAt">,
+  ): V02CUsageLedgerEntry | null {
+    return this.settleV02CUsage({
+      attemptId,
+      elapsedMs,
+      finishedAt,
+      ...(details ?? {}),
+    }).entry;
   }
 
   insertV02CDecision(input: {

@@ -64,10 +64,15 @@ async function externalRoleOptions(flags: TaskCliFlags, task: TaskRecord | null)
   if (!designer && !tester && !developer && !reviewer && !flags.allowRealExecution && !task?.configSnapshot["sourceMode"]) return {};
   if (!designer || !tester || !developer || !reviewer || !flags.allowRealExecution)
     throw new Error("V02 external run/resume requires all four role configs and renewed --allow-real-execution.");
+  if (!task && !flags.acceptCountAndTimeLimits)
+    throw new Error("count_and_time_acceptance_required: new external tasks require --accept-count-and-time-limits.");
   if (flags.guidelines || flags.v02cScenario || flags.repoPath) throw new Error("External fixture only: no overrides.");
   const profiles = await loadV02RealRoleProfiles({ designer, tester, developer, reviewer },
     flags.timeoutMs !== undefined ? { timeoutMsOverride: flags.timeoutMs } : {});
-  return { external: { profiles, authorized: true } };
+  return {
+    external: { profiles, authorized: true },
+    ...(!task ? { budgetPolicy: { countAndTimeLimitsAccepted: flags.acceptCountAndTimeLimits === true } } : {}),
+  };
 }
 
 export interface TaskCliFlags {
@@ -98,6 +103,7 @@ export interface TaskCliFlags {
   readonly reviewerConfigPath?: string;
   readonly independencePolicy: IndependencePolicy;
   readonly independencePolicyExplicit?: boolean;
+  readonly acceptCountAndTimeLimits?: boolean;
   readonly allowRealExecution: boolean;
   readonly scenario: MockScenario;
   readonly timeoutMs?: number;

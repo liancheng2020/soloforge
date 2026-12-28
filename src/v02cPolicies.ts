@@ -7,7 +7,19 @@ import {
   V02B_FROZEN_REQUIREMENT_SUMMARY,
 } from "./v02bFixture.js";
 import {
+  BUDGET_ENFORCEMENT_MODES,
+  USAGE_LEDGER_ROLES,
   V02C_LIMIT_DEFAULTS,
+  type BudgetEnforcementMode,
+  type BudgetGuardrailSummary,
+  type BudgetPolicyConfig,
+  type ExecutorBudgetCapability,
+  type MonetaryBudgetSummary,
+  type UsageAttemptDetail,
+  type UsageCompleteness,
+  type UsageRoleBreakdown,
+  type UsageTokenTotals,
+  type V02CBudgetPolicyInput,
   type V02CDecisionOption,
   type V02CDisagreementCategory,
   type V02CFailureObservation,
@@ -16,12 +28,13 @@ import {
   type V02CTaskPolicy,
   type V02CUsageLedgerEntry,
   type V02CUsageSummary,
+  type V02CUsageSummaryCostBasis,
   type V02CFaults,
   type V02CScenario,
 } from "./v02cTypes.js";
 import type { CandidateRecord, EvidenceRecord, NodeRole } from "./stateTypes.js";
 import type { SqliteStateStore } from "./stateStore.js";
-import { AGENT_ROLES, type AgentRole, isRecord, type FailureCode } from "./types.js";
+import { AGENT_ROLES, type AgentRole, type RoleParticipantSummary, isRecord, type FailureCode } from "./types.js";
 
 type StoredRoleLaunchLimits = Readonly<Partial<Record<AgentRole, number>>>;
 
@@ -147,12 +160,360 @@ export function emptyRoleStarts(): Record<NodeRole, number> {
   return { designer: 0, developer: 0, tester: 0, reviewer: 0, verifier: 0 };
 }
 
+export const MAX_BUDGET_USD_CEILING = 10_000;
+
+export function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+export const TRUSTED_VERIFIABLE_COST_SOURCES: ReadonlySet<string> = new Set<string>([
+  "verified_actual",
+  "cli_reported",
+]);
+
+export function isTrustedVerifiableCostSource(source: string | null | undefined): boolean {
+  return typeof source === "string" && TRUSTED_VERIFIABLE_COST_SOURCES.has(source);
+}
+
+export function isEntryCostVerified(entry: Pick<V02CUsageLedgerEntry, "settledCostUsd" | "unknownCost" | "settlementStatus" | "costSource">): boolean {
+  return (
+    entry.settlementStatus === "settled" &&
+    entry.settledCostUsd !== null &&
+    Number.isFinite(entry.settledCostUsd) &&
+    entry.settledCostUsd >= 0 &&
+    !entry.unknownCost &&
+    isTrustedVerifiableCostSource(entry.costSource)
+  );
+}
+
+export const DEFAULT_UNVERIFIED_EXECUTOR_CAPABILITY: ExecutorBudgetCapability = {
+  hardCapEnforced: false,
+  verified: false,
+  source: "unverified_default",
+  note: "No trusted executor capability proof was supplied for hard monetary cap enforcement.",
+};
+
+export function defaultBudgetPolicyConfig(): BudgetPolicyConfig {
+  return {
+    enforcementMode: "count_and_time",
+    maxBudgetUsd: null,
+    estimatedAttemptCostUsd: null,
+    hardCapEnforced: false,
+    countAndTimeLimitsAccepted: false,
+  };
+}
+
+export function budgetPolicyFromTaskPolicy(policy?: V02CTaskPolicy | null): BudgetPolicyConfig {
+  if (policy === undefined || policy === null) {
+    return defaultBudgetPolicyConfig();
+  }
+  return {
+    enforcementMode: policy.budgetMode,
+    maxBudgetUsd: policy.maxBudgetUsd,
+    estimatedAttemptCostUsd: policy.estimatedAttemptCostUsd,
+    hardCapEnforced: policy.hardCapEnforced,
+    countAndTimeLimitsAccepted: policy.countAndTimeLimitsAccepted,
+  };
+}
+
+export function buildBudgetGuardrailSummary(config: BudgetPolicyConfig): BudgetGuardrailSummary {
+  const unattendedStrictMonetaryAllowed = config.hardCapEnforced;
+  const policyNote =
+    config.enforcementMode === "strict_monetary"
+      ? unattendedStrictMonetaryAllowed
+        ? `严格金额预算模式已启用（硬性金额上限已强制，总上限 $${String(config.maxBudgetUsd)} USD，单次预留上限 $${String(config.estimatedAttemptCostUsd)} USD）。`
+        : "当前工具/连接无法强制执行硬性金额上限，禁止严格金额预算无人值守模式；请改用用户明确接受的次数与时间限额。"
+      : config.hardCapEnforced
+        ? "当前使用次数与时间限额模式，工具支持硬性金额上限。"
+        : config.countAndTimeLimitsAccepted
+          ? "当前工具/连接无法强制执行硬性金额上限，已禁止严格金额预算无人值守模式；当前按用户明确接受的次数与时间限额运行。"
+          : "当前工具/连接无法强制执行硬性金额上限，启动前必须由用户明确接受次数与时间限额。";
+  return {
+    ...config,
+    unattendedStrictMonetaryAllowed,
+    policyNote,
+  };
+}
+
+export function resolveV02CBudgetPolicy(
+  input?: V02CBudgetPolicyInput,
+  executorCapability: ExecutorBudgetCapability = DEFAULT_UNVERIFIED_EXECUTOR_CAPABILITY,
+): {
+  readonly ok: true;
+  readonly policy: BudgetPolicyConfig;
+} | {
+  readonly ok: false;
+  readonly failureCode: "budget_limit_exceeded" | "strict_monetary_budget_unsupported" | "count_and_time_acceptance_required";
+  readonly reason: string;
+} {
+  const enforcementMode: BudgetEnforcementMode = input?.enforcementMode ?? "count_and_time";
+  if (!(BUDGET_ENFORCEMENT_MODES as readonly string[]).includes(enforcementMode)) {
+    return {
+      ok: false,
+      failureCode: "budget_limit_exceeded",
+      reason: `Unsupported budget enforcementMode: ${String(enforcementMode)}.`,
+    };
+  }
+  const rawMax = input?.maxBudgetUsd ?? null;
+  let maxBudgetUsd: number | null = null;
+  if (rawMax !== null) {
+    if (typeof rawMax !== "number" || !Number.isFinite(rawMax) || rawMax <= 0 || rawMax > MAX_BUDGET_USD_CEILING) {
+      return {
+        ok: false,
+        failureCode: "budget_limit_exceeded",
+        reason: `maxBudgetUsd must be a positive finite number <= ${String(MAX_BUDGET_USD_CEILING)} (got ${String(rawMax)}).`,
+      };
+    }
+    maxBudgetUsd = roundUsd(rawMax);
+  }
+  const rawEstimate = input?.estimatedAttemptCostUsd ?? null;
+  let estimatedAttemptCostUsd: number | null = null;
+  if (rawEstimate !== null) {
+    if (
+      typeof rawEstimate !== "number" ||
+      !Number.isFinite(rawEstimate) ||
+      rawEstimate <= 0 ||
+      rawEstimate > MAX_BUDGET_USD_CEILING
+    ) {
+      return {
+        ok: false,
+        failureCode: "budget_limit_exceeded",
+        reason: `estimatedAttemptCostUsd must be a positive finite number <= ${String(MAX_BUDGET_USD_CEILING)} (got ${String(rawEstimate)}).`,
+      };
+    }
+    estimatedAttemptCostUsd = roundUsd(rawEstimate);
+  }
+  if (maxBudgetUsd !== null && estimatedAttemptCostUsd !== null && estimatedAttemptCostUsd > maxBudgetUsd) {
+    return {
+      ok: false,
+      failureCode: "budget_limit_exceeded",
+      reason: `estimatedAttemptCostUsd (${String(estimatedAttemptCostUsd)}) cannot exceed maxBudgetUsd (${String(maxBudgetUsd)}).`,
+    };
+  }
+  // Never trust caller-supplied input.hardCapEnforced; derive strictly from verified executor capability.
+  const hardCapEnforced = executorCapability.verified === true && executorCapability.hardCapEnforced === true;
+  // Missing or declined acceptance MUST NOT be recorded as accepted.
+  const countAndTimeLimitsAccepted = input?.countAndTimeLimitsAccepted === true;
+  if (enforcementMode === "strict_monetary") {
+    if (!hardCapEnforced) {
+      return {
+        ok: false,
+        failureCode: "strict_monetary_budget_unsupported",
+        reason: "当前执行工具或服务商无法提供可信的硬性金额上限能力，禁止启用严格金额预算无人值守模式；仅允许采用用户明确接受的次数与时间限额。",
+      };
+    }
+    if (maxBudgetUsd === null) {
+      return {
+        ok: false,
+        failureCode: "budget_limit_exceeded",
+        reason: "严格金额预算模式必须配置正数金额上限（maxBudgetUsd）。",
+      };
+    }
+    if (estimatedAttemptCostUsd === null) {
+      return {
+        ok: false,
+        failureCode: "budget_limit_exceeded",
+        reason: "严格金额预算模式必须提供单次可估算费用上限（estimatedAttemptCostUsd）以执行调用前原子预留。",
+      };
+    }
+  } else if (!hardCapEnforced && !countAndTimeLimitsAccepted) {
+    return {
+      ok: false,
+      failureCode: "count_and_time_acceptance_required",
+      reason: "工具无法强制执行硬性金额上限，必须由用户明确接受次数与时间限额后才允许启动（缺失或拒绝均不得记为已同意）。",
+    };
+  }
+  return {
+    ok: true,
+    policy: {
+      enforcementMode,
+      maxBudgetUsd,
+      estimatedAttemptCostUsd,
+      hardCapEnforced,
+      countAndTimeLimitsAccepted,
+    },
+  };
+}
+
+function aggregateNullableInts(
+  values: readonly (number | null)[],
+): {
+  readonly total: number | null;
+  readonly subtotal: number | null;
+  readonly completeness: UsageCompleteness;
+  readonly knownCount: number;
+  readonly unknownCount: number;
+} {
+  if (values.length === 0) {
+    return { total: null, subtotal: null, completeness: "unknown", knownCount: 0, unknownCount: 0 };
+  }
+  let sum = 0;
+  let knownCount = 0;
+  let unknownCount = 0;
+  for (const val of values) {
+    if (val === null) {
+      unknownCount += 1;
+    } else {
+      sum += val;
+      knownCount += 1;
+    }
+  }
+  if (knownCount === 0) {
+    return { total: null, subtotal: null, completeness: "unknown", knownCount: 0, unknownCount };
+  }
+  if (unknownCount > 0) {
+    return { total: null, subtotal: sum, completeness: "partial", knownCount, unknownCount };
+  }
+  return { total: sum, subtotal: sum, completeness: "complete", knownCount, unknownCount: 0 };
+}
+
+function aggregateKnownUsd(
+  entries: readonly V02CUsageLedgerEntry[],
+): {
+  readonly totalUsd: number | null;
+  readonly subtotalUsd: number | null;
+  readonly completeness: UsageCompleteness;
+  readonly knownCount: number;
+  readonly unknownCount: number;
+  readonly costSources: readonly string[];
+  readonly costBasis: V02CUsageSummaryCostBasis;
+} {
+  const billable = entries.filter(
+    (entry) => entry.category === "role_start" && entry.settlementStatus !== "released",
+  );
+  if (billable.length === 0) {
+    return {
+      totalUsd: null,
+      subtotalUsd: null,
+      completeness: "unknown",
+      knownCount: 0,
+      unknownCount: 0,
+      costSources: [],
+      costBasis: "unknown",
+    };
+  }
+  let sum = 0;
+  let knownCount = 0;
+  let unknownCount = 0;
+  const sourceSet = new Set<string>();
+  const knownSourceSet = new Set<string>();
+  for (const entry of billable) {
+    if (entry.costSource !== null) {
+      sourceSet.add(entry.costSource);
+    }
+    if (isEntryCostVerified(entry) && entry.settledCostUsd !== null && entry.costSource !== null) {
+      sum += entry.settledCostUsd;
+      knownCount += 1;
+      knownSourceSet.add(entry.costSource);
+    } else {
+      unknownCount += 1;
+    }
+  }
+  const costSources = [...sourceSet];
+  if (knownCount === 0) {
+    return {
+      totalUsd: null,
+      subtotalUsd: null,
+      completeness: "unknown",
+      knownCount: 0,
+      unknownCount,
+      costSources,
+      costBasis: "unknown",
+    };
+  }
+  const rounded = roundUsd(sum);
+  if (unknownCount > 0) {
+    return {
+      totalUsd: null,
+      subtotalUsd: rounded,
+      completeness: "partial",
+      knownCount,
+      unknownCount,
+      costSources,
+      costBasis: "partial_subtotal",
+    };
+  }
+  const costBasis: V02CUsageSummaryCostBasis = [...knownSourceSet].every((src) => src === "verified_actual")
+    ? "verified_actual"
+    : "cli_reported";
+  return {
+    totalUsd: rounded,
+    subtotalUsd: rounded,
+    completeness: "complete",
+    knownCount,
+    unknownCount: 0,
+    costSources,
+    costBasis,
+  };
+}
+
+// Pre-V04-C entries lack the entire metering extension, not just one nullable counter.
+export function lacksUsageExtension(row: UsageAttemptDetail): boolean {
+  return row.cliLaunches === (row.category === "programmatic_verify" ? 0 : null) &&
+    row.requestedModel === null && row.returnedModel === null && row.verifiedUpstreamModel === null &&
+    row.modelVerificationStatus === null && row.usageSource === null && row.billingMode === null &&
+    row.inputTokens === null && row.outputTokens === null && row.cacheReadTokens === null &&
+    row.cacheCreationTokens === null && row.totalTokens === null && row.costSource === null &&
+    row.reservedCostUsd === null && row.settledCostUsd === null;
+}
+
+export function matchesLegacyParticipantApi(row: UsageAttemptDetail, participant: RoleParticipantSummary): boolean {
+  // The old real CLI ledger could not measure API requests. Fake CLI never contacted a provider.
+  return participant.executionMode === "real_cli"
+    ? row.modelApiRequests === null
+    : row.modelApiRequests === 0 && (participant.usage.apiRequestCount ?? 0) === 0;
+}
+
+export function matchesParticipantUsage(row: UsageAttemptDetail, participant: RoleParticipantSummary): boolean {
+  const usage = participant.usage;
+  return row.attemptId === participant.runId && row.role === participant.role &&
+    row.cliLaunches === usage.cliLaunchCount &&
+    row.modelApiRequests === (usage.apiRequestCount ?? (participant.executionMode === "fake_cli" ? 0 : null)) &&
+    row.inputTokens === usage.inputTokens && row.outputTokens === usage.outputTokens &&
+    row.cacheReadTokens === usage.cacheReadInputTokens && row.cacheCreationTokens === usage.cacheCreationInputTokens &&
+    row.totalTokens === usage.totalTokens;
+}
+
+function toUsageAttemptDetail(entry: V02CUsageLedgerEntry): UsageAttemptDetail {
+  return {
+    quotaKey: entry.quotaKey,
+    nodeId: entry.nodeId,
+    attemptId: entry.attemptId,
+    role: entry.role,
+    category: entry.category,
+    units: entry.units,
+    logicalRound: entry.logicalRound,
+    safeRetry: entry.safeRetry,
+    cliLaunches: entry.cliLaunches,
+    modelApiRequests: entry.modelApiRequests,
+    requestedModel: entry.requestedModel,
+    returnedModel: entry.returnedModel,
+    verifiedUpstreamModel: entry.verifiedUpstreamModel,
+    modelVerificationStatus: entry.modelVerificationStatus,
+    inputTokens: entry.inputTokens,
+    outputTokens: entry.outputTokens,
+    cacheReadTokens: entry.cacheReadTokens,
+    cacheCreationTokens: entry.cacheCreationTokens,
+    totalTokens: entry.totalTokens,
+    usageSource: entry.usageSource,
+    billingMode: entry.billingMode,
+    costSource: entry.costSource,
+    reservedCostUsd: entry.reservedCostUsd,
+    settledCostUsd: entry.settledCostUsd,
+    settlementStatus: entry.settlementStatus,
+    elapsedMs: entry.elapsedMs,
+    startedAt: entry.startedAt,
+    finishedAt: entry.finishedAt,
+  };
+}
+
 export function summarizeV02CUsage(
   entries: readonly V02CUsageLedgerEntry[],
   limits: V02CLimits,
   roleMaxLaunches?: Readonly<Partial<Record<NodeRole, number>>>,
+  taskPolicy?: V02CTaskPolicy | BudgetPolicyConfig | null,
 ): V02CUsageSummary {
-  const byRole = emptyRoleStarts();
+  const byRoleCounts = emptyRoleStarts();
   const roleLaunchLimits: Record<NodeRole, number | null> = {
     designer: null,
     developer: null,
@@ -168,19 +529,44 @@ export function summarizeV02CUsage(
   let developerReworkRounds = 0;
   let programmaticVerifications = 0;
   let safeRetryAttempts = 0;
-  let modelApiRequests: number | null = 0;
   let elapsedExecutionMs = 0;
+  let reservedCostUsd = 0;
+  let unknownCostExposureUsd = 0;
+  let committedAccumulator = 0;
+  let finishedUnknownBillableCount = 0;
+  let runningUnreservedBillableCount = 0;
+  const roleEntries: V02CUsageLedgerEntry[] = [];
   for (const entry of entries) {
     elapsedExecutionMs += Math.max(0, entry.elapsedMs);
+    const verifiedCost = isEntryCostVerified(entry);
+    if (entry.settlementStatus === "reserved" && entry.reservedCostUsd !== null) {
+      reservedCostUsd += entry.reservedCostUsd;
+    }
+    if (entry.settlementStatus !== "released") {
+      if (verifiedCost && entry.settledCostUsd !== null) {
+        committedAccumulator += entry.settledCostUsd;
+      } else if (entry.reservedCostUsd !== null) {
+        committedAccumulator += entry.reservedCostUsd;
+      }
+      if (entry.finishedAt !== null && !verifiedCost && entry.reservedCostUsd !== null) {
+        unknownCostExposureUsd += entry.reservedCostUsd;
+      }
+    }
     if (entry.category === "role_start") {
+      roleEntries.push(entry);
       roleStarts += entry.units;
-      if (entry.modelApiRequests === null) modelApiRequests = null;
-      else if (modelApiRequests !== null) modelApiRequests += entry.modelApiRequests;
       if (entry.role !== null) {
-        byRole[entry.role] += entry.units;
+        byRoleCounts[entry.role] += entry.units;
       }
       if (entry.role === "developer" && (entry.logicalRound ?? 1) > 1) {
         developerReworkRounds += entry.units;
+      }
+      if (entry.settlementStatus !== "released") {
+        if (entry.finishedAt !== null && !verifiedCost) {
+          finishedUnknownBillableCount += 1;
+        } else if (entry.finishedAt === null && entry.reservedCostUsd === null && entry.units > 0) {
+          runningUnreservedBillableCount += 1;
+        }
       }
     } else {
       programmaticVerifications += entry.units;
@@ -189,26 +575,163 @@ export function summarizeV02CUsage(
       safeRetryAttempts += entry.units;
     }
   }
+
+  const cliAgg = roleEntries.length === 0
+    ? { total: 0, subtotal: 0, completeness: "complete" as UsageCompleteness, knownCount: 0, unknownCount: 0 }
+    : aggregateNullableInts(roleEntries.map((entry) => entry.cliLaunches));
+  const apiAgg = roleEntries.length === 0
+    ? { total: 0, subtotal: null, completeness: "complete" as UsageCompleteness, knownCount: 0, unknownCount: 0 }
+    : aggregateNullableInts(roleEntries.map((entry) => entry.modelApiRequests));
+
+  const totalTokenAgg = aggregateNullableInts(roleEntries.map((entry) => entry.totalTokens));
+  const inputTokenAgg = aggregateNullableInts(roleEntries.map((entry) => entry.inputTokens));
+  const outputTokenAgg = aggregateNullableInts(roleEntries.map((entry) => entry.outputTokens));
+  const cacheReadAgg = aggregateNullableInts(roleEntries.map((entry) => entry.cacheReadTokens));
+  const cacheCreateAgg = aggregateNullableInts(roleEntries.map((entry) => entry.cacheCreationTokens));
+  const tokens: UsageTokenTotals = {
+    inputTokens: inputTokenAgg.total,
+    outputTokens: outputTokenAgg.total,
+    cacheReadTokens: cacheReadAgg.total,
+    cacheCreationTokens: cacheCreateAgg.total,
+    totalTokens: totalTokenAgg.total,
+    knownTotalTokensSubtotal: totalTokenAgg.subtotal,
+    completeness: totalTokenAgg.completeness,
+    knownAttemptCount: totalTokenAgg.knownCount,
+    unknownAttemptCount: totalTokenAgg.unknownCount,
+  };
+
+  const costAgg = aggregateKnownUsd(entries);
+
+  const budgetConfig: BudgetPolicyConfig =
+    taskPolicy === undefined || taskPolicy === null
+      ? defaultBudgetPolicyConfig()
+      : "taskId" in taskPolicy
+        ? budgetPolicyFromTaskPolicy(taskPolicy)
+        : taskPolicy;
+  const guardrail = buildBudgetGuardrailSummary(budgetConfig);
+  const roundedReserved = roundUsd(reservedCostUsd);
+  const roundedUnknownExposure = roundUsd(unknownCostExposureUsd);
+  const settledKnownCostUsd = costAgg.subtotalUsd;
+  const committedCostUsd = roundUsd(committedAccumulator);
+  const hasMonetaryCap = budgetConfig.maxBudgetUsd !== null || budgetConfig.enforcementMode === "strict_monetary";
+  const hasUnverifiedMonetarySpend =
+    hasMonetaryCap && (finishedUnknownBillableCount > 0 || runningUnreservedBillableCount > 0);
+  const remainingBudgetUsd =
+    budgetConfig.maxBudgetUsd === null || hasUnverifiedMonetarySpend
+      ? null
+      : roundUsd(Math.max(0, budgetConfig.maxBudgetUsd - committedCostUsd));
+
+  const monetary: MonetaryBudgetSummary = {
+    enforcementMode: budgetConfig.enforcementMode,
+    maxBudgetUsd: budgetConfig.maxBudgetUsd,
+    estimatedAttemptCostUsd: budgetConfig.estimatedAttemptCostUsd,
+    hardCapEnforced: budgetConfig.hardCapEnforced,
+    unattendedStrictMonetaryAllowed: guardrail.unattendedStrictMonetaryAllowed,
+    countAndTimeLimitsAccepted: budgetConfig.countAndTimeLimitsAccepted,
+    reservedCostUsd: roundedReserved,
+    settledKnownCostUsd,
+    committedCostUsd,
+    remainingBudgetUsd,
+    unknownCostExposureUsd: roundedUnknownExposure,
+    hasUnverifiedMonetarySpend,
+    policyNote: guardrail.policyNote,
+  };
+
+  let costNote: string;
+  if (hasUnverifiedMonetarySpend) {
+    costNote = `存在 ${String(finishedUnknownBillableCount + runningUnreservedBillableCount)} 次费用缺失或来源不可信的角色尝试，未释放对应预留且无法核算剩余金额余额（显示未知，禁止继续金额受限派发）。`;
+  } else if (costAgg.completeness === "partial" && costAgg.subtotalUsd !== null) {
+    costNote = `仅统计到部分已知费用小计 $${costAgg.subtotalUsd.toFixed(6)} USD（${String(costAgg.knownCount)}/${String(costAgg.knownCount + costAgg.unknownCount)} 次角色尝试已知，其余 ${String(costAgg.unknownCount)} 次费用未知且不记为零，不代表完整总费用）。`;
+  } else if (costAgg.completeness === "complete" && costAgg.totalUsd !== null) {
+    costNote = `已按可核验用量结算 $${costAgg.totalUsd.toFixed(6)} USD（来源：${costAgg.costSources.join(", ") || costAgg.costBasis}）。`;
+  } else if (apiAgg.total === null) {
+    costNote = "Actual API requests and aggregate billing are unverified.";
+  } else {
+    costNote = "Offline mock/programmatic runs expose no verified monetary usage; cost is unknown and is never reported as zero.";
+  }
+
+  const remainingRoleLaunches: Record<NodeRole, number | null> = {
+    designer: roleLaunchLimits.designer === null ? null : Math.max(0, roleLaunchLimits.designer - byRoleCounts.designer),
+    developer: roleLaunchLimits.developer === null ? null : Math.max(0, roleLaunchLimits.developer - byRoleCounts.developer),
+    tester: roleLaunchLimits.tester === null ? null : Math.max(0, roleLaunchLimits.tester - byRoleCounts.tester),
+    reviewer: roleLaunchLimits.reviewer === null ? null : Math.max(0, roleLaunchLimits.reviewer - byRoleCounts.reviewer),
+    verifier: null,
+  };
+
+  const byRole: UsageRoleBreakdown[] = USAGE_LEDGER_ROLES.map((role) => {
+    const scoped = entries.filter((entry) => entry.role === role);
+    const roleScopedForBill = scoped.filter((entry) => entry.category === "role_start");
+    const roleElapsed = scoped.reduce((sum, entry) => sum + Math.max(0, entry.elapsedMs), 0);
+    const roleReserved = roundUsd(
+      scoped.reduce(
+        (sum, entry) => sum + (entry.settlementStatus === "reserved" && entry.reservedCostUsd !== null ? entry.reservedCostUsd : 0),
+        0,
+      ),
+    );
+    const roleCliAgg = role === "verifier"
+      ? { total: 0 }
+      : roleScopedForBill.length === 0
+        ? { total: 0 }
+        : aggregateNullableInts(roleScopedForBill.map((entry) => entry.cliLaunches));
+    const roleApiAgg = role === "verifier"
+      ? { total: 0, subtotal: null, completeness: "complete" as UsageCompleteness }
+      : roleScopedForBill.length === 0
+        ? { total: 0, subtotal: null, completeness: "complete" as UsageCompleteness }
+        : aggregateNullableInts(roleScopedForBill.map((entry) => entry.modelApiRequests));
+    const roleTokAgg = aggregateNullableInts(roleScopedForBill.map((entry) => entry.totalTokens));
+    const roleCostAgg = aggregateKnownUsd(scoped);
+    const requestedModels = [...new Set(scoped.map((e) => e.requestedModel).filter((v): v is string => v !== null))];
+    const modelVerificationStatuses: readonly string[] = [
+      ...new Set(scoped.map((e) => e.modelVerificationStatus).filter((v): v is NonNullable<typeof v> => v !== null)),
+    ];
+    return {
+      role,
+      roleStarts: byRoleCounts[role],
+      launchLimit: roleLaunchLimits[role],
+      remainingLaunches: remainingRoleLaunches[role],
+      cliLaunches: roleCliAgg.total,
+      modelApiRequests: roleApiAgg.total,
+      knownModelApiRequestsSubtotal: roleApiAgg.subtotal,
+      modelApiRequestsCompleteness: roleApiAgg.completeness,
+      elapsedExecutionMs: roleElapsed,
+      totalTokens: roleTokAgg.total,
+      knownTotalTokensSubtotal: roleTokAgg.subtotal,
+      tokensCompleteness: roleTokAgg.completeness,
+      costUsd: roleCostAgg.totalUsd,
+      knownCostSubtotalUsd: roleCostAgg.subtotalUsd,
+      costCompleteness: roleCostAgg.completeness,
+      reservedCostUsd: roleReserved,
+      requestedModels,
+      modelVerificationStatuses,
+      costSources: roleCostAgg.costSources,
+    };
+  });
+
   return {
     roleStarts,
-    roleStartsByRole: byRole,
+    roleStartsByRole: byRoleCounts,
     roleLaunchLimits,
-    remainingRoleLaunches: {
-      designer: roleLaunchLimits.designer === null ? null : Math.max(0, roleLaunchLimits.designer - byRole.designer),
-      developer: roleLaunchLimits.developer === null ? null : Math.max(0, roleLaunchLimits.developer - byRole.developer),
-      tester: roleLaunchLimits.tester === null ? null : Math.max(0, roleLaunchLimits.tester - byRole.tester),
-      reviewer: roleLaunchLimits.reviewer === null ? null : Math.max(0, roleLaunchLimits.reviewer - byRole.reviewer),
-      verifier: null,
-    },
+    remainingRoleLaunches,
     developerReworkRounds,
     programmaticVerifications,
     safeRetryAttempts,
-    modelApiRequests,
+    cliLaunches: cliAgg.total,
+    modelApiRequests: apiAgg.total,
+    knownModelApiRequestsSubtotal: apiAgg.subtotal,
+    modelApiRequestsCompleteness: apiAgg.completeness,
     elapsedExecutionMs,
-    costUsd: null,
-    costBasis: "unknown",
-    costNote: modelApiRequests === null ? "Actual API requests and aggregate billing are unverified."
-      : "Offline mock/programmatic runs expose no verified monetary usage; cost is unknown and is never reported as zero.",
+    tokens,
+    costUsd: costAgg.totalUsd,
+    knownCostSubtotalUsd: costAgg.subtotalUsd,
+    costCompleteness: costAgg.completeness,
+    costKnownAttemptCount: costAgg.knownCount,
+    costUnknownAttemptCount: costAgg.unknownCount,
+    costSources: costAgg.costSources,
+    costBasis: costAgg.costBasis,
+    costNote,
+    monetary,
+    byRole,
+    entries: entries.map(toUsageAttemptDetail),
     limits,
     remaining: {
       taskExecutionMs: Math.max(0, limits.maxTaskMs - elapsedExecutionMs),
@@ -220,8 +743,24 @@ export function summarizeV02CUsage(
 }
 
 export interface V02CDispatchQuotaDenial {
-  readonly failureCode: "execution_limit_exceeded" | "task_time_limit";
+  readonly failureCode:
+    | "execution_limit_exceeded"
+    | "task_time_limit"
+    | "budget_limit_exceeded"
+    | "strict_monetary_budget_unsupported"
+    | "count_and_time_acceptance_required"
+    | "monetary_cost_unverifiable";
   readonly reason: string;
+}
+
+// Old offline samples have no user budget input and cannot start an external process.
+export function isV02COfflineFixture(snapshot: Readonly<Record<string, unknown>>): boolean {
+  const workflow = snapshot["v02c"];
+  const binding = snapshot["v03b1"];
+  const budgets = isRecord(binding) ? binding["budgets"] : undefined;
+  return (snapshot["sourceMode"] ?? "mock") === "mock" &&
+    (!isRecord(workflow) || workflow["budgetPolicy"] === undefined) &&
+    (!isRecord(budgets) || budgets["policy"] === undefined);
 }
 
 export function checkV02CDispatchQuota(params: {
@@ -232,8 +771,30 @@ export function checkV02CDispatchQuota(params: {
   readonly logicalRound?: number;
   readonly safeRetry: boolean;
   readonly decisionContinuation?: boolean;
+  readonly budgetPolicy?: BudgetPolicyConfig | null;
+  readonly legacyPreV04CPolicy?: boolean;
+  readonly offlineFixture?: boolean;
+  readonly estimatedReserveCostUsd?: number | null;
 }): V02CDispatchQuotaDenial | null {
   const { usage } = params;
+  const policy = params.budgetPolicy ?? usage.monetary;
+  if (policy.enforcementMode === "strict_monetary" && !policy.hardCapEnforced) {
+    return {
+      failureCode: "strict_monetary_budget_unsupported",
+      reason: "Tool/provider cannot enforce a hard monetary cap; unattended strict monetary budget mode is forbidden. Use explicitly accepted count and time limits instead.",
+    };
+  }
+  if (
+    policy.enforcementMode === "count_and_time" &&
+    !policy.hardCapEnforced &&
+    policy.countAndTimeLimitsAccepted === false &&
+    params.legacyPreV04CPolicy !== true && params.offlineFixture !== true
+  ) {
+    return {
+      failureCode: "count_and_time_acceptance_required",
+      reason: "Count and time limits must be explicitly accepted by the user when hard monetary caps cannot be enforced.",
+    };
+  }
   if (usage.elapsedExecutionMs >= usage.limits.maxTaskMs) {
     return {
       failureCode: "task_time_limit",
@@ -267,6 +828,33 @@ export function checkV02CDispatchQuota(params: {
         failureCode: "execution_limit_exceeded",
         reason: `Developer rework quota exhausted (${String(usage.developerReworkRounds)}/${String(usage.limits.maxReworkRounds)}); refusing to dispatch rework round ${String(params.logicalRound)}.`,
       };
+    }
+    if (policy.maxBudgetUsd !== null) {
+      if (usage.monetary.hasUnverifiedMonetarySpend || usage.monetary.remainingBudgetUsd === null) {
+        return {
+          failureCode: "monetary_cost_unverifiable",
+          reason: "无法核算已发生费用与剩余金额余额（存在费用缺失或来源不可信的尝试），禁止以虚假余额继续执行金额受限任务。",
+        };
+      }
+      const reserveUsd = params.estimatedReserveCostUsd ?? policy.estimatedAttemptCostUsd ?? null;
+      if (policy.enforcementMode === "strict_monetary" && (reserveUsd === null || reserveUsd <= 0)) {
+        return {
+          failureCode: "budget_limit_exceeded",
+          reason: "Strict monetary budget requires an estimable upper-bound cost reservation before dispatch.",
+        };
+      }
+      if (usage.monetary.committedCostUsd >= policy.maxBudgetUsd) {
+        return {
+          failureCode: "budget_limit_exceeded",
+          reason: `Monetary budget exhausted: committed $${usage.monetary.committedCostUsd.toFixed(6)} USD reached frozen cap $${policy.maxBudgetUsd.toFixed(6)} USD.`,
+        };
+      }
+      if (reserveUsd !== null && roundUsd(usage.monetary.committedCostUsd + reserveUsd) > policy.maxBudgetUsd) {
+        return {
+          failureCode: "budget_limit_exceeded",
+          reason: `Insufficient monetary budget to reserve $${reserveUsd.toFixed(6)} USD (committed $${usage.monetary.committedCostUsd.toFixed(6)} USD / cap $${policy.maxBudgetUsd.toFixed(6)} USD); refusing to dispatch ${params.role ?? "role"}.`,
+        };
+      }
     }
   }
   if (params.safeRetry && usage.safeRetryAttempts >= usage.limits.maxSafeRetries) {

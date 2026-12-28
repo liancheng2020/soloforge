@@ -93,7 +93,7 @@ export function recoverInterruptedDecisionNotifications(
     const active: ActiveSendingNotificationEntry[] = [];
     const isolated: IsolatedSendingNotificationDiagnostic[] = [];
 
-    if (!hasDecisionNotificationsTable(db) || (allowedChannels !== null && allowedChannels.length === 0)) {
+    if (store.notificationSchemaInvalid || !hasDecisionNotificationsTable(db) || (allowedChannels !== null && allowedChannels.length === 0)) {
       return {
         recoveredAt: nowIso,
         scannedCount: 0,

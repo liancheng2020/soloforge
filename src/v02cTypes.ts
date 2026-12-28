@@ -1,5 +1,31 @@
-import type { V02CLimits } from "../shared/contracts/budget.js";
-export { V02C_LIMIT_DEFAULTS, type V02CLimits } from "../shared/contracts/budget.js";
+import type {
+  BudgetEnforcementMode,
+  LedgerSettlementStatus,
+  MonetaryBudgetSummary,
+  UsageAttemptDetail,
+  UsageCompleteness,
+  UsageRoleBreakdown,
+  UsageTokenTotals,
+  V02CLimits,
+} from "../shared/contracts/budget.js";
+export {
+  BUDGET_ENFORCEMENT_MODES,
+  LEDGER_SETTLEMENT_STATUSES,
+  USAGE_COMPLETENESS_VALUES,
+  USAGE_LEDGER_ROLES,
+  V02C_LIMIT_DEFAULTS,
+  type BudgetEnforcementMode,
+  type BudgetGuardrailSummary,
+  type BudgetPolicyConfig,
+  type LedgerSettlementStatus,
+  type MonetaryBudgetSummary,
+  type UsageAttemptDetail,
+  type UsageCompleteness,
+  type UsageLedgerRole,
+  type UsageRoleBreakdown,
+  type UsageTokenTotals,
+  type V02CLimits,
+} from "../shared/contracts/budget.js";
 import type {
   CandidateAuthorizationResult,
   CandidateStatus,
@@ -11,10 +37,14 @@ import type {
 } from "./stateTypes.js";
 import type {
   AgentRole,
+  BillingMode,
+  CostBasis,
   CrossModelIndependenceReport,
   IndependencePolicy,
+  ModelVerificationStatus,
   NumberedAcceptanceCriterion,
   RunStatus,
+  UsageDataSource,
 } from "./types.js";
 import type { V02BMinimalFailureHandoff } from "./v02bVerifier.js";
 
@@ -61,9 +91,31 @@ export const V02C_DECISION_STATUSES = [
 ] as const;
 export type V02CDecisionStatus = (typeof V02C_DECISION_STATUSES)[number];
 
+export interface ExecutorBudgetCapability {
+  readonly hardCapEnforced: boolean;
+  readonly verified: boolean;
+  readonly source: string;
+  readonly executorKind?: string;
+  readonly note?: string;
+}
+
+export interface V02CBudgetPolicyInput {
+  readonly enforcementMode?: BudgetEnforcementMode;
+  readonly maxBudgetUsd?: number | null;
+  readonly estimatedAttemptCostUsd?: number | null;
+  readonly hardCapEnforced?: boolean;
+  readonly countAndTimeLimitsAccepted?: boolean;
+}
+
 export interface V02CTaskPolicy extends V02CLimits {
   readonly profileBinding: string | null;
   readonly taskId: string;
+  readonly budgetMode: BudgetEnforcementMode;
+  readonly maxBudgetUsd: number | null;
+  readonly estimatedAttemptCostUsd: number | null;
+  readonly hardCapEnforced: boolean;
+  readonly countAndTimeLimitsAccepted: boolean;
+  readonly legacyPreV04CPolicy?: boolean;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -175,15 +227,39 @@ export interface V02CUsageLedgerEntry {
   readonly role: NodeRole | null;
   readonly category: "role_start" | "programmatic_verify";
   readonly units: number;
+  readonly cliLaunches: number | null;
   readonly modelApiRequests: number | null;
   readonly safeRetry: boolean;
   readonly logicalRound: number | null;
+  readonly requestedModel: string | null;
+  readonly returnedModel: string | null;
+  readonly verifiedUpstreamModel: string | null;
+  readonly modelVerificationStatus: ModelVerificationStatus | null;
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly cacheReadTokens: number | null;
+  readonly cacheCreationTokens: number | null;
+  readonly totalTokens: number | null;
+  readonly usageSource: UsageDataSource | null;
+  readonly billingMode: BillingMode | null;
+  readonly costSource: CostBasis | UsageDataSource | null;
+  readonly reservedCostUsd: number | null;
+  readonly settledCostUsd: number | null;
+  readonly settlementStatus: LedgerSettlementStatus;
   readonly startedAt: string;
   readonly finishedAt: string | null;
   readonly elapsedMs: number;
-  readonly unknownCost: true;
+  readonly unknownCost: boolean;
   readonly createdAt: string;
 }
+
+export type V02CUsageSummaryCostBasis =
+  | "verified_actual"
+  | "cli_reported"
+  | "cli_estimated"
+  | "partial_subtotal"
+  | "simulated"
+  | "unknown";
 
 export interface V02CUsageSummary {
   readonly roleStarts: number;
@@ -193,11 +269,23 @@ export interface V02CUsageSummary {
   readonly developerReworkRounds: number;
   readonly programmaticVerifications: number;
   readonly safeRetryAttempts: number;
+  readonly cliLaunches: number | null;
   readonly modelApiRequests: number | null;
+  readonly knownModelApiRequestsSubtotal: number | null;
+  readonly modelApiRequestsCompleteness: UsageCompleteness;
   readonly elapsedExecutionMs: number;
-  readonly costUsd: null;
-  readonly costBasis: "unknown";
+  readonly tokens: UsageTokenTotals;
+  readonly costUsd: number | null;
+  readonly knownCostSubtotalUsd: number | null;
+  readonly costCompleteness: UsageCompleteness;
+  readonly costKnownAttemptCount: number;
+  readonly costUnknownAttemptCount: number;
+  readonly costSources: readonly string[];
+  readonly costBasis: V02CUsageSummaryCostBasis;
   readonly costNote: string;
+  readonly monetary: MonetaryBudgetSummary;
+  readonly byRole: readonly UsageRoleBreakdown[];
+  readonly entries: readonly UsageAttemptDetail[];
   readonly limits: V02CLimits;
   readonly remaining: {
     readonly taskExecutionMs: number;
@@ -262,12 +350,32 @@ export interface V02CFailureObservation {
   readonly createdAt: string;
 }
 
+export interface V02CStageTelemetryOverride {
+  readonly requestedModel?: string | null;
+  readonly returnedModel?: string | null;
+  readonly verifiedUpstreamModel?: string | null;
+  readonly modelVerificationStatus?: ModelVerificationStatus | null;
+  readonly cliLaunches?: number | null;
+  readonly modelApiRequests?: number | null;
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly cacheReadTokens?: number | null;
+  readonly cacheCreationTokens?: number | null;
+  readonly totalTokens?: number | null;
+  readonly usageSource?: UsageDataSource | null;
+  readonly billingMode?: BillingMode | null;
+  readonly costSource?: CostBasis | UsageDataSource | null;
+  readonly estimatedReserveCostUsd?: number | null;
+  readonly settledCostUsd?: number | null;
+}
+
 export interface V02CFaults {
   readonly ambiguityAt?: "design" | "test_plan" | "develop" | "review";
   readonly verifierTransientFailures?: number;
   readonly environmentFailureKind?: "environment_error" | "permission_denied" | "tool_missing";
   readonly stageDurationsMs?: Partial<Record<"design" | "test_plan" | "develop" | "verify" | "review", number>>;
   readonly roleDelaysMs?: Partial<Record<"design" | "test_plan" | "develop" | "review", number>>;
+  readonly stageTelemetry?: Partial<Record<"design" | "test_plan" | "develop" | "review", V02CStageTelemetryOverride>>;
   readonly simulatedHumanWaitMs?: number;
   readonly unconfirmedTimeout?: boolean;
   readonly developerReplayFault?:
@@ -309,6 +417,7 @@ export interface V02CRunOptions {
   readonly repoPath?: string;
   readonly scenario?: V02CScenario;
   readonly limits?: Partial<V02CLimits>;
+  readonly budgetPolicy?: V02CBudgetPolicyInput;
   readonly roleMaxLaunches?: Readonly<Partial<Record<"designer" | "tester" | "developer" | "reviewer", number>>>;
   readonly tempWorkspaceParent?: string;
   readonly faults?: V02CFaults;

@@ -1,5 +1,21 @@
 import type { DatabaseSync } from "node:sqlite";
 
+// Only columns present since the original outbox are required here. Older
+// healthy databases still receive the additive attempt and Feishu columns.
+const BASE_COLUMNS = [
+  "notification_id", "task_id", "decision_id", "requirement_version", "notification_type",
+  "dedup_key", "channel", "status", "payload_version", "payload_json", "payload_sha256",
+  "attempt_count", "max_attempts", "next_attempt_at", "lease_owner", "lease_expires_at",
+  "last_attempt_at", "sent_at", "external_message_id", "last_error_code", "last_error_summary",
+  "invalidated_at", "invalidation_reason", "created_at", "updated_at",
+];
+
+export function hasIncompleteNotificationSchema(db: DatabaseSync): boolean {
+  if (!hasDecisionNotificationsTable(db)) return false;
+  const columns = new Set(db.prepare("PRAGMA table_info(decision_notifications)").all().map((row) => row["name"]));
+  return BASE_COLUMNS.some((column) => !columns.has(column));
+}
+
 /**
  * Additive, idempotent DDL for the V04-B2 Transactional Outbox.
  * Intentionally does NOT backfill notifications for historical v02c_decisions rows

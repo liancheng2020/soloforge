@@ -8,7 +8,7 @@ import type {
   TaskResumeActionResult,
   TaskView,
 } from "../taskTypes";
-import { projectNotificationSchedule } from "../reviewTypes";
+import { decisionOptionDisplayLabel, projectNotificationSchedule } from "../reviewTypes";
 import type {
   EvidenceInspectRequest,
   ReviewDecisionNotificationSummary,
@@ -67,10 +67,10 @@ watch(
   { immediate: true },
 );
 const activePendingDecision = computed<ReviewDecisionRecord | null>(
-  () => pendingDecisions.value.find((item) => Date.parse(item.expiresAt) > nowMs.value) ?? null,
+  () => pendingDecisions.value.find((item) => item.expired !== true && Date.parse(item.expiresAt) > nowMs.value) ?? null,
 );
 const expiredPendingDecisions = computed(() =>
-  pendingDecisions.value.filter((item) => Date.parse(item.expiresAt) <= nowMs.value),
+  pendingDecisions.value.filter((item) => item.expired === true || Date.parse(item.expiresAt) <= nowMs.value),
 );
 const persistedExpiredDecisions = computed(() =>
   normalizedDecisions.value.filter((item) => item.status === "expired"),
@@ -706,7 +706,7 @@ async function confirmFeishuDelivery(): Promise<void> {
             />
             <div class="option-body">
               <div class="option-title">
-                <strong>{{ opt.label }}</strong>
+                <strong>{{ decisionOptionDisplayLabel(opt.label) }}</strong>
                 <code>{{ opt.option }}</code>
                 <span v-if="opt.recommended" class="tag recommend">推荐</span>
                 <span v-if="opt.requirementChange" class="tag upgrade">变更需求版本（作废旧验证/审阅）</span>

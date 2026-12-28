@@ -57,6 +57,13 @@ export interface ReviewTimelineAttempt {
   modelVerificationStatus: string | null;
   usageSource: string | null;
   billingMode: string | null;
+  cliLaunches?: number | null;
+  modelApiRequests?: number | null;
+  totalTokens?: number | null;
+  costUsd?: number | null;
+  costSource?: string | null;
+  reservedCostUsd?: number | null;
+  settlementStatus?: string | null;
   exitConfirmed: boolean | null;
   artifactSealed: boolean;
   failureCode: string | null;
@@ -84,6 +91,11 @@ export interface ReviewTimelineNode {
   updatedAt: string;
   dependencies: ReviewTimelineDependency[];
   attempts: ReviewTimelineAttempt[];
+}
+
+/** Legacy labels include the badge. Render it from the recommended flag only. */
+export function decisionOptionDisplayLabel(label: string): string {
+  return label.replace(/(?:（建议）\s*)+$/u, "").trimEnd();
 }
 
 export interface ReviewDecisionOption {
@@ -154,7 +166,7 @@ export interface ReviewDecisionNotificationSummary {
 export function projectNotificationSchedule(
   summary: ReviewDecisionNotificationSummary,
   task: Pick<TaskView, "status" | "currentRequirementVersion">,
-  decision: Pick<ReviewDecisionRecord, "status" | "requirementVersion" | "expiresAt">,
+  decision: Pick<ReviewDecisionRecord, "status" | "requirementVersion" | "expiresAt" | "expired">,
   nowMs: number,
 ): ReviewDecisionNotificationSummary {
   if (summary.status !== "pending" && summary.status !== "retry_scheduled") return summary;
@@ -162,6 +174,7 @@ export function projectNotificationSchedule(
     task.status === "waiting_decision" &&
     task.currentRequirementVersion === decision.requirementVersion &&
     decision.status === "pending" &&
+    decision.expired !== true &&
     Date.parse(decision.expiresAt) > nowMs
   ) return summary;
   return {
@@ -185,6 +198,7 @@ export interface ReviewDecisionRecord {
   requirementVersion: number;
   candidateId: string | null;
   status: "pending" | "resolved" | "expired" | "cancelled";
+  expired?: boolean;
   question: string;
   description: string;
   options: ReviewDecisionOption[];

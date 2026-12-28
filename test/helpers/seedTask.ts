@@ -14,7 +14,7 @@ import {
 } from "../../src/v02bFixture.js";
 import { V02COrchestrator } from "../../src/v02cOrchestrator.js";
 import { buildV02CConfigSnapshot, runV02CFourRoleTask } from "../../src/v02cRunner.js";
-import { V02C_LIMIT_DEFAULTS, type V02CFaults, type V02CLimits, type V02CScenario } from "../../src/v02cTypes.js";
+import { V02C_LIMIT_DEFAULTS, type BudgetPolicyConfig, type V02CFaults, type V02CLimits, type V02CScenario } from "../../src/v02cTypes.js";
 import { ProjectService, WorkbenchStore } from "../../src/workbench.js";
 import { V03B1_EXECUTION_MODE, V03B1_TASK_SCHEMA } from "../../src/workbenchTaskService.js";
 import { sha256, canonicalJson } from "./workbenchFixture.js";
@@ -30,6 +30,7 @@ export async function seedTaskInDb(requirement: string, params: {
   readonly maxStagesToExecute?: number;
   readonly executeInitial?: boolean;
   readonly maxRoleStarts?: number;
+  readonly budgetPolicy?: BudgetPolicyConfig;
   readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
 }): Promise<string> {
   const projectStore = new WorkbenchStore(params.db);
@@ -74,6 +75,7 @@ export async function seedTaskInDb(requirement: string, params: {
         baselineRef: fixtureBaseline,
         scenario: params.scenario,
         limits,
+        ...(params.budgetPolicy !== undefined ? { budgetPolicy: params.budgetPolicy } : {}),
         roleMaxLaunches,
         tempWorkspaceParent: workspaceParent,
         tempWorkspaceRoot: os.tmpdir(),
@@ -120,7 +122,11 @@ export async function seedTaskInDb(requirement: string, params: {
           previewDigest: snapshot.resolution.previewDigest,
           independencePolicy: "independent_session" as const,
         },
-        budgets: { limits, roleMaxLaunches },
+        budgets: {
+          limits,
+          roleMaxLaunches,
+          ...(params.budgetPolicy !== undefined ? { policy: params.budgetPolicy } : {}),
+        },
         idempotency: { keyHash, requestDigest: sha256(canonicalJson({ taskId, title: params.title })) },
         authorization: {
           offlineFixtureExecution: true as const,
@@ -145,6 +151,7 @@ export async function seedTaskInDb(requirement: string, params: {
         configSnapshot,
         evidenceDir: taskEvidenceDir,
         limits,
+        ...(params.budgetPolicy !== undefined ? { budgetPolicy: params.budgetPolicy } : {}),
       });
     });
     if (params.executeInitial !== false) {

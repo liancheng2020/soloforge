@@ -1,6 +1,6 @@
 # SoloForge v0.1.0
 
-SoloForge 提供本地命令行与 Web 工作台，用于编排开发任务、验证候选改动和审阅证据。**v0.3 本地工作台已通过[离线验收](docs/v03c-isolated-practice.md#v03-acceptance)。** [M0 验收记录](docs/v0.1-acceptance.md) · [版本路线图](ROADMAP.md)
+SoloForge 提供本地命令行与 Web 工作台，用于编排开发任务、验证候选改动和审阅证据。**v0.4 已完成[受监督验收](docs/v04-acceptance.md)。** [M0 验收记录](docs/v0.1-acceptance.md) · [版本路线图](ROADMAP.md)
 
 `collab` 将三次独立的 CLI 执行串在一起：
 
@@ -10,7 +10,7 @@ SoloForge 提供本地命令行与 Web 工作台，用于编排开发任务、�
 
 **边界：** V01/V02 固定样例执行仍只支持临时虚构仓库，拒绝真实仓库路径。程序验证器不是独立 Agent。`deliveryEligible=true` 只表示该候选满足本次本地策略，不会提交或推送代码。V02-A 的 SQLite 任务持久化、依赖调度与可靠交接已通过[离线验收](docs/v02a-acceptance.md)，V02-B 四角色闭环已通过独立验收；V02-C 已通过离线验收。[四角色真实 CLI 诊断](docs/v02-diagnostic.md)已通过独立会话验证，严格跨模型验收仍受模型身份证据阻塞。发布版本仍为 `0.1.0`，未开放 Git 推送。
 
-v0.4 的 [V04-B3 飞书提醒](docs/v03b3-controls.md#v04-b3)已通过独立离线复验。默认关闭真实发送，离线预检不会联网。真实送达仍待单独授权验证，裁决与续跑始终在本地工作台完成。
+[飞书提醒](docs/v03b3-controls.md#v04-b3)已在一次单独授权的隔离演练中完成定向送达、本人确认和重启续跑。默认关闭真实发送，离线预检不会联网。裁决与续跑始终在本地工作台完成。
 
 **模式：** v0.1 实测为 `independent_session` + `supervised_degraded`，证明会话分离，不证明上游模型不同，也不提供操作系统级沙箱。默认 `strict_cross_model` 不会自动降级。示例配置关闭真实调用；离线演示无需账号或密钥。
 
@@ -479,8 +479,10 @@ node dist/src/cli.js preflight-v02-real "${roles[@]}" "${limits[@]}" --json
 
 ```bash
 # 仅在 readyForUserApproval=true 且获得本次真实演练授权后执行
-node dist/src/cli.js task run --workflow-mode four_role_v02c "${roles[@]}" "${limits[@]}" --allow-real-execution --json
+node dist/src/cli.js task run --workflow-mode four_role_v02c "${roles[@]}" "${limits[@]}" --allow-real-execution --accept-count-and-time-limits --json
 ```
+
+新建外部四角色任务时，需用 `--accept-count-and-time-limits` 明确接受次数与时间限额。该参数不提供金额硬上限，省略时不会启动角色。续跑沿用原任务已冻结的策略。
 
 查询用 `task show <taskId>` 或 `report <v02cId>`；取消用 `task cancel <taskId>`。如需继续，先核查任务状态，重新获得授权后用 `task resume <taskId> "${roles[@]}" --allow-real-execution --json`，继承原策略和剩余额度。配置、连接或可执行文件身份改变时拒绝续跑。退出未确认则保留阻塞租约，需人工核查。报告按角色记录启动、模型核验、Token、缓存、重试及计费来源；未知请求量和费用不按零计。
 

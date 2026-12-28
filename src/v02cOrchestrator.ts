@@ -44,19 +44,27 @@ import { resolveTaskPathPolicy } from "./pathPolicy.js";
 import type { V02BReviewReport } from "./v02bRunner.js";
 import type { V02BMinimalFailureHandoff, V02BSealedTestPlan, V02BVerificationReport } from "./v02bVerifier.js";
 import {
+  DEFAULT_UNVERIFIED_EXECUTOR_CAPABILITY,
   V02C_LIMIT_CEILINGS,
+  budgetPolicyFromTaskPolicy,
   checkV02CDispatchQuota,
+  isV02COfflineFixture,
   classifyVerifierFailure,
   failureActualResults,
   failureObservationSignature,
   inspectV02CHardChecks,
   isConsecutiveNoProgress,
+  isTrustedVerifiableCostSource,
   limitsFromPolicy,
   parseStoredRoleLaunchLimits,
+  resolveV02CBudgetPolicy,
+  roundUsd,
   sortEvidenceByExecutionOrder,
   summarizeV02CUsage,
 } from "./v02cPolicies.js";
 import type {
+  ExecutorBudgetCapability,
+  V02CBudgetPolicyInput,
   V02CCandidateTrace,
   V02CDecideInput,
   V02CDecideResult,
@@ -71,14 +79,33 @@ import type {
   V02CTaskPolicy,
   V02CUsageSummary,
 } from "./v02cTypes.js";
-import { isRecord, type BillingMode, type NumberedAcceptanceCriterion, type UsageDataSource } from "./types.js";
+import {
+  isRecord,
+  type BillingMode,
+  type CostBasis,
+  type NumberedAcceptanceCriterion,
+  type UsageDataSource,
+} from "./types.js";
 import { resolveLatestTesterPlan, validateTesterPlanPair } from "./workbenchEvidenceValidator.js";
 import { readJsonRecordSync, evidenceDiskOk, checkEvidenceDiskIntegrity } from "./orchestration/v02cEvidence.js";
 import { computeBufferSha256, ownsAttemptLease, ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
-import { decisionRequestDigest, expectedSourceRoleForStage, findAuthorizedDecisionContinuation, findCompletedVerifyForReview, inspectWorkflowRecovery, MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote, repositoryWriterConflict, validDecisionBindings, validDecisionSource, validDecisionDeadline } from "./orchestration/v02cRecovery.js";
+import { auditUsageHistory, decisionRequestDigest, expectedSourceRoleForStage, findAuthorizedDecisionContinuation, findCompletedVerifyForReview, inspectWorkflowRecovery, MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote, repositoryWriterConflict, validDecisionBindings, validDecisionSource, validDecisionDeadline } from "./orchestration/v02cRecovery.js";
+import { readAttemptParticipant } from "./v02Roles.js";
 import { authorizeCurrentCandidate, persistedIndependenceFacts } from "./orchestration/v02cAuthorization.js";
 
 export { MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote };
+
+export class BudgetPolicyUnavailableError extends Error {
+  constructor() {
+    super("Persisted task budget policy is missing or malformed. Inspection required.");
+  }
+}
+
+export class BudgetLedgerMismatchError extends Error {
+  constructor() {
+    super("Budget policy or usage ledger does not match the frozen configuration, reservation or execution history.");
+  }
+}
 
 export interface V02CCreateTaskInput {
   readonly taskId: string;
@@ -88,6 +115,7 @@ export interface V02CCreateTaskInput {
   readonly configSnapshot: Readonly<Record<string, unknown>>;
   readonly evidenceDir: string;
   readonly limits: V02CLimits;
+  readonly budgetPolicy?: V02CBudgetPolicyInput;
 }
 
 const MOCK_TELEMETRY = {
@@ -101,6 +129,9 @@ export interface V02CStartAttemptInput {
   readonly executorKind: string;
   readonly executionMode: "mock" | "fake_cli" | "real_cli" | "programmatic";
   readonly workspaceLeaseToken: string;
+  readonly requestedModel?: string | null;
+  readonly billingMode?: BillingMode | null;
+  readonly estimatedReserveCostUsd?: number | null;
 }
 
 export type V02CStartAttemptResult =
@@ -129,6 +160,69 @@ function storedRoleLaunchLimits(task: TaskRecord | null) {
   return limits ?? undefined;
 }
 
+function storedRoleRequestedModel(task: TaskRecord | null, role: ExecutionNodeRecord["role"]): string | null {
+  if (task === null || role === "verifier") return null;
+  const externalRoles = task.configSnapshot["externalRoles"];
+  if (isRecord(externalRoles)) {
+    const roleObj = externalRoles[role];
+    if (isRecord(roleObj) && typeof roleObj["requestedModel"] === "string" && roleObj["requestedModel"].trim().length > 0) {
+      return roleObj["requestedModel"].trim();
+    }
+  }
+  const rawRoleModels = task.configSnapshot["roleRequestedModels"];
+  if (isRecord(rawRoleModels)) {
+    const modelVal = rawRoleModels[role];
+    if (typeof modelVal === "string" && modelVal.trim().length > 0) {
+      return modelVal.trim();
+    }
+  }
+  return null;
+}
+
+export interface V02CAttemptTelemetry {
+  readonly cliVersion?: string | null;
+  readonly requestedModel?: string | null;
+  readonly returnedModel?: string | null;
+  readonly verifiedUpstreamModel?: string | null;
+  readonly modelVerificationStatus?: ExecutionAttemptRecord["modelVerificationStatus"];
+  readonly usageSource?: UsageDataSource | null;
+  readonly billingMode?: BillingMode | null;
+  readonly cliLaunchCount?: number | null;
+  readonly modelApiRequests?: number | null;
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly cacheReadTokens?: number | null;
+  readonly cacheCreationTokens?: number | null;
+  readonly totalTokens?: number | null;
+  readonly costSource?: CostBasis | UsageDataSource | null;
+  readonly costUsd?: number | null;
+  readonly releaseReservation?: boolean;
+  readonly artifactRefs?: Readonly<Record<string, string | null>>;
+}
+
+function extractParticipantTelemetry(attempt: ExecutionAttemptRecord): V02CAttemptTelemetry | null {
+  const parsed = readAttemptParticipant(attempt);
+  if (!parsed) return null;
+  return {
+    cliVersion: parsed.cliVersion,
+    requestedModel: parsed.model.requestedModel,
+    returnedModel: parsed.model.returnedModel,
+    verifiedUpstreamModel: parsed.model.verifiedUpstreamModel,
+    modelVerificationStatus: parsed.model.verificationStatus,
+    usageSource: parsed.usage.source,
+    billingMode: parsed.billingMode ?? null,
+    cliLaunchCount: parsed.usage.cliLaunchCount,
+    modelApiRequests: parsed.usage.apiRequestCount,
+    inputTokens: parsed.usage.inputTokens,
+    outputTokens: parsed.usage.outputTokens,
+    cacheReadTokens: parsed.usage.cacheReadInputTokens,
+    cacheCreationTokens: parsed.usage.cacheCreationInputTokens,
+    totalTokens: parsed.usage.totalTokens,
+    costSource: parsed.cost.costBasis ?? parsed.cost.source,
+    costUsd: parsed.cost.totalUsd,
+  };
+}
+
 export interface V02CCandidateInput {
   readonly candidateId: string;
   readonly sourceRunId: string;
@@ -142,6 +236,7 @@ export interface V02CCandidateInput {
 }
 
 export interface V02CFinishAttemptInput {
+  readonly confirmedNotStarted?: boolean;
   readonly taskId: string;
   readonly nodeId: string;
   readonly attemptId: string;
@@ -155,19 +250,7 @@ export interface V02CFinishAttemptInput {
   readonly elapsedMs: number;
   readonly evidences?: readonly EvidenceInput[];
   readonly candidate?: V02CCandidateInput;
-  readonly telemetry?: {
-    readonly cliVersion?: string | null;
-    readonly requestedModel?: string | null;
-    readonly returnedModel?: string | null;
-    readonly verifiedUpstreamModel?: string | null;
-    readonly modelVerificationStatus?: ExecutionAttemptRecord["modelVerificationStatus"];
-    readonly usageSource?: UsageDataSource | null;
-    readonly billingMode?: BillingMode | null;
-    readonly cliLaunchCount?: number | null;
-    readonly totalTokens?: number | null;
-    readonly costUsd?: number | null;
-    readonly artifactRefs?: Readonly<Record<string, string | null>>;
-  };
+  readonly telemetry?: V02CAttemptTelemetry;
 }
 
 export interface V02CFinishAttemptResult {
@@ -199,6 +282,7 @@ export interface V02CDesignCommitInput {
   readonly sourceDesignId: string;
   readonly evidence: EvidenceInput;
   readonly resultSummary: string;
+  readonly telemetry?: V02CAttemptTelemetry;
 }
 
 export interface V02CTestPlanCommitInput {
@@ -215,6 +299,7 @@ export interface V02CTestPlanCommitInput {
   readonly changeReason: string;
   readonly supplementalCandidateId?: string | null;
   readonly resultSummary: string;
+  readonly telemetry?: V02CAttemptTelemetry;
 }
 
 export interface V02CDevelopCommitInput {
@@ -227,6 +312,7 @@ export interface V02CDevelopCommitInput {
   readonly diffSha256: string;
   readonly changedFiles: readonly string[];
   readonly resultSummary: string;
+  readonly telemetry?: V02CAttemptTelemetry;
 }
 
 export interface V02CVerificationCommitInput {
@@ -257,6 +343,7 @@ export interface V02CPauseAttemptForDecisionInput {
   readonly criterionIds?: readonly string[];
   readonly requiredEvidenceIds?: readonly string[];
   readonly beforeCommitHook?: () => void;
+  readonly telemetry?: V02CAttemptTelemetry;
 }
 
 export interface V02CReviewCommitInput {
@@ -283,6 +370,7 @@ export interface V02CReviewCommitInput {
   readonly requestedCriteriaIds?: readonly string[];
   readonly reviewSessionReason?: string;
   readonly beforeDecisionPauseCommit?: () => void;
+  readonly telemetry?: V02CAttemptTelemetry;
 }
 
 function makeId(prefix: string, nowMs: number): string {
@@ -307,6 +395,7 @@ function sha256(text: string): string {
 export class V02COrchestrator {
   readonly store: SqliteStateStore;
   readonly evidenceBaseDir: string;
+  readonly executorBudgetCapability: ExecutorBudgetCapability;
   private readonly nowMs: () => number;
   private readonly base: TaskOrchestrator;
   private readonly writerToken: () => string | null;
@@ -327,10 +416,12 @@ export class V02COrchestrator {
       readonly now?: () => number;
       readonly writerToken?: () => string | null;
       readonly feishuDispatchPolicy?: FeishuNotificationDispatchPolicy;
+      readonly executorBudgetCapability?: ExecutorBudgetCapability;
     },
   ) {
     this.store = store;
     this.evidenceBaseDir = path.resolve(evidenceBaseDir);
+    this.executorBudgetCapability = options?.executorBudgetCapability ?? DEFAULT_UNVERIFIED_EXECUTOR_CAPABILITY;
     this.nowMs = options?.now ?? (() => Date.now());
     this.writerToken = options?.writerToken ?? (() => null);
     this.feishuDispatchPolicy = options?.feishuDispatchPolicy;
@@ -362,6 +453,22 @@ export class V02COrchestrator {
         configSnapshot: input.configSnapshot,
         evidenceDir: input.evidenceDir,
       });
+      let budgetMode: "count_and_time" | "strict_monetary" = "count_and_time";
+      let maxBudgetUsd: number | null = null;
+      let estimatedAttemptCostUsd: number | null = null;
+      let hardCapEnforced = false;
+      let countAndTimeLimitsAccepted = false;
+      if (input.budgetPolicy !== undefined || !isV02COfflineFixture(created.task.configSnapshot)) {
+        const budgetResolved = resolveV02CBudgetPolicy(input.budgetPolicy, this.executorBudgetCapability);
+        if (!budgetResolved.ok) {
+          throw new Error(`${budgetResolved.failureCode}: ${budgetResolved.reason}`);
+        }
+        budgetMode = budgetResolved.policy.enforcementMode;
+        maxBudgetUsd = budgetResolved.policy.maxBudgetUsd;
+        estimatedAttemptCostUsd = budgetResolved.policy.estimatedAttemptCostUsd;
+        hardCapEnforced = budgetResolved.policy.hardCapEnforced;
+        countAndTimeLimitsAccepted = budgetResolved.policy.countAndTimeLimitsAccepted;
+      }
       const policy = this.store.upsertV02CTaskPolicy({
         profileBinding: `v1:${computeBufferSha256(JSON.stringify(created.task.configSnapshot))}`,
         taskId: input.taskId,
@@ -371,6 +478,11 @@ export class V02COrchestrator {
         maxRoleStarts: input.limits.maxRoleStarts,
         maxSafeRetries: input.limits.maxSafeRetries,
         decisionTtlMs: input.limits.decisionTtlMs,
+        budgetMode,
+        maxBudgetUsd,
+        estimatedAttemptCostUsd,
+        hardCapEnforced,
+        countAndTimeLimitsAccepted,
         createdAt: created.task.createdAt,
       });
       return { ...created, policy };
@@ -380,7 +492,7 @@ export class V02COrchestrator {
   getPolicy(taskId: string): V02CTaskPolicy {
     const policy = this.store.getV02CTaskPolicy(taskId);
     if (policy === null) {
-      throw new Error(`V02-C policy missing for task ${taskId}.`);
+      throw new BudgetPolicyUnavailableError();
     }
     return policy;
   }
@@ -392,9 +504,16 @@ export class V02COrchestrator {
       this.store.listV02CUsage(taskId),
       limitsFromPolicy(policy),
       storedRoleLaunchLimits(task),
+      policy,
     );
-    return task?.configSnapshot["sourceMode"] === "real_cli"
-      ? { ...usage, modelApiRequests: null, costNote: "Actual API requests and aggregate billing are unverified." }
+    return task?.configSnapshot["sourceMode"] === "real_cli" && usage.roleStarts === 0
+      ? {
+          ...usage,
+          modelApiRequests: null,
+          knownModelApiRequestsSubtotal: null,
+          modelApiRequestsCompleteness: "unknown",
+          costNote: "Actual API requests and aggregate billing are unverified.",
+        }
       : usage;
   }
 
@@ -632,12 +751,16 @@ export class V02COrchestrator {
           reason: `Task ${task.taskId} released its compute slot while waiting for ${decision.decisionId}; repository mutex remains reserved.`,
         });
       }
-      enqueueDecisionNotification(this.store, {
-        decision,
-        ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
-        createdAt: nowIso,
-        now: () => this.nowMs(),
-      });
+      // Only a known structural fault permits local-only pause. Healthy outbox
+      // inserts remain atomic with the decision and must propagate any failure.
+      if (!this.store.notificationSchemaInvalid) {
+        enqueueDecisionNotification(this.store, {
+          decision,
+          ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
+          createdAt: nowIso,
+          now: () => this.nowMs(),
+        });
+      }
       input.beforeCommitHook?.();
       return {
         ok: true,
@@ -1120,19 +1243,20 @@ export class V02COrchestrator {
           return { started: false, failureCode: "writer_lease_busy", reason: `Repository reserved by ${owner}.`, quotaDenied: false };
         }
       }
-      const policy = this.getPolicy(task.taskId);
-      const roleMaxLaunches = storedRoleLaunchLimits(task);
-      const charges = this.store.listV02CUsage(task.taskId);
       const inspection = this.inspectRecovery(task.taskId, { readOnly: true, allowedLeaseToken: input.workspaceLeaseToken });
       if (!inspection.canResume) {
         const failureCode = inspection.failureCodes[0] ?? "recovery_needs_inspection";
         if (inspection.verdict === "needs_inspection") this.markNeedsInspection(task.taskId, inspection.summary, failureCode);
         return { started: false, failureCode, reason: inspection.summary, quotaDenied: false };
       }
+      const policy = this.getPolicy(task.taskId);
+      const roleMaxLaunches = storedRoleLaunchLimits(task);
+      const charges = this.store.listV02CUsage(task.taskId);
       const usage = summarizeV02CUsage(
         charges,
         limitsFromPolicy(policy),
         roleMaxLaunches,
+        policy,
       );
       const attemptNo = node.latestAttemptNo + 1;
       const category = node.role === "verifier" ? "programmatic_verify" : "role_start";
@@ -1155,6 +1279,11 @@ export class V02COrchestrator {
       // Only offline mock logical continuation waives a role_start unit.
       // External CLI launches (fake_cli / real_cli) spawn a new process and MUST obey role and total launch limits.
       const decisionContinuation = continuationDecisionId !== null && input.executionMode === "mock";
+      const budgetPolicy = budgetPolicyFromTaskPolicy(policy);
+      const estimatedReserveCostUsd =
+        category === "role_start" && !decisionContinuation
+          ? (input.estimatedReserveCostUsd ?? policy.estimatedAttemptCostUsd ?? null)
+          : null;
       const denial = checkV02CDispatchQuota({
         category,
         usage,
@@ -1165,6 +1294,11 @@ export class V02COrchestrator {
         logicalRound: node.round,
         safeRetry,
         decisionContinuation,
+        budgetPolicy,
+        legacyPreV04CPolicy: policy.legacyPreV04CPolicy === true,
+        offlineFixture: (input.executionMode === "mock" || input.executionMode === "programmatic") &&
+          isV02COfflineFixture(task.configSnapshot),
+        estimatedReserveCostUsd,
       });
       if (denial !== null) {
         const nowIso = this.nowIso();
@@ -1247,7 +1381,23 @@ export class V02COrchestrator {
         status: "active",
         reason: `Executing ${node.nodeKey} attempt ${String(attemptNo)}.`,
       });
-      this.store.insertV02CUsageLedger({
+      const initialRequestedModel =
+        input.requestedModel !== undefined
+          ? input.requestedModel
+          : category === "role_start"
+            ? (storedRoleRequestedModel(task, node.role) ?? (input.executionMode === "mock" ? MOCK_TELEMETRY.requestedModel : null))
+            : null;
+      const initialCliLaunches =
+        category === "programmatic_verify" || input.executionMode === "mock"
+          ? 0
+          : 1;
+      const initialBillingMode =
+        input.billingMode !== undefined
+          ? input.billingMode
+          : category === "programmatic_verify" || input.executionMode === "mock"
+            ? "not_applicable"
+            : null;
+      const reservation = this.store.insertV02CUsageLedger({
         quotaKey: `attempt:${attemptId}`,
         taskId: task.taskId,
         nodeId: node.nodeId,
@@ -1255,9 +1405,22 @@ export class V02COrchestrator {
         role: node.role,
         category,
         units: decisionContinuation ? 0 : 1,
+        cliLaunches: initialCliLaunches,
         modelApiRequests: input.executionMode === "real_cli" ? null : 0,
         safeRetry,
         logicalRound: node.round,
+        requestedModel: initialRequestedModel,
+        modelVerificationStatus:
+          category === "programmatic_verify"
+            ? "not_applicable"
+            : input.executionMode === "mock"
+              ? "simulated_unverified"
+              : null,
+        usageSource: category === "programmatic_verify" || input.executionMode === "mock" ? "not_applicable" : null,
+        billingMode: initialBillingMode,
+        costSource: category === "programmatic_verify" ? "not_applicable" : input.executionMode === "mock" ? "unknown" : null,
+        reservedCostUsd: estimatedReserveCostUsd,
+        settlementStatus: "reserved",
         startedAt: nowIso,
         createdAt: nowIso,
       });
@@ -1281,10 +1444,12 @@ export class V02COrchestrator {
           executionMode: input.executionMode,
           workspaceLeaseDigest: sha256(input.workspaceLeaseToken),
           quotaCategory: category,
+          reservationDigest: computeBufferSha256(JSON.stringify(reservation)),
           safeRetry,
           decisionContinuation,
           ...(continuationDecisionId !== null ? { continuationDecisionId } : {}),
           modelApiRequests: input.executionMode === "real_cli" ? null : 0,
+          reservedCostUsd: estimatedReserveCostUsd,
         },
         createdAt: nowIso,
       });
@@ -1441,6 +1606,11 @@ export class V02COrchestrator {
         !ownsAttemptLease(this.store, this.store.getWorkspaceLease(task.workspaceKey), attempt)) {
       throw new Error(`Stale lease or active attempt mismatch while finishing ${input.attemptId}.`);
     }
+    // Keep the check and the settlement inside the same writer transaction.
+    const history = auditUsageHistory(this, task);
+    if (!history.valid || !history.starts.get(attempt.attemptId)?.payload["reservationDigest"]) {
+      throw new BudgetLedgerMismatchError();
+    }
     const nowMs = this.nowMs();
     const nowIso = new Date(nowMs).toISOString();
     const nodeStatus =
@@ -1478,6 +1648,99 @@ export class V02COrchestrator {
         sealedAt: nowIso,
       });
     }
+    const participantTelemetry = extractParticipantTelemetry(attempt);
+    const explicitTelemetry = input.telemetry;
+    const fallbackRequestedModel =
+      node.role === "verifier"
+        ? null
+        : storedRoleRequestedModel(task, node.role);
+    const resolvedCliVersion = explicitTelemetry?.cliVersion ?? participantTelemetry?.cliVersion ?? undefined;
+    const resolvedRequestedModel =
+      explicitTelemetry?.requestedModel !== undefined
+        ? (explicitTelemetry.requestedModel === MOCK_TELEMETRY.requestedModel && fallbackRequestedModel !== null
+            ? fallbackRequestedModel
+            : explicitTelemetry.requestedModel)
+        : participantTelemetry?.requestedModel !== undefined
+          ? participantTelemetry.requestedModel
+          : attempt.requestedModel ?? fallbackRequestedModel ?? undefined;
+    const resolvedReturnedModel =
+      explicitTelemetry?.returnedModel !== undefined
+        ? explicitTelemetry.returnedModel
+        : participantTelemetry?.returnedModel ?? undefined;
+    const resolvedVerifiedUpstreamModel =
+      explicitTelemetry?.verifiedUpstreamModel !== undefined
+        ? explicitTelemetry.verifiedUpstreamModel
+        : participantTelemetry?.verifiedUpstreamModel ?? undefined;
+    const resolvedModelVerificationStatus =
+      explicitTelemetry?.modelVerificationStatus !== undefined
+        ? explicitTelemetry.modelVerificationStatus
+        : participantTelemetry?.modelVerificationStatus ?? undefined;
+    const resolvedUsageSource =
+      explicitTelemetry?.usageSource !== undefined
+        ? explicitTelemetry.usageSource
+        : participantTelemetry?.usageSource ?? undefined;
+    const resolvedBillingMode =
+      explicitTelemetry?.billingMode !== undefined
+        ? explicitTelemetry.billingMode
+        : participantTelemetry?.billingMode ?? undefined;
+    const resolvedCliLaunchCount =
+      explicitTelemetry?.cliLaunchCount !== undefined
+        ? explicitTelemetry.cliLaunchCount
+        : participantTelemetry?.cliLaunchCount ?? undefined;
+    const resolvedModelApiRequests =
+      explicitTelemetry?.modelApiRequests !== undefined
+        ? explicitTelemetry.modelApiRequests
+        : participantTelemetry?.modelApiRequests ?? undefined;
+    const resolvedInputTokens =
+      explicitTelemetry?.inputTokens !== undefined
+        ? explicitTelemetry.inputTokens
+        : participantTelemetry?.inputTokens ?? undefined;
+    const resolvedOutputTokens =
+      explicitTelemetry?.outputTokens !== undefined
+        ? explicitTelemetry.outputTokens
+        : participantTelemetry?.outputTokens ?? undefined;
+    const resolvedCacheReadTokens =
+      explicitTelemetry?.cacheReadTokens !== undefined
+        ? explicitTelemetry.cacheReadTokens
+        : participantTelemetry?.cacheReadTokens ?? undefined;
+    const resolvedCacheCreationTokens =
+      explicitTelemetry?.cacheCreationTokens !== undefined
+        ? explicitTelemetry.cacheCreationTokens
+        : participantTelemetry?.cacheCreationTokens ?? undefined;
+    const resolvedTotalTokens =
+      explicitTelemetry?.totalTokens !== undefined
+        ? explicitTelemetry.totalTokens
+        : participantTelemetry?.totalTokens ?? undefined;
+    const resolvedCostSource =
+      explicitTelemetry?.costSource !== undefined
+        ? explicitTelemetry.costSource
+        : participantTelemetry?.costSource ?? undefined;
+    const resolvedCostUsd =
+      explicitTelemetry?.costUsd !== undefined
+        ? explicitTelemetry.costUsd
+        : participantTelemetry?.costUsd ?? undefined;
+    const canReleaseReservation =
+      ((input.outcome === "cancelled" && explicitTelemetry?.releaseReservation === true) ||
+        ((input.outcome === "timed_out" || input.outcome === "failed") && input.confirmedNotStarted === true)) &&
+      (attempt.cliLaunchCount === null || attempt.cliLaunchCount === 0) &&
+      (resolvedModelApiRequests == null || resolvedModelApiRequests === 0) &&
+      input.exitConfirmed === true &&
+      input.artifactSealed === false &&
+      attempt.childPid === null &&
+      (resolvedCliLaunchCount === undefined || resolvedCliLaunchCount === 0);
+    const keepReservation = input.outcome === "unconfirmed_exit" || input.exitConfirmed !== true;
+    const effectiveCliLaunchCount = canReleaseReservation ? 0 : resolvedCliLaunchCount;
+    const effectiveModelApiRequests = canReleaseReservation ? 0 : resolvedModelApiRequests;
+    const verifiedCostUsd =
+      !canReleaseReservation &&
+      !keepReservation &&
+      resolvedCostUsd !== undefined &&
+      resolvedCostUsd !== null &&
+      Number.isFinite(resolvedCostUsd) &&
+      resolvedCostUsd >= 0 &&
+      isTrustedVerifiableCostSource(resolvedCostSource ?? null)
+        ? roundUsd(resolvedCostUsd)
+        : null;
     const updatedAttempt = this.store.updateAttempt({
       attemptId: attempt.attemptId,
       status: input.outcome,
@@ -1488,18 +1751,41 @@ export class V02COrchestrator {
       failureCode: input.failureCode ?? null,
       errorSummary: input.errorSummary ?? input.resultSummary ?? null,
       finishedAt: nowIso,
-      ...(input.telemetry?.requestedModel !== undefined ? { requestedModel: input.telemetry.requestedModel } : {}),
-      ...(input.telemetry?.returnedModel !== undefined ? { returnedModel: input.telemetry.returnedModel } : {}),
-      ...(input.telemetry?.verifiedUpstreamModel !== undefined ? { verifiedUpstreamModel: input.telemetry.verifiedUpstreamModel } : {}),
-      ...(input.telemetry?.modelVerificationStatus !== undefined ? { modelVerificationStatus: input.telemetry.modelVerificationStatus } : {}),
-      ...(input.telemetry?.usageSource !== undefined ? { usageSource: input.telemetry.usageSource } : {}),
-      ...(input.telemetry?.billingMode !== undefined ? { billingMode: input.telemetry.billingMode } : {}),
-      ...(input.telemetry?.cliLaunchCount !== undefined ? { cliLaunchCount: input.telemetry.cliLaunchCount } : {}),
-      ...(input.telemetry?.totalTokens !== undefined ? { totalTokens: input.telemetry.totalTokens } : {}),
-      ...(input.telemetry?.costUsd !== undefined ? { costUsd: input.telemetry.costUsd } : {}),
-      ...(input.telemetry?.artifactRefs !== undefined ? { artifactRefs: { ...attempt.artifactRefs, ...input.telemetry.artifactRefs } } : {}),
+      ...(resolvedCliVersion !== undefined ? { cliVersion: resolvedCliVersion } : {}),
+      ...(resolvedRequestedModel !== undefined ? { requestedModel: resolvedRequestedModel } : {}),
+      ...(resolvedReturnedModel !== undefined ? { returnedModel: resolvedReturnedModel } : {}),
+      ...(resolvedVerifiedUpstreamModel !== undefined ? { verifiedUpstreamModel: resolvedVerifiedUpstreamModel } : {}),
+      ...(resolvedModelVerificationStatus !== undefined ? { modelVerificationStatus: resolvedModelVerificationStatus } : {}),
+      ...(resolvedUsageSource !== undefined ? { usageSource: resolvedUsageSource } : {}),
+      ...(resolvedBillingMode !== undefined ? { billingMode: resolvedBillingMode } : {}),
+      ...(effectiveCliLaunchCount !== undefined ? { cliLaunchCount: effectiveCliLaunchCount } : {}),
+      ...(resolvedTotalTokens !== undefined ? { totalTokens: resolvedTotalTokens } : {}),
+      costUsd: verifiedCostUsd,
+      ...(explicitTelemetry?.artifactRefs !== undefined ? { artifactRefs: { ...attempt.artifactRefs, ...explicitTelemetry.artifactRefs } } : {}),
     });
-    this.store.completeV02CUsage(attempt.attemptId, input.elapsedMs, nowIso);
+    const settledLedger = this.store.settleV02CUsage({
+      attemptId: attempt.attemptId,
+      elapsedMs: input.elapsedMs,
+      finishedAt: nowIso,
+      ...(canReleaseReservation ? { releaseReservation: true } : {}),
+      ...(keepReservation ? { keepReservation: true } : {}),
+      ...(effectiveCliLaunchCount !== undefined ? { cliLaunches: effectiveCliLaunchCount } : {}),
+      ...(effectiveModelApiRequests !== undefined ? { modelApiRequests: effectiveModelApiRequests } : {}),
+      ...(resolvedRequestedModel !== undefined ? { requestedModel: resolvedRequestedModel } : {}),
+      ...(resolvedReturnedModel !== undefined ? { returnedModel: resolvedReturnedModel } : {}),
+      ...(resolvedVerifiedUpstreamModel !== undefined ? { verifiedUpstreamModel: resolvedVerifiedUpstreamModel } : {}),
+      ...(resolvedModelVerificationStatus !== undefined ? { modelVerificationStatus: resolvedModelVerificationStatus } : {}),
+      ...(resolvedInputTokens !== undefined ? { inputTokens: resolvedInputTokens } : {}),
+      ...(resolvedOutputTokens !== undefined ? { outputTokens: resolvedOutputTokens } : {}),
+      ...(resolvedCacheReadTokens !== undefined ? { cacheReadTokens: resolvedCacheReadTokens } : {}),
+      ...(resolvedCacheCreationTokens !== undefined ? { cacheCreationTokens: resolvedCacheCreationTokens } : {}),
+      ...(resolvedTotalTokens !== undefined ? { totalTokens: resolvedTotalTokens } : {}),
+      ...(resolvedUsageSource !== undefined ? { usageSource: resolvedUsageSource } : {}),
+      ...(resolvedBillingMode !== undefined ? { billingMode: resolvedBillingMode } : {}),
+      ...(resolvedCostSource !== undefined ? { costSource: resolvedCostSource } : {}),
+      settledCostUsd: verifiedCostUsd,
+    });
+    if (!settledLedger.settled || settledLedger.entry === null) throw new BudgetLedgerMismatchError();
     const evidences: EvidenceRecord[] = [];
     for (const evidence of input.evidences ?? []) {
       evidences.push(
@@ -1552,9 +1838,18 @@ export class V02COrchestrator {
         artifactSealed: input.artifactSealed,
         elapsedMs: Math.max(0, input.elapsedMs),
         evidenceIds: evidences.map((item) => item.evidenceId),
+        releaseReservation: canReleaseReservation,
+        confirmedNotStarted: canReleaseReservation,
+        settlementDigest: computeBufferSha256(JSON.stringify(settledLedger.entry)),
+        settledCostUsd: settledLedger.entry.settledCostUsd,
+        costSource: settledLedger.entry.costSource,
+        settlementStatus: settledLedger.entry.settlementStatus,
+        unknownCost: settledLedger.entry.unknownCost,
+        cliLaunches: settledLedger.entry.cliLaunches,
       },
       createdAt: nowIso,
     });
+    if (!auditUsageHistory(this, task).valid) throw new BudgetLedgerMismatchError();
     let updatedTask = task;
     if (input.outcome === "unconfirmed_exit") {
       const lease = this.store.getWorkspaceLease(task.workspaceKey);
@@ -1589,7 +1884,7 @@ export class V02COrchestrator {
     return { task: updatedTask, node: updatedNode, attempt: updatedAttempt, candidate, evidences };
   }
 
-  abortAttempt(input: Omit<V02CFinishAttemptInput, "evidences" | "candidate" | "telemetry">): V02CFinishAttemptResult {
+  abortAttempt(input: Omit<V02CFinishAttemptInput, "evidences" | "candidate">): V02CFinishAttemptResult {
     return this.store.runInTransaction(() => this.finishAttemptInternal(input));
   }
 
@@ -1768,6 +2063,7 @@ export class V02COrchestrator {
         exitConfirmed: true,
         artifactSealed: true,
         elapsedMs: input.elapsedMs,
+        ...(input.telemetry !== undefined ? { telemetry: input.telemetry } : {}),
       });
       this.recordDisagreement({
         taskId: task.taskId,
@@ -2245,6 +2541,7 @@ export class V02COrchestrator {
         evidences: [input.evidence],
         telemetry: {
           ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
+          ...(input.telemetry ?? {}),
           artifactRefs: { reportPath: input.evidence.filePath },
         },
       });
@@ -2423,6 +2720,7 @@ export class V02COrchestrator {
         resultSummary: input.resultSummary,
         telemetry: {
           ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
+          ...(input.telemetry ?? {}),
           artifactRefs: { planPath: input.planRelPath, casesScriptPath: input.casesRelPath },
         },
         evidences: [
@@ -2587,6 +2885,7 @@ export class V02COrchestrator {
         candidate: input.candidate,
         telemetry: {
           ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
+          ...(input.telemetry ?? {}),
           artifactRefs: {
             reportPath: input.developerReportPath,
             diffPath: input.candidate.diffPath,
@@ -3247,6 +3546,7 @@ export class V02COrchestrator {
         elapsedMs: input.elapsedMs,
         telemetry: {
           ...(input.attempt.executionMode === "mock" ? MOCK_TELEMETRY : {}),
+          ...(input.telemetry ?? {}),
           artifactRefs: { reportPath: input.reportRelPath },
         },
         evidences: [

@@ -1136,7 +1136,10 @@ describe("V04-B2-1 transactional decision notification outbox", () => {
         );
         assert.deepEqual(
           migrated.listAppliedAddonMigrations().map((item) => [item.version, item.name]),
-          [[2, "v02c_disagreements_decisions_and_limits"]],
+          [
+            [1, "v04c_cost_and_budget_ledger"],
+            [2, "v02c_disagreements_decisions_and_limits"],
+          ],
         );
         assert.equal(migrated.withReadConnection((db) => hasDecisionNotificationsTable(db)), true);
 

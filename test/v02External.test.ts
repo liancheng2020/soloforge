@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { readV02CReport, isV02CFourRoleReport } from "../src/v02cReport.js";
@@ -36,6 +39,7 @@ async function fixture(t: TestContext, mode = "v02-success") {
   return {
     evidenceBaseDir: path.join(dir,"runs"), stateDbPath: path.join(dir,"state.sqlite"),
     independencePolicy: "independent_session" as const,
+    budgetPolicy: { countAndTimeLimitsAccepted: true },
     external: {
       profiles: { designer: enable(profiles.designer), tester: enable(profiles.tester),
         developer: enable(profiles.developer), reviewer: enable(profiles.reviewer) },
@@ -59,6 +63,188 @@ async function fixture(t: TestContext, mode = "v02-success") {
   };
 }
 
+it("external: require explicit budget acceptance before preflight, including an omitted policy and CLI flag", async t => {
+  const { budgetPolicy, ...options } = await fixture(t);
+  assert.equal(budgetPolicy.countAndTimeLimitsAccepted, true);
+  for (const input of [options, { ...options, budgetPolicy: {} }, { ...options, budgetPolicy: { countAndTimeLimitsAccepted: false } }]) {
+    const result = await runV02CFourRoleTask(input);
+    assert.equal(result.report?.failureCode, "count_and_time_acceptance_required");
+    assert.equal(result.report.usage.roleStarts, 0);
+    assert.equal(result.report.usage.entries.length, 0);
+  }
+  const args = ["dist/src/cli.js", "task", "run", "--workflow-mode", "four_role_v02c",
+    "--allow-real-execution", "--state-db", options.stateDbPath,
+    ...["designer", "tester", "developer", "reviewer"].flatMap(role => ["--" + role + "-config", "missing-" + role + ".json"])];
+  const denied = spawnSync(process.execPath, args, { encoding: "utf8" });
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /count_and_time_acceptance_required/);
+  const accepted = spawnSync(process.execPath, [...args, "--accept-count-and-time-limits"], { encoding: "utf8" });
+  assert.notEqual(accepted.status, 0);
+  assert.match(accepted.stderr, /missing-designer|ENOENT/);
+});
+
+it("external: reject conflicting budgets before preflight and preserve the original authorization", async t => {
+  const { budgetPolicy, ...options } = await fixture(t);
+  const first = await runV02CFourRoleTask({ ...options, budgetPolicy, maxStagesToExecute: 1 });
+  assert.equal(first.paused, true);
+  const resume = { ...options, taskId: first.taskId };
+  for (const conflict of [
+    { countAndTimeLimitsAccepted: false },
+    { enforcementMode: "strict_monetary" as const, maxBudgetUsd: 1, estimatedAttemptCostUsd: 0.2 },
+    { ...budgetPolicy, maxBudgetUsd: 0.005, estimatedAttemptCostUsd: 0.005 },
+  ]) {
+    const result = await resumeV02CFourRoleTask({
+      ...resume, budgetPolicy: conflict,
+      // If prepareRoles runs at all this would fail with preflight_failed.
+      external: { ...options.external, authorized: false },
+    });
+    assert.equal(result.report?.failureCode, "config_snapshot_mismatch");
+    assert.equal(result.report.usage.roleStarts, 1);
+    assert.equal(result.report.usage.monetary.countAndTimeLimitsAccepted, true);
+    assert.equal(result.detail?.attempts.length, 1);
+  }
+  const next = await resumeV02CFourRoleTask({ ...resume, budgetPolicy, maxStagesToExecute: 1 });
+  assert.equal(next.paused, true);
+  const completed = await resumeV02CFourRoleTask(resume);
+  assert.equal(completed.report?.deliveryEligible, true);
+  assert.equal(completed.report.usage.roleStarts, 4);
+});
+
+it("external: pre-launch timeout and failure release the reservation without erasing elapsed time", async t => {
+  for (const timeout of [true, false]) {
+    const options = await fixture(t);
+    const capture = options.stateDbPath + ".capture";
+    Object.assign(options.external.testHooks.designer.fakeCliInvocation.extraEnv, { FAKE_CODEX_CAPTURE_FILE: capture });
+    const result = await runV02CFourRoleTask({
+      ...options, budgetPolicy: { ...options.budgetPolicy, maxBudgetUsd: 1, estimatedAttemptCostUsd: 0.25 },
+      limits: { maxStageMs: timeout ? 20 : 10_000 },
+      testHooks: { async onStageStarted() {
+        await new Promise(resolve => setTimeout(resolve, 60));
+        if (!timeout) throw new Error("failure before execute");
+      } },
+    });
+    const report = result.report;
+    assert.equal(report?.failureCode, timeout ? "stage_timeout" : "verifier_error");
+    assert.equal(existsSync(capture), false);
+    assert.equal(report.participants?.length, 0);
+    assert.equal(report.usage.roleStarts, 1);
+    assert.equal(report.usage.cliLaunches, 0);
+    assert.equal(report.usage.modelApiRequests, 0);
+    assert.equal(report.usage.entries[0]?.settlementStatus, "released");
+    assert.ok(report.usage.elapsedExecutionMs >= 20);
+    assert.equal(report.usage.monetary.reservedCostUsd, 0);
+    assert.equal(report.usage.monetary.remainingBudgetUsd, 1);
+    assert.ok(isV02CFourRoleReport(report));
+  }
+});
+
+it("external: local workspace preparation failure occurs before CLI dispatch", async t => {
+  const options = await fixture(t);
+  const oldTmp = process.env["TMPDIR"];
+  try {
+    const { report } = await runV02CFourRoleTask({
+      ...options, budgetPolicy: { ...options.budgetPolicy, maxBudgetUsd: 1, estimatedAttemptCostUsd: 0.25 },
+      testHooks: { onStageStarted() {
+        // mkdtemp must fail because the temporary parent is an existing file.
+        process.env["TMPDIR"] = options.stateDbPath;
+      } },
+    });
+    assert.equal(report?.status, "failed");
+    assert.equal(report.participants?.length, 0);
+    assert.equal(report.usage.cliLaunches, 0);
+    assert.equal(report.usage.modelApiRequests, 0);
+    assert.equal(report.usage.monetary.remainingBudgetUsd, 1);
+    assert.equal(report.usage.entries[0]?.settlementStatus, "released");
+  } finally {
+    if (oldTmp === undefined) delete process.env["TMPDIR"];
+    else process.env["TMPDIR"] = oldTmp;
+  }
+});
+
+// Recreate a migrated snapshot with pre-V04-C receipts and no extension values.
+function restoreLegacyBudget(db: DatabaseSync) {
+  const snapshot = db.prepare("SELECT json_remove(config_snapshot_json, '$.v02c.budgetPolicy') AS snapshot FROM tasks").get()?.["snapshot"];
+  assert.ok(typeof snapshot === "string");
+  const digest = createHash("sha256").update(snapshot).digest("hex");
+  db.prepare("UPDATE tasks SET config_snapshot_json = ?").run(snapshot);
+  db.prepare("UPDATE events SET payload_json = json_set(payload_json, '$.executionProfileDigest', ?) WHERE event_type = 'task_created'").run(digest);
+  db.prepare(`UPDATE v02c_task_policies SET profile_binding = ?, budget_mode = NULL,
+    count_time_accepted = NULL, hard_cap_enforced = NULL`).run("v1:" + digest);
+  db.exec(`
+    UPDATE events SET payload_json = json_remove(payload_json,
+      '$.reservedCostUsd', '$.settledCostUsd', '$.costSource', '$.settlementStatus',
+      '$.unknownCost', '$.cliLaunches', '$.releaseReservation', '$.confirmedNotStarted', '$.settlementDigest', '$.reservationDigest');
+    UPDATE v02c_usage_ledger SET cli_launches = NULL, requested_model = NULL, returned_model = NULL,
+      verified_upstream_model = NULL, model_verification_status = NULL, input_tokens = NULL, output_tokens = NULL,
+      cache_read_tokens = NULL, cache_creation_tokens = NULL, total_tokens = NULL, usage_source = NULL,
+      billing_mode = NULL, cost_source = NULL, settlement_status = NULL;
+    UPDATE execution_attempts SET cost_usd = 0.0025 WHERE role = 'tester';
+  `);
+}
+
+it("external: migrated API counts and completed participant evidence gate the next launch", async t => {
+  for (const variant of ["legacy-control", "legacy-count", "legacy-unknown", "legacy-receipt", "legacy-missing", "missing", "malformed", "wrong-type", "wrong-run"]) {
+    const { budgetPolicy, ...options } = await fixture(t);
+    const first = await runV02CFourRoleTask({ ...options, budgetPolicy, maxStagesToExecute: 2 });
+    assert.equal(first.paused, true);
+    const db = new DatabaseSync(options.stateDbPath);
+    try {
+      if (variant.startsWith("legacy")) restoreLegacyBudget(db);
+      if (variant === "legacy-count" || variant === "legacy-unknown") {
+        db.prepare("UPDATE v02c_usage_ledger SET model_api_requests = ? WHERE role = 'tester'").run(variant === "legacy-count" ? 9999 : -1);
+      } else if (variant === "legacy-receipt") {
+        const receipt = db.prepare(`SELECT json_set(json_extract(artifact_refs_json, '$.participant'), '$.usage.apiRequestCount', 9999) AS data
+          FROM execution_attempts WHERE role = 'tester'`).get()?.["data"];
+        assert.ok(typeof receipt === "string");
+        db.prepare("UPDATE execution_attempts SET artifact_refs_json = json_set(artifact_refs_json, '$.participant', ?) WHERE role = 'tester'").run(receipt);
+      } else if (variant !== "legacy-control") {
+        if (variant.endsWith("missing")) {
+          db.exec("UPDATE execution_attempts SET artifact_refs_json = json_remove(artifact_refs_json, '$.participant') WHERE role = 'tester'");
+        } else {
+          const wrongRun = db.prepare(`SELECT json_set(json_extract(artifact_refs_json, '$.participant'), '$.runId', 'wrong-run') AS receipt
+            FROM execution_attempts WHERE role = 'tester'`).get()?.["receipt"];
+          assert.ok(typeof wrongRun === "string");
+          db.prepare("UPDATE execution_attempts SET artifact_refs_json = json_set(artifact_refs_json, '$.participant', ?) WHERE role = 'tester'")
+            .run(variant === "wrong-run" ? wrongRun : variant === "wrong-type" ? 123 : "{");
+        }
+      }
+    } finally { db.close(); }
+    const stages: string[] = [];
+    const result = await resumeV02CFourRoleTask({ ...options, taskId: first.taskId,
+      testHooks: { onStageStarted({ nodeType }) { stages.push(nodeType); } } });
+    if (variant === "legacy-control") {
+      assert.equal(result.report?.deliveryEligible, true, result.report?.stopReason);
+      assert.equal(result.report.usage.entries.find(row => row.role === "tester")?.settledCostUsd, null);
+      assert.ok(isV02CFourRoleReport(result.report));
+      const forged = result.report.participants?.map(entry => entry.role !== "tester" ? entry
+        : { ...entry, usage: { ...entry.usage, apiRequestCount: 9999 } });
+      assert.equal(isV02CFourRoleReport({ ...result.report, participants: forged }), false);
+      continue;
+    }
+    assert.deepEqual(stages, [], variant);
+    assert.equal(result.report?.failureCode, "budget_ledger_mismatch", variant);
+    assert.equal(result.report.deliveryEligible, false);
+    assert.equal(result.detail?.task.status, "needs_inspection");
+    assert.equal(result.detail.attempts.length, 2);
+  }
+});
+
+it("external: refuse resume if tester API counts or known token evidence are altered", async t => {
+  for (const change of ["model_api_requests = 9999", "total_tokens = NULL", "input_tokens = NULL"]) {
+    const options = await fixture(t);
+    const first = await runV02CFourRoleTask({ ...options, maxStagesToExecute: 2 });
+    assert.equal(first.paused, true);
+    const db = new DatabaseSync(options.stateDbPath);
+    try {
+      assert.equal(db.prepare("UPDATE v02c_usage_ledger SET " + change + " WHERE role = 'tester'").run().changes, 1);
+    } finally { db.close(); }
+    const resumed = await resumeV02CFourRoleTask({ ...options, taskId: first.taskId });
+    assert.equal(resumed.report?.failureCode, "budget_ledger_mismatch", change);
+    assert.equal(resumed.report.deliveryEligible, false);
+    assert.equal(resumed.report.usage.roleStarts, 2);
+  }
+});
+
 it("external adapters: seal designer and tester, resume, reject A and reverify B", async t => {
   const options = await fixture(t, "v02-rework");
   const first = await runV02CFourRoleTask({ ...options, maxStagesToExecute: 2 });
@@ -76,6 +262,10 @@ it("external adapters: seal designer and tester, resume, reject A and reverify B
   assert.deepEqual(await readV02CReport(report.collabId, options.evidenceBaseDir), report);
   assert.equal(isV02CFourRoleReport({ ...report, executionMode: "real_cli", simulated: false }), false);
   assert.equal(isV02CFourRoleReport({ ...report, participants: [] }), false);
+  for (const changed of [{ apiRequestCount: 9999 }, { totalTokens: null }]) {
+    const participants: typeof report.participants = report.participants?.map(p => p.role !== "tester" ? p : { ...p, usage: { ...p.usage, ...changed } });
+    assert.equal(isV02CFourRoleReport({ ...report, participants }), false);
+  }
   const repeated = await resumeV02CFourRoleTask({ ...options, taskId: first.taskId });
   assert.equal(repeated.report?.collabId, report.collabId);
   const audit = () => auditV02Identity(report.collabId, options.evidenceBaseDir, options.stateDbPath);
@@ -208,6 +398,8 @@ it("external: malformed designer output stops before tester", async t => {
   options.external.testHooks.designer.fakeCliInvocation.extraEnv.FAKE_V02_JSON = "{}";
   const { report } = await runV02CFourRoleTask(options);
   assert.equal(report?.failureCode, "corrupted_output");
+  assert.equal(report.usage.cliLaunches, 1);
+  assert.notEqual(report.usage.entries[0]?.settlementStatus, "released");
   assert.equal(report.usage.roleStarts, 1);
 });
 
@@ -221,6 +413,7 @@ it("external: unconfirmed exit preserves inspection block", async t => {
   } });
   assert.equal(result.report?.failureCode, "exit_unconfirmed", result.report?.orchestratorDecision);
   assert.equal(result.report.taskStatus, "needs_inspection");
+  assert.equal(result.report.usage.entries.at(-1)?.settlementStatus, "reserved");
   assert.equal(result.report.deliveryEligible, false);
   assert.equal(result.report.usage.roleStartsByRole.reviewer, 0);
 });
