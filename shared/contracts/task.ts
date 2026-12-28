@@ -52,7 +52,11 @@ export interface TaskBudgets {
 
 export const V03B1_EXECUTION_MODE = "offline_mock_fixture" as const;
 export const V03C_ISOLATED_PROJECT_MODE = "isolated_project_practice" as const;
-export type TaskExecutionMode = typeof V03B1_EXECUTION_MODE | typeof V03C_ISOLATED_PROJECT_MODE;
+export const V05A_SUPERVISED_DELIVERY_MODE = "supervised_delivery" as const;
+export type TaskExecutionMode =
+  | typeof V03B1_EXECUTION_MODE
+  | typeof V03C_ISOLATED_PROJECT_MODE
+  | typeof V05A_SUPERVISED_DELIVERY_MODE;
 
 export interface TaskExecutionDisclosure {
   mode: TaskExecutionMode;
@@ -89,7 +93,7 @@ export interface TaskBinding {
   constraints: string | null;
   executionMode: TaskExecutionMode;
   fixture: {
-    kind: "fictional_delivery_records" | "isolated_project_workspace";
+    kind: "fictional_delivery_records" | "isolated_project_workspace" | "supervised_repository_workspace";
     rawRequirement: string;
     baselineRef: string;
     acceptanceCriteria: { id: string; description: string; verificationMethod?: string }[];
@@ -110,10 +114,10 @@ export interface TaskBinding {
   authorization: {
     offlineFixtureExecution: boolean;
     isolatedProjectPractice?: true;
-    realExecution: false;
+    realExecution: boolean;
     registeredRepositoryModification: false;
     repositoryScriptExecution?: false;
-    realDelivery: false;
+    realDelivery: boolean;
   };
 }
 
@@ -215,10 +219,10 @@ export interface TaskView {
   result: {
     available: boolean;
     integrityValid: boolean;
-    simulated: true;
+    simulated: boolean;
     fixtureStatus: string | null;
     fixtureDeliveryEligible: boolean;
-    realDeliveryAuthorized: false;
+    realDeliveryAuthorized: boolean;
     reportEvidenceId: string | null;
     reportPath: string | null;
     diagnostic: {

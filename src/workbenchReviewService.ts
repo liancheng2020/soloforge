@@ -9,6 +9,7 @@ import { projectNotificationSchedule } from "../shared/contracts/review.js";
 import type * as Review from "../shared/contracts/review.js";
 import type { ReadonlyDto } from "../shared/contracts/readonly.js";
 import { parseUnifiedDiff, type ParsedDiffFileSummary, type ParsedUnifiedDiff } from "./diffParser.js";
+import { buildDefaultDeliveryBranch } from "./delivery/gitPrimitives.js";
 import {
   inspectDecisionNotificationsWithStateCheck,
   isCanonicalTimestamp,
@@ -427,7 +428,7 @@ export interface ReviewDeliverySummary {
   readonly reworkReason: string | null;
   readonly unverifiedItems: readonly string[];
   readonly fixtureDeliveryEligible: boolean;
-  readonly realDeliveryAuthorized: false;
+  readonly realDeliveryAuthorized: boolean;
   readonly commitSuggestion: ReviewCommitSuggestion;
 }
 
@@ -450,7 +451,7 @@ export interface TaskReviewBundle {
     readonly defaultCandidateId: string | null;
     readonly v02cScenario: string | null;
     readonly executionProvenance: {
-      readonly simulated: true;
+      readonly simulated: boolean;
       readonly workbenchMode: WorkbenchTaskExecutionMode;
       readonly v02cSourceMode: string;
       readonly verifierIsAgent: false;
@@ -1987,15 +1988,18 @@ export class WorkbenchReviewService {
     }
 
     const isIsolatedPractice = taskView.executionMode === "isolated_project_practice";
-    const remainingRisks: string[] = isIsolatedPractice
-      ? [
-          "当前任务为隔离项目端到端演练（isolated_project_practice），在受控临时副本上由离线角色替身与受控本地 Vite + Playwright 工具链实测，未修改原登记仓库，未执行目标仓库脚本，realDeliveryAuthorized 固定为 false。",
-          "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
-        ]
-      : [
-          "当前任务为离线 Mock 固定样例演练（offline_mock_fixture），未在真实登记仓库执行，realDeliveryAuthorized 固定为 false。",
-          "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
-        ];
+    const isSupervisedDelivery = taskView.executionMode === "supervised_delivery";
+    const remainingRisks: string[] = isSupervisedDelivery
+      ? []
+      : isIsolatedPractice
+        ? [
+            "当前任务为隔离项目端到端演练（isolated_project_practice），在受控临时副本上由离线角色替身与受控本地 Vite + Playwright 工具链实测，未修改原登记仓库，未执行目标仓库脚本，realDeliveryAuthorized 固定为 false。",
+            "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
+          ]
+        : [
+            "当前任务为离线 Mock 固定样例演练（offline_mock_fixture），未在真实登记仓库执行，realDeliveryAuthorized 固定为 false。",
+            "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
+          ];
     if (historicalInvalidCount > 0) {
       remainingRisks.push(`存在 ${String(historicalInvalidCount)} 项历史非必要证据异常（不影响当前最终候选授权链，但建议复核原因）。`);
     }
@@ -2138,7 +2142,7 @@ export class WorkbenchReviewService {
         defaultCandidateId: defaultCandidateDetail?.candidateId ?? null,
         v02cScenario: persistedV02cScenario,
         executionProvenance: {
-          simulated: true,
+          simulated: !isSupervisedDelivery,
           workbenchMode: taskView.executionMode,
           v02cSourceMode,
           verifierIsAgent: false,
@@ -2244,28 +2248,32 @@ export class WorkbenchReviewService {
         authorizationBasis: finalCandidateDetail !== null
           ? redactText(finalCandidateDetail.threeWayGate.orchestratorAuthorization.reason)
           : "当前需求版本尚未生成封存候选，无有效授权依据。",
-        targetBranch: isIsolatedPractice
-          ? `soloforge/${task.taskId.replace(/[^a-zA-Z0-9._-]/g, "-").slice(-16)}-r${String(task.currentRequirementVersion)}`
-          : null,
+        targetBranch: isSupervisedDelivery
+          ? buildDefaultDeliveryBranch(task.taskId, taskView.title)
+          : isIsolatedPractice
+            ? `soloforge/${task.taskId.replace(/[^a-zA-Z0-9._-]/g, "-").slice(-16)}-r${String(task.currentRequirementVersion)}`
+            : null,
         reworkReason:
           finalCandidateDetail?.reworkTransition !== null && finalCandidateDetail?.reworkTransition !== undefined
             ? redactText(
                 `第 ${String(finalCandidateDetail.reworkTransition.previousRound)} 轮候选 ${finalCandidateDetail.reworkTransition.previousCandidateId} 触发 ${finalCandidateDetail.reworkTransition.failedCriteria.join(", ")} 失败：${finalCandidateDetail.reworkTransition.actual}`,
               )
             : null,
-        unverifiedItems: isIsolatedPractice
-          ? [
-              "未执行目标仓库自带脚本（package.json 中的 typecheck / test / build），仅使用 SoloForge 受控本地工具链验证",
-              "未调用真实付费模型或外部 CLI，严格跨模型独立性未核验",
-              "未执行 git commit 或 git push（realDeliveryAuthorized=false）",
-            ]
-          : [
-              "仅运行内置虚构 deliveryFilter 样例，未在登记项目代码上执行",
-              "未调用真实付费模型或外部 CLI，严格跨模型独立性未核验",
-              "未执行 git commit 或 git push（realDeliveryAuthorized=false）",
-            ],
+        unverifiedItems: isSupervisedDelivery
+          ? []
+          : isIsolatedPractice
+            ? [
+                "未执行目标仓库自带脚本（package.json 中的 typecheck / test / build），仅使用 SoloForge 受控本地工具链验证",
+                "未调用真实付费模型或外部 CLI，严格跨模型独立性未核验",
+                "未执行 git commit 或 git push（realDeliveryAuthorized=false）",
+              ]
+            : [
+                "仅运行内置虚构 deliveryFilter 样例，未在登记项目代码上执行",
+                "未调用真实付费模型或外部 CLI，严格跨模型独立性未核验",
+                "未执行 git commit 或 git push（realDeliveryAuthorized=false）",
+              ],
         fixtureDeliveryEligible,
-        realDeliveryAuthorized: false,
+        realDeliveryAuthorized: isSupervisedDelivery && taskView.result.realDeliveryAuthorized === true,
         commitSuggestion,
       },
     };

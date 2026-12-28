@@ -9,6 +9,16 @@ import { redactText, sanitizeThrownError } from "./redaction.js";
 import { RoleConfigService } from "./roleConfigService.js";
 import { RoleConfigStore } from "./roleConfigStore.js";
 import type {
+  DeliveryExecuteRequest,
+  DeliveryPreviewRequest,
+  DeliveryRetryPushRequest,
+} from "../shared/contracts/delivery.js";
+import {
+  GitDeliverer,
+  GitDeliveryError,
+  type GitDelivererPolicyOptions,
+} from "./delivery/index.js";
+import type {
   FeishuConfirmDeliveryResponse,
   FeishuTransportMode,
 } from "../shared/contracts/feishuNotification.js";
@@ -1074,6 +1084,8 @@ export interface ServerOptions {
   readonly now?: () => number;
   readonly taskTestHooks?: WorkbenchTaskServiceOptions["testHooks"];
   readonly notifications?: WorkbenchNotificationOptions;
+  /** Independent Git deliverer policy (default: disabled / preview-only). */
+  readonly delivery?: GitDelivererPolicyOptions;
 }
 
 export interface WorkbenchServerHandle {
@@ -1083,6 +1095,7 @@ export interface WorkbenchServerHandle {
   readonly url: string;
   readonly store: WorkbenchStore;
   readonly tasks: WorkbenchTaskService;
+  readonly delivery: GitDeliverer;
   readonly feishuConfig: FeishuNotificationConfigService;
   readonly startupReconciliation: StartupReconciliationReport;
   readonly notificationStartupRecovery: RecoverDecisionNotificationsResult;
@@ -1133,6 +1146,98 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   }
   if (!isRecord(parsed)) throw new WorkbenchError(400, "validation_error", "请求体必须是 JSON 对象。");
   return parsed;
+}
+
+function assertAllowedBodyKeys(body: Record<string, unknown>, allowed: ReadonlySet<string>): void {
+  for (const key of Object.keys(body)) {
+    if (!allowed.has(key)) {
+      throw new WorkbenchError(400, "validation_error", `请求体包含未允许字段：${key}`);
+    }
+  }
+}
+
+function parseDeliveryPreviewBody(body: Record<string, unknown>): DeliveryPreviewRequest {
+  assertAllowedBodyKeys(body, new Set(["remoteName", "targetBranch", "commitMessage"]));
+  const result: DeliveryPreviewRequest = {};
+  if (body["remoteName"] !== undefined) {
+    if (typeof body["remoteName"] !== "string") throw new WorkbenchError(400, "validation_error", "remoteName 必须是字符串。");
+    result.remoteName = body["remoteName"];
+  }
+  if (body["targetBranch"] !== undefined) {
+    if (typeof body["targetBranch"] !== "string") throw new WorkbenchError(400, "validation_error", "targetBranch 必须是字符串。");
+    result.targetBranch = body["targetBranch"];
+  }
+  if (body["commitMessage"] !== undefined) {
+    if (typeof body["commitMessage"] !== "string") throw new WorkbenchError(400, "validation_error", "commitMessage 必须是字符串。");
+    result.commitMessage = body["commitMessage"];
+  }
+  return result;
+}
+
+function requireStringField(body: Record<string, unknown>, key: string): string {
+  const val = body[key];
+  if (typeof val !== "string" || val.length === 0) {
+    throw new WorkbenchError(400, "validation_error", `缺少必填字符串字段：${key}`);
+  }
+  return val;
+}
+
+function parseDeliveryExecuteBody(body: Record<string, unknown>): DeliveryExecuteRequest {
+  assertAllowedBodyKeys(
+    body,
+    new Set([
+      "humanConfirmed",
+      "expectedSnapshotDigest",
+      "expectedRequirementVersion",
+      "expectedCandidateId",
+      "expectedCandidateDigest",
+      "expectedCandidateTreeSha",
+      "expectedEvidenceFingerprint",
+      "expectedBaselineSha",
+      "expectedRemoteName",
+      "expectedRemoteFingerprint",
+      "targetBranch",
+      "commitMessage",
+    ]),
+  );
+  if (body["humanConfirmed"] !== true) {
+    throw new WorkbenchError(400, "human_confirmation_required", "必须由用户勾选确认（humanConfirmed: true）后才能执行提交与推送。");
+  }
+  const reqVer = body["expectedRequirementVersion"];
+  if (typeof reqVer !== "number" || !Number.isSafeInteger(reqVer) || reqVer <= 0) {
+    throw new WorkbenchError(400, "validation_error", "expectedRequirementVersion 必须是正整数。");
+  }
+  return {
+    humanConfirmed: true,
+    expectedSnapshotDigest: requireStringField(body, "expectedSnapshotDigest"),
+    expectedRequirementVersion: reqVer,
+    expectedCandidateId: requireStringField(body, "expectedCandidateId"),
+    expectedCandidateDigest: requireStringField(body, "expectedCandidateDigest"),
+    expectedCandidateTreeSha: requireStringField(body, "expectedCandidateTreeSha"),
+    expectedEvidenceFingerprint: requireStringField(body, "expectedEvidenceFingerprint"),
+    expectedBaselineSha: requireStringField(body, "expectedBaselineSha"),
+    expectedRemoteName: requireStringField(body, "expectedRemoteName"),
+    expectedRemoteFingerprint: requireStringField(body, "expectedRemoteFingerprint"),
+    targetBranch: requireStringField(body, "targetBranch"),
+    commitMessage: requireStringField(body, "commitMessage"),
+  };
+}
+
+function parseDeliveryRetryPushBody(body: Record<string, unknown>): DeliveryRetryPushRequest {
+  assertAllowedBodyKeys(
+    body,
+    new Set(["humanConfirmed", "deliveryId", "expectedCommitSha", "expectedRemoteFingerprint", "expectedTargetBranch"]),
+  );
+  if (body["humanConfirmed"] !== true) {
+    throw new WorkbenchError(400, "human_confirmation_required", "重推同一提交必须由用户明确确认（humanConfirmed: true）。");
+  }
+  return {
+    humanConfirmed: true,
+    deliveryId: requireStringField(body, "deliveryId"),
+    expectedCommitSha: requireStringField(body, "expectedCommitSha"),
+    expectedRemoteFingerprint: requireStringField(body, "expectedRemoteFingerprint"),
+    expectedTargetBranch: requireStringField(body, "expectedTargetBranch"),
+  };
 }
 
 function boundaryToWorkbenchError(error: unknown): WorkbenchError {
@@ -1384,12 +1489,13 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
               }),
             },
           }));
+    const resolvedEvidenceBaseDir = path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks"));
     const taskService = new WorkbenchTaskService({
       store,
       roleConfigService,
       stateStore,
       stateDbPath: dbPath,
-      evidenceBaseDir: path.resolve(options.evidenceBaseDir ?? path.join(path.dirname(dbPath), "tasks")),
+      evidenceBaseDir: resolvedEvidenceBaseDir,
       inspectProject: (projectPath) => service.inspect(projectPath),
       feishuDispatchPolicy,
       ...(options.now !== undefined ? { now: options.now } : {}),
@@ -1438,6 +1544,16 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     });
     notificationWorkerToClose = notificationWorker;
     const reviewService = new WorkbenchReviewService({ stateStore, taskService });
+    const deliverer = new GitDeliverer({
+      stateStore,
+      evidenceBaseDir: resolvedEvidenceBaseDir,
+      getProject: (projectId) => {
+        const proj = store.get(projectId);
+        return proj === null ? null : { id: proj.id, name: proj.name, rootPath: proj.rootPath };
+      },
+      getReviewBundle: (taskId) => reviewService.getReview(taskId),
+      ...(options.delivery !== undefined ? { policy: options.delivery } : {}),
+    });
     const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
     const sessionToken = randomBytes(32).toString("base64url");
     const cookieName = "soloforge_session";
@@ -1729,6 +1845,47 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
             sendJson(res, 200, { recovery, task: recovery.task });
             return;
           }
+          const taskDeliveryMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)\/delivery(?:\/(preview|execute|reconcile|retry-push))?$/.exec(url.pathname);
+          if (taskDeliveryMatch !== null) {
+            const deliveryTaskId = taskDeliveryMatch[1]!;
+            const action = taskDeliveryMatch[2];
+            rejectDisallowedQueryParams(url, new Set());
+            if (action === undefined && method === "GET") {
+              const delivery = await deliverer.preview(deliveryTaskId);
+              sendJson(res, 200, { delivery });
+              return;
+            }
+            if (action === "preview" && method === "POST") {
+              const body = await readJsonBody(req);
+              const delivery = await deliverer.preview(deliveryTaskId, parseDeliveryPreviewBody(body));
+              sendJson(res, 200, { delivery });
+              return;
+            }
+            if (action === "execute" && method === "POST") {
+              const body = await readJsonBody(req);
+              const rawIdem = req.headers["idempotency-key"];
+              const idempotencyKey = Array.isArray(rawIdem) ? rawIdem[0] : rawIdem;
+              const result = await deliverer.execute(deliveryTaskId, idempotencyKey, parseDeliveryExecuteBody(body));
+              sendJson(res, 200, result);
+              return;
+            }
+            if (action === "reconcile" && method === "POST") {
+              const body = await readJsonBody(req);
+              assertAllowedBodyKeys(body, new Set());
+              const result = await deliverer.reconcile(deliveryTaskId);
+              sendJson(res, 200, result);
+              return;
+            }
+            if (action === "retry-push" && method === "POST") {
+              const body = await readJsonBody(req);
+              const rawIdem = req.headers["idempotency-key"];
+              const idempotencyKey = Array.isArray(rawIdem) ? rawIdem[0] : rawIdem;
+              const result = await deliverer.retryPush(deliveryTaskId, idempotencyKey, parseDeliveryRetryPushBody(body));
+              sendJson(res, 200, result);
+              return;
+            }
+            throw new WorkbenchError(405, "method_not_allowed", "任务交付接口不支持当前 HTTP 方法。");
+          }
           const taskMatch = /^\/api\/tasks\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
           if (taskMatch !== null && method === "GET") {
             sendJson(res, 200, { task: taskService.get(taskMatch[1]!) });
@@ -1838,6 +1995,8 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
         if (res.headersSent) { res.destroy(); return; }
         if (error instanceof WorkbenchError || error instanceof RoleConfigError || error instanceof WorkbenchTaskError || error instanceof FeishuConfigError) {
           sendJson(res, error.statusCode, { error: { code: error.code, message: redactText(error.message), ...(error.details !== undefined ? { details: error.details } : {}) } });
+        } else if (error instanceof GitDeliveryError) {
+          sendJson(res, error.status, { error: { code: error.code, message: redactText(error.message), ...(error.details !== undefined ? { details: error.details } : {}) } });
         } else {
           const safe = sanitizeThrownError(error);
           sendJson(res, 500, { error: { code: "internal_error", message: "服务暂时不可用，请检查本地配置。" } });
@@ -1931,6 +2090,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       url,
       store,
       tasks: taskService,
+      delivery: deliverer,
       feishuConfig: feishuConfigService,
       startupReconciliation,
       notificationStartupRecovery,

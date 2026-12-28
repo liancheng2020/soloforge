@@ -24,6 +24,7 @@ export const TASK_STATUSES = [
   "running",
   "waiting_decision",
   "ready_for_delivery",
+  "delivering",
   "needs_inspection",
   "completed",
   "failed",
@@ -149,6 +150,12 @@ export const EVENT_TYPES = [
   "supplement_requested",
   "execution_limit_reached",
   "safe_retry_scheduled",
+  "delivery_intent_created",
+  "delivery_commit_created",
+  "delivery_pushed",
+  "delivery_failed",
+  "delivery_reconciled",
+  "delivery_needs_inspection",
 ] as const;
 export type OrchestrationEventType = (typeof EVENT_TYPES)[number];
 
@@ -227,6 +234,12 @@ export const ORCHESTRATION_FAILURE_CODES = [
   "environment_error",
   "tool_missing",
   "transient_readonly_failure",
+  "delivery_not_authorized",
+  "delivery_snapshot_changed",
+  "delivery_branch_conflict",
+  "delivery_push_unknown",
+  "delivery_remote_conflict",
+  "delivery_failed",
 ] as const;
 export type OrchestrationFailureCode = (typeof ORCHESTRATION_FAILURE_CODES)[number];
 
@@ -258,8 +271,9 @@ export const VALID_TASK_TRANSITIONS: Readonly<Record<TaskStatus, ReadonlySet<Tas
     "cancelling",
     "cancelled",
   ]),
-  ready_for_delivery: new Set<TaskStatus>(["completed", "running", "cancelling", "cancelled", "needs_inspection"]),
-  needs_inspection: new Set<TaskStatus>(["running", "blocked", "failed", "cancelling", "cancelled"]),
+  ready_for_delivery: new Set<TaskStatus>(["delivering", "completed", "running", "cancelling", "cancelled", "needs_inspection"]),
+  delivering: new Set<TaskStatus>(["completed", "ready_for_delivery", "needs_inspection"]),
+  needs_inspection: new Set<TaskStatus>(["running", "ready_for_delivery", "delivering", "completed", "blocked", "failed", "cancelling", "cancelled"]),
   blocked: new Set<TaskStatus>([
     "running",
     "waiting_decision",

@@ -2,8 +2,9 @@ import type * as Task from "../shared/contracts/task.js";
 import type { TaskView } from "../shared/contracts/task.js";
 import type { ReadonlyDto } from "../shared/contracts/readonly.js";
 import { canonicalJson } from "../shared/canonicalJson.js";
-import { V03B1_EXECUTION_MODE } from "../shared/contracts/task.js";
-export { V03B1_EXECUTION_MODE };
+import { V03B1_EXECUTION_MODE, V05A_SUPERVISED_DELIVERY_MODE } from "../shared/contracts/task.js";
+export { V03B1_EXECUTION_MODE, V05A_SUPERVISED_DELIVERY_MODE };
+import { hasPushedGitDelivery, recoverInterruptedGitDeliveriesOnStartup } from "./delivery/deliveryStore.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { rmdir } from "node:fs/promises";
@@ -83,7 +84,8 @@ import { normalizeTaskOptionalText, normalizeTaskRequiredText } from "../shared/
 export const V03B1_TASK_SCHEMA = "v03b1.offline-task-binding.1" as const;
 export const V03B1_PREVIEW_SCHEMA = "v03b1.task-preview.1" as const;
 export const V03C_EXECUTION_MODE = V03C_ISOLATED_PROJECT_MODE;
-export type WorkbenchTaskExecutionMode = typeof V03B1_EXECUTION_MODE | typeof V03C_EXECUTION_MODE;
+export type WorkbenchOfflineTaskExecutionMode = typeof V03B1_EXECUTION_MODE | typeof V03C_EXECUTION_MODE;
+export type WorkbenchTaskExecutionMode = Task.TaskExecutionMode;
 const V03B1_BINDING_DIGEST_SCHEMA = "v03b1.task-binding-digest.1" as const;
 
 const ROLE_KEYS: readonly AgentRole[] = ["designer", "developer", "tester", "reviewer"];
@@ -169,7 +171,7 @@ interface TaskRequestInput {
   readonly overrides: Readonly<Partial<Record<AgentRole, Readonly<Record<string, unknown>>>>>;
   readonly budgets: V02CLimits;
   readonly budgetPolicy?: V02CBudgetPolicyInput;
-  readonly executionMode: WorkbenchTaskExecutionMode;
+  readonly executionMode: WorkbenchOfflineTaskExecutionMode;
   readonly expectedPreviewDigest?: string;
 }
 
@@ -238,7 +240,7 @@ export interface StoredTaskBinding {
   readonly constraints: string | null;
   readonly executionMode: WorkbenchTaskExecutionMode;
   readonly fixture: {
-    readonly kind: "fictional_delivery_records" | "isolated_project_workspace";
+    readonly kind: "fictional_delivery_records" | "isolated_project_workspace" | "supervised_repository_workspace";
     readonly rawRequirement: string;
     readonly baselineRef: string;
     readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
@@ -262,10 +264,10 @@ export interface StoredTaskBinding {
   readonly authorization: {
     readonly offlineFixtureExecution: boolean;
     readonly isolatedProjectPractice?: true;
-    readonly realExecution: false;
+    readonly realExecution: boolean;
     readonly registeredRepositoryModification: false;
     readonly repositoryScriptExecution?: false;
-    readonly realDelivery: false;
+    readonly realDelivery: boolean;
   };
 }
 
@@ -716,7 +718,7 @@ function cleanTaskInput(raw: unknown, requireExpectations: boolean): TaskRequest
   if (executionModeValue !== V03B1_EXECUTION_MODE && executionModeValue !== V03C_EXECUTION_MODE) {
     throw new WorkbenchTaskError(403, "execution_mode_forbidden", "仅允许 offline_mock_fixture（固定样例）或 isolated_project_practice（隔离项目演练），不授权真实模型或真实远端交付。");
   }
-  const executionMode: WorkbenchTaskExecutionMode = executionModeValue;
+  const executionMode: WorkbenchOfflineTaskExecutionMode = executionModeValue;
   const digestValue = raw["expectedPreviewDigest"];
   let expectedPreviewDigest: string | undefined;
   if (digestValue !== undefined) {
@@ -1019,9 +1021,14 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
     storedDigest !== computeStoredBindingDigest(value)
   ) return null;
   const rawExecMode = value["executionMode"];
-  if (rawExecMode !== V03B1_EXECUTION_MODE && rawExecMode !== V03C_EXECUTION_MODE) return null;
+  if (
+    rawExecMode !== V03B1_EXECUTION_MODE &&
+    rawExecMode !== V03C_EXECUTION_MODE &&
+    rawExecMode !== V05A_SUPERVISED_DELIVERY_MODE
+  ) return null;
   const executionMode: WorkbenchTaskExecutionMode = rawExecMode;
   const isIsolated = executionMode === V03C_EXECUTION_MODE;
+  const isSupervised = executionMode === V05A_SUPERVISED_DELIVERY_MODE;
   const title = value["title"];
   const requirement = value["requirement"];
   const requirementDigest = value["requirementDigest"];
@@ -1032,16 +1039,24 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
   const budgets = value["budgets"];
   const idempotency = value["idempotency"];
   const authorization = value["authorization"];
-  const expectedFixtureKind = isIsolated ? "isolated_project_workspace" : "fictional_delivery_records";
+  const expectedFixtureKind = isSupervised
+    ? "supervised_repository_workspace"
+    : isIsolated
+      ? "isolated_project_workspace"
+      : "fictional_delivery_records";
   const authValid = isRecord(authorization) &&
-    authorization["realExecution"] === false &&
     authorization["registeredRepositoryModification"] === false &&
-    authorization["realDelivery"] === false &&
-    (isIsolated
+    (isSupervised
       ? authorization["offlineFixtureExecution"] === false &&
-        authorization["isolatedProjectPractice"] === true &&
-        authorization["repositoryScriptExecution"] === false
-      : authorization["offlineFixtureExecution"] === true);
+        authorization["realExecution"] === true &&
+        authorization["realDelivery"] === true
+      : authorization["realExecution"] === false &&
+        authorization["realDelivery"] === false &&
+        (isIsolated
+          ? authorization["offlineFixtureExecution"] === false &&
+            authorization["isolatedProjectPractice"] === true &&
+            authorization["repositoryScriptExecution"] === false
+          : authorization["offlineFixtureExecution"] === true));
   if (
     typeof title !== "string" || title.trim().length === 0 || title.length > 120 || title !== normalizeTaskRequiredText(title) ||
     typeof requirement !== "string" || requirement.trim().length === 0 || requirement.length > 8000 || requirement !== normalizeTaskRequiredText(requirement) ||
@@ -1060,7 +1075,12 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
     !authValid
   ) return null;
   const rawKeyHash = idempotency["keyHash"];
-  if (typeof rawKeyHash !== "string" || task.taskId !== `task-v03b1-${rawKeyHash.slice(0, 24)}`) return null;
+  if (
+    typeof rawKeyHash !== "string" ||
+    (isSupervised
+      ? task.taskId !== `task-v05a-${rawKeyHash.slice(0, 24)}` && task.taskId !== `task-v03b1-${rawKeyHash.slice(0, 24)}`
+      : task.taskId !== `task-v03b1-${rawKeyHash.slice(0, 24)}`)
+  ) return null;
   const limits = parseLimits(budgets["limits"]);
   if (limits === null || policy === null || !sameLimits(limits, policy)) return null;
   const rawRoles = budgets["roleMaxLaunches"];
@@ -1140,23 +1160,36 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
       ...(parsedBudgetPolicy !== undefined ? { policy: parsedBudgetPolicy } : {}),
     },
     idempotency: { keyHash: idempotency["keyHash"], requestDigest: idempotency["requestDigest"] },
-    authorization: isIsolated
+    authorization: isSupervised
       ? {
           offlineFixtureExecution: false,
-          isolatedProjectPractice: true,
-          realExecution: false,
+          realExecution: true,
           registeredRepositoryModification: false,
-          repositoryScriptExecution: false,
-          realDelivery: false,
+          realDelivery: true,
         }
-      : {
-          offlineFixtureExecution: true,
-          realExecution: false,
-          registeredRepositoryModification: false,
-          realDelivery: false,
-        },
+      : isIsolated
+        ? {
+            offlineFixtureExecution: false,
+            isolatedProjectPractice: true,
+            realExecution: false,
+            registeredRepositoryModification: false,
+            repositoryScriptExecution: false,
+            realDelivery: false,
+          }
+        : {
+            offlineFixtureExecution: true,
+            realExecution: false,
+            registeredRepositoryModification: false,
+            realDelivery: false,
+          },
   };
-  if (isIsolated) {
+  if (isSupervised) {
+    if (
+      binding.fixture.rawRequirement !== binding.requirement ||
+      binding.fixture.baselineRef !== task.baselineRef ||
+      binding.fixture.baselineRef.trim().length === 0
+    ) return null;
+  } else if (isIsolated) {
     const practice = parseIsolatedProjectConfig(task.configSnapshot);
     if (practice === null) return null;
     if (
@@ -1181,7 +1214,13 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
   if (comparableStoredPath(binding.project.path) !== comparableStoredPath(binding.project.rootPath)) return null;
   if (!/^[0-9a-fA-F]{7,64}$/.test(binding.project.headSha)) return null;
 
-  const expectedWorkspaceKey = isIsolated ? `v03c-isolated-${task.taskId}` : `v03b1-offline-${task.taskId}`;
+  const expectedWorkspaceKey = isSupervised
+    ? `v05a-supervised-${task.taskId}`
+    : isIsolated
+      ? `v03c-isolated-${task.taskId}`
+      : `v03b1-offline-${task.taskId}`;
+  const expectedSourceMode = isSupervised ? "real_cli" : "mock";
+  const expectedSimulated = !isSupervised;
   const persistedLimits = parseLimits((isRecord(task.configSnapshot["v02c"]) ? task.configSnapshot["v02c"]["limits"] : null));
   const persistedEvidenceDir = task.configSnapshot["evidenceDir"];
   const persistedBaseline = task.configSnapshot["baselineRef"];
@@ -1189,7 +1228,7 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
   const persistedIndependence = task.configSnapshot["independencePolicy"];
   if (
     task.workflowMode !== "four_role_v02c" || task.workspaceKey !== expectedWorkspaceKey ||
-    task.configSnapshot["sourceMode"] !== "mock" || task.configSnapshot["simulated"] !== true ||
+    task.configSnapshot["sourceMode"] !== expectedSourceMode || task.configSnapshot["simulated"] !== expectedSimulated ||
     persistedWorkspaceKey !== expectedWorkspaceKey ||
     typeof persistedEvidenceDir !== "string" || comparableStoredPath(persistedEvidenceDir) !== comparableStoredPath(task.evidenceDir) ||
     persistedBaseline !== binding.fixture.baselineRef || persistedIndependence !== "independent_session" ||
@@ -1291,6 +1330,7 @@ export class WorkbenchTaskService {
 
   reconcileOnStartup(): StartupReconciliationReport {
     const checkedAt = new Date().toISOString();
+    recoverInterruptedGitDeliveriesOnStartup(this.stateStore);
     const rows = this.stateStore.listAllWorkbenchRows();
     const entries: StartupTaskReconciliationEntry[] = [];
     let corruptRowCount = 0;
@@ -1794,10 +1834,11 @@ export class WorkbenchTaskService {
   }
 
   private evidenceReport(detail: TaskDetailSnapshot, task: TaskRecord): WorkbenchTaskView["result"] {
+    const isSupervisedReal = task.configSnapshot["sourceMode"] === "real_cli" && task.configSnapshot["simulated"] === false;
     const targetCollab = task.collabId;
     if (targetCollab === null) {
       return {
-        available: false, integrityValid: false, simulated: true, fixtureStatus: null,
+        available: false, integrityValid: false, simulated: !isSupervisedReal, fixtureStatus: null,
         fixtureDeliveryEligible: false, realDeliveryAuthorized: false, reportEvidenceId: null, reportPath: null,
         diagnostic: { code: "report_not_available", message: "任务尚未生成可校验的汇总报告。" },
       };
@@ -1807,7 +1848,7 @@ export class WorkbenchTaskService {
       .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || right.evidenceId.localeCompare(left.evidenceId))[0];
     if (evidence === undefined) {
       return {
-        available: false, integrityValid: false, simulated: true, fixtureStatus: null,
+        available: false, integrityValid: false, simulated: !isSupervisedReal, fixtureStatus: null,
         fixtureDeliveryEligible: false, realDeliveryAuthorized: false, reportEvidenceId: null, reportPath: null,
         diagnostic: { code: "report_evidence_missing", message: "任务绑定的汇总报告证据不存在，当前结论不可采信。" },
       };
@@ -1815,11 +1856,11 @@ export class WorkbenchTaskService {
     const integrity = detail.evidenceIntegrity.find((item) => item.evidenceId === evidence.evidenceId);
     const integrityValid = evidence.valid && integrity?.valid === true && integrity.digestMatches && integrity.exists;
     const status = typeof evidence.summary["status"] === "string" ? evidence.summary["status"] : null;
-    const eligible = evidence.summary["deliveryEligible"] === true && evidence.summary["simulated"] === true;
+    const eligible = evidence.summary["deliveryEligible"] === true && evidence.summary["simulated"] === !isSupervisedReal;
     return {
       available: true,
       integrityValid,
-      simulated: true,
+      simulated: !isSupervisedReal,
       fixtureStatus: integrityValid ? status : null,
       fixtureDeliveryEligible: integrityValid && eligible,
       realDeliveryAuthorized: false,
@@ -1989,6 +2030,8 @@ export class WorkbenchTaskService {
       canCancel = true;
     } else if (task.status === "cancelled") {
       cancelDisabledReason = "任务已取消，历史证据已保留。";
+    } else if (task.status === "delivering") {
+      cancelDisabledReason = "任务正在执行 Git 提交与推送，请等待交付完成后再核查状态。";
     } else if (task.status === "ready_for_delivery" || task.status === "completed") {
       cancelDisabledReason = "任务已完成当前验收流程，不允许取消。";
     } else if (task.status === "needs_inspection") {
@@ -2060,6 +2103,24 @@ export class WorkbenchTaskService {
         fixtureStatus: null,
         fixtureDeliveryEligible: false,
         diagnostic: { code: diagnosticCode, message: diagnosticMessage },
+      };
+    } else if (task.status === "delivering") {
+      result = {
+        ...result,
+        fixtureDeliveryEligible: false,
+        realDeliveryAuthorized: false,
+      };
+    } else if (task.status === "completed" && hasPushedGitDelivery(this.stateStore, task.taskId)) {
+      const supervisedAuthorized =
+        binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE &&
+        binding.authorization.realDelivery === true &&
+        task.configSnapshot["sourceMode"] === "real_cli" &&
+        task.configSnapshot["simulated"] === false;
+      result = {
+        ...result,
+        simulated: !supervisedAuthorized,
+        fixtureDeliveryEligible: false,
+        realDeliveryAuthorized: supervisedAuthorized,
       };
     } else if (task.status !== "ready_for_delivery") {
       if (result.available || result.fixtureDeliveryEligible) {
@@ -2135,6 +2196,17 @@ export class WorkbenchTaskService {
               code: isolatedLiveCheck.failureCode,
               message: isolatedLiveCheck.reason,
             },
+          };
+        } else if (
+          binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE &&
+          binding.authorization.realDelivery === true &&
+          task.configSnapshot["sourceMode"] === "real_cli" &&
+          task.configSnapshot["simulated"] === false
+        ) {
+          result = {
+            ...result,
+            simulated: false,
+            realDeliveryAuthorized: true,
           };
         }
       }

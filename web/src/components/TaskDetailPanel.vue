@@ -15,6 +15,7 @@ import TaskTimelineSection from "./TaskTimelineSection.vue";
 import TaskCandidateDiffSection from "./TaskCandidateDiffSection.vue";
 import TaskAcceptanceSection from "./TaskAcceptanceSection.vue";
 import TaskDeliverySummarySection from "./TaskDeliverySummarySection.vue";
+import TaskDeliveryPanel from "./TaskDeliveryPanel.vue";
 import EvidenceInspectorDrawer from "./EvidenceInspectorDrawer.vue";
 import TaskControlPanel from "./TaskControlPanel.vue";
 
@@ -42,6 +43,7 @@ const statusLabels: Readonly<Record<string, string>> = {
   queued: "已排队",
   running: "执行中",
   ready_for_delivery: "离线演练完成",
+  delivering: "交付推送中",
   completed: "已完成",
   waiting_decision: "等待本地裁决",
   blocked: "已阻断",
@@ -697,6 +699,19 @@ async function retryReviewSync(): Promise<void> {
   await fetchReview(taskId, false);
 }
 
+async function onDeliveryUpdated(): Promise<void> {
+  const taskId = props.task.taskId;
+  try {
+    const refreshed = await apiRequest<{ task: TaskView }>(`/api/tasks/${encodeURIComponent(taskId)}`);
+    if (!disposed && props.task.taskId === taskId) {
+      emit("taskUpdated", refreshed.task);
+    }
+  } catch {
+    // Fall through to retryReview sync.
+  }
+  await retryReview();
+}
+
 watch(reviewStale, (stale) => {
   if (stale && inspectorOpen.value) {
     closeInspector();
@@ -790,12 +805,21 @@ onBeforeUnmount(() => {
         >
           {{ effectiveTask.result.fixtureDeliveryEligible ? '✓ 离线可交付' : (reviewPendingVerification && props.task.result.fixtureDeliveryEligible ? '○ 待审阅核验' : '✕ 离线不可交付') }}
         </span>
-        <span class="status-chip locked">⊘ 真实交付: false</span>
+        <span
+          class="status-chip"
+          :class="effectiveTask.result.realDeliveryAuthorized ? 'ok' : 'locked'"
+        >
+          {{ effectiveTask.result.realDeliveryAuthorized ? '✓ 真实交付: true' : '⊘ 真实交付: false' }}
+        </span>
       </div>
     </div>
 
     <div class="offline-banner">
-      <template v-if="effectiveTask.executionMode === 'isolated_project_practice'">
+      <template v-if="effectiveTask.executionMode === 'supervised_delivery'">
+        <strong>受控交付模式 · supervised_delivery（仅独立交付器持有推送权限）</strong>
+        <span>仅在“交付摘要与提交建议”页签中由人工核对并明确确认“提交并推送”后，才在隔离副本基于已验证候选树生成提交并创建远端新分支，绝不修改用户原工作区、暂存区和当前分支。</span>
+      </template>
+      <template v-else-if="effectiveTask.executionMode === 'isolated_project_practice'">
         <strong>隔离项目演练 · isolated_project_practice（离线角色替身 + 受控本地验证）</strong>
         <span>从冻结基线 HEAD 在受控临时副本执行并重放候选补丁；不修改登记仓库，不执行目标仓库脚本，不启动真实 CLI，不调用付费模型，realDeliveryAuthorized 固定为 false。</span>
       </template>
@@ -974,6 +998,12 @@ onBeforeUnmount(() => {
       class="tab-panel"
     >
       <TaskDeliverySummarySection :summary="freshReview.deliverySummary" />
+      <TaskDeliveryPanel
+        :task-id="effectiveTask.taskId"
+        :task-status="effectiveTask.status"
+        :state-version="effectiveTask.stateVersion"
+        @updated="onDeliveryUpdated"
+      />
     </section>
 
     <section

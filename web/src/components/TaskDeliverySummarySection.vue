@@ -67,10 +67,12 @@ async function copyCommitMessage(): Promise<void> {
         <strong>{{ summary.fixtureDeliveryEligible ? (summary.targetBranch ? '✓ 满足（隔离项目本地待推送预览）' : '✓ 满足（仅限离线 Mock 样例）') : '✕ 不满足' }}</strong>
         <p>{{ summary.authorizationBasis }}</p>
       </div>
-      <div class="elig-card locked">
+      <div class="elig-card" :class="summary.realDeliveryAuthorized ? 'ok' : 'locked'">
         <span>realDeliveryAuthorized · 真实仓库交付授权</span>
-        <strong>⊘ false（仅到本地待推送预览，固定禁止真实推送）</strong>
-        <p>当前仅提供本地待推送预览与中文提交建议复制，不执行 git add / commit / push，也不修改任何已登记真实仓库。</p>
+        <strong v-if="summary.realDeliveryAuthorized">✓ true（程序门禁已通过，须在下方交付器人工确认后提交并推送）</strong>
+        <strong v-else>⊘ false（仅到本地待推送预览，固定禁止真实推送）</strong>
+        <p v-if="summary.realDeliveryAuthorized">打开交付面板仅做只读核对，不产生任何提交或推送；仅在用户明确勾选并点击“提交并推送”后才由独立交付器执行。</p>
+        <p v-else>当前仅提供本地待推送预览与中文提交建议复制，不执行 git add / commit / push，也不修改任何已登记真实仓库。</p>
       </div>
     </section>
 

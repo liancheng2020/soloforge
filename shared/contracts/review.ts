@@ -682,7 +682,7 @@ export interface ReviewDeliverySummary {
   reworkReason: string | null;
   unverifiedItems: string[];
   fixtureDeliveryEligible: boolean;
-  realDeliveryAuthorized: false;
+  realDeliveryAuthorized: boolean;
   commitSuggestion: ReviewCommitSuggestion;
 }
 
@@ -698,7 +698,7 @@ export interface TaskReviewBundle {
     defaultCandidateId: string | null;
     v02cScenario: string | null;
     executionProvenance: {
-      simulated: true;
+      simulated: boolean;
       workbenchMode: TaskExecutionMode;
       v02cSourceMode: string;
       verifierIsAgent: false;

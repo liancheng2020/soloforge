@@ -8,6 +8,12 @@ import type {
   ReviewDecisionNotificationSummary,
 } from "../../shared/contracts/review.js";
 import type {
+  DeliveryExecuteResponse,
+  DeliveryPreviewView,
+  DeliveryReconcileResponse,
+  DeliveryRecordView,
+} from "../../shared/contracts/delivery.js";
+import type {
   FeishuConfirmDeliveryResponse,
   FeishuCredentialRef,
   FeishuPreflightCredentialCheck,
@@ -37,6 +43,7 @@ const strings = array(text);
 const objects = array(record);
 const id: Check = v => typeof v === "string" && /^[\w.-]{1,120}$/.test(v);
 const mode: Check = v => v === "offline_mock_fixture" || v === "isolated_project_practice";
+const persistedMode: Check = v => mode(v) || v === "supervised_delivery";
 const money: Check = v => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const completeness: Check = v => v === "complete" || v === "partial" || v === "unknown";
 const enforcementMode: Check = v => v === "count_and_time" || v === "strict_monetary";
@@ -118,6 +125,7 @@ const taskProject = fieldsOf<Task.TaskProjectBinding>({
     allowRepositoryScriptExecution: disabled, protectedPaths: strings }),
 });
 const fixtureKind: Check = v => v === "fictional_delivery_records" || v === "isolated_project_workspace";
+const persistedFixtureKind: Check = v => fixtureKind(v) || v === "supervised_repository_workspace";
 const preview = fieldsOf<Task.TaskPreview>({
   schemaVersion: v => v === "v03b1.task-preview.1", previewDigest: digest,
   project: taskProject, configuration: resolution,
@@ -132,13 +140,13 @@ const preview = fieldsOf<Task.TaskPreview>({
 const criteria = array(shape({ id: nonempty, description: text }));
 const frozenBinding = fieldsOf<Task.TaskBinding>({
   schemaVersion: v => v === "v03b1.offline-task-binding.1", taskId: id, title: nonempty, requirement: nonempty,
-  requirementDigest: digest, constraints: nullable(text), executionMode: mode, project: taskProject, budgets: shape(budgets),
-  fixture: shape({ kind: fixtureKind, rawRequirement: text, baselineRef: text, acceptanceCriteria: criteria }),
+  requirementDigest: digest, constraints: nullable(text), executionMode: persistedMode, project: taskProject, budgets: shape(budgets),
+  fixture: shape({ kind: persistedFixtureKind, rawRequirement: text, baselineRef: text, acceptanceCriteria: criteria }),
   configuration: fieldsOf<Task.TaskBinding["configuration"]>({
     snapshotId: id, snapshotHash: digest, previewDigest: digest, independencePolicy: nonempty,
   }),
   idempotency: shape({ keyHash: digest, requestDigest: digest }),
-  authorization: shape({ offlineFixtureExecution: flag, realDelivery: disabled, realExecution: disabled,
+  authorization: shape({ offlineFixtureExecution: flag, realDelivery: flag, realExecution: flag,
     registeredRepositoryModification: disabled, repositoryScriptExecution: v => v === undefined || disabled(v) }),
 });
 const node = shape({ nodeId: id, nodeType: text, round: count, status: text });
@@ -146,14 +154,14 @@ const progress = shape({ totalNodes: count, completedNodes: count, currentNode: 
 const diagnostic = nullable(shape({ code: text, message: text }));
 const summary = shape({
   taskId: id, title: text, status: text, updatedAt: text, stateVersion: count, projectName: nullable(text),
-  executionMode: nullable(mode), bindingIntegrity: text, progress, recovery: shape({ inFlight: flag }),
+  executionMode: nullable(persistedMode), bindingIntegrity: text, progress, recovery: shape({ inFlight: flag }),
   result: shape({ fixtureDeliveryEligible: disabled, realDeliveryAuthorized: disabled,
     verification: v => v === "unchecked" || v === "invalid", diagnostic }),
 });
 const task = fieldsOf<Task.TaskView>({
   failureCode: nullable(text), statusReason: nullable(text),
   taskId: id, title: text, stateVersion: count, currentRequirementVersion: count, status: text, updatedAt: text,
-  createdAt: text, executionMode: mode, bindingIntegrity: v => v === "valid" || v === "missing" || v === "invalid",
+  createdAt: text, executionMode: persistedMode, bindingIntegrity: v => v === "valid" || v === "missing" || v === "invalid",
   binding: nullable(frozenBinding),
   configuration: fieldsOf<Task.TaskView["configuration"]>({ valid: flag, snapshotId: nullable(id),
     resolution: nullable(resolution), independencePolicy: nonempty, diagnostic: nullable(record) }),
@@ -168,8 +176,8 @@ const task = fieldsOf<Task.TaskView>({
     costSources: optional(strings), monetary: optional(monetarySummary),
     byRole: optional(array(roleBreakdown)), entries: optional(array(attemptLedgerDetail)),
   })),
-  result: fieldsOf<Task.TaskView["result"]>({ available: flag, integrityValid: flag, simulated: v => v === true,
-    reportEvidenceId: nullable(text), reportPath: nullable(text), fixtureStatus: nullable(text), fixtureDeliveryEligible: flag, realDeliveryAuthorized: disabled, diagnostic }),
+  result: fieldsOf<Task.TaskView["result"]>({ available: flag, integrityValid: flag, simulated: flag,
+    reportEvidenceId: nullable(text), reportPath: nullable(text), fixtureStatus: nullable(text), fixtureDeliveryEligible: flag, realDeliveryAuthorized: flag, diagnostic }),
   evidence: shape({ total: count, valid: count, invalid: count, diagnostics: objects }),
   pendingDecisionCount: count, controls: shape({ canDecide: flag, canCancel: flag, canResume: flag }),
   recovery: shape({ inFlight: flag, blockers: strings, failureCodes: strings, nextReadyNodeIds: strings, unsealedAttemptIds: strings }),
@@ -178,7 +186,7 @@ const deliverySummary = fieldsOf<ReviewDeliverySummary>({
   currentCandidateId: nullable(id), currentCandidateRound: nullable(count), currentCandidateDigest: nullable(text),
   baselineRef: text, additions: count, deletions: count, changedFiles: strings, remainingRisks: strings,
   unmetConditions: strings, unverifiedItems: strings, authorizationBasis: text, targetBranch: nullable(text),
-  reworkReason: nullable(text), fixtureDeliveryEligible: flag, realDeliveryAuthorized: disabled,
+  reworkReason: nullable(text), fixtureDeliveryEligible: flag, realDeliveryAuthorized: flag,
   verificationSummary: fieldsOf<ReviewDeliverySummary["verificationSummary"]>({
     status: text, executed: flag, passed: nullable(flag), planVersion: nullable(text), totalCases: count,
     passedCases: count, failedCases: count, cleanReplayVerified: nullable(flag), hardChecksStatus: text,
@@ -610,6 +618,7 @@ const review = fieldsOf<TaskReviewBundle>({
 // Check only consistency of the server's decision. Never infer authorization from a passing test.
 function consistentDelivery(bundle: TaskReviewBundle): boolean {
   const { task, deliverySummary: summary, header, candidates, evidenceIntegrity } = bundle;
+  if (task.executionMode !== "supervised_delivery" && summary.realDeliveryAuthorized !== false) return false;
   if (summary.fixtureDeliveryEligible !== task.result.fixtureDeliveryEligible) return false;
   if (!summary.fixtureDeliveryEligible) return true;
   const finals = candidates.filter(item => item.isCurrentFinal);
@@ -667,12 +676,18 @@ function matchesTask(value: unknown, taskId?: string): boolean {
   const result = value["result"];
   const config = value["configuration"];
   if (!record(result) || !record(config)) return false;
+  const isSupervised = value["executionMode"] === "supervised_delivery";
+  if (!isSupervised && (result["simulated"] !== true || result["realDeliveryAuthorized"] !== false)) return false;
   if (result["fixtureDeliveryEligible"] && (value["status"] !== "ready_for_delivery" ||
       !result["available"] || !result["integrityValid"] || result["fixtureStatus"] !== "passed" ||
       value["bindingIntegrity"] !== "valid" || !config["valid"] || !config["resolution"])) return false;
   const bound = value["binding"];
   if (value["bindingIntegrity"] !== "valid") return bound === null && !config["valid"];
   if (!record(bound) || bound["taskId"] !== value["taskId"] || bound["executionMode"] !== value["executionMode"]) return false;
+  if (!isSupervised) {
+    const auth = bound["authorization"];
+    if (!record(auth) || auth["realDelivery"] !== false || auth["realExecution"] !== false) return false;
+  }
   if (!config["valid"]) return config["resolution"] === null;
   const frozen = bound["configuration"];
   const resolved = config["resolution"];
@@ -680,6 +695,67 @@ function matchesTask(value: unknown, taskId?: string): boolean {
     frozen["previewDigest"] === resolved["previewDigest"] && frozen["independencePolicy"] === config["independencePolicy"] &&
     frozen["independencePolicy"] === resolved["independencePolicy"];
 }
+
+const deliveryStatus: Check = v =>
+  v === "intent" || v === "committed" || v === "pushing" || v === "pushed" || v === "failed" || v === "needs_inspection";
+const deliveryPolicyMode: Check = v => v === "disabled" || v === "local_bare_test_remote" || v === "authorized_remote";
+const deliveryRemoteKind: Check = v => v === "none" || v === "local_bare" || v === "local_non_bare" || v === "network" || v === "unknown";
+const deliveryRemoteBranchState: Check = v => v === "absent" || v === "exists" || v === "unknown" || v === "not_checked";
+const deliveryBlocker = shape({ code: text, message: text });
+const deliveryRecord = fieldsOf<DeliveryRecordView>({
+  deliveryId: id, taskId: id, projectId: text, requirementVersion: count, candidateId: id,
+  candidateDigest: text, candidateTreeSha: text, baselineSha: text, remoteName: text, remoteUrlDisplay: text,
+  remoteFingerprint: text, targetBranch: text, targetRef: text, commitMessage: text, commitMessageSha256: digest,
+  commitSha: nullable(text), bundleRelPath: nullable(text), status: deliveryStatus, remoteHeadSha: nullable(text),
+  remoteCheckAt: nullable(text), failureCode: nullable(text), failureMessage: nullable(text),
+  canRetrySameCommit: flag, createdAt: text, updatedAt: text, pushedAt: nullable(text),
+});
+const deliveryPreview = fieldsOf<DeliveryPreviewView>({
+  schemaVersion: v => v === "v05a.delivery-preview.1", taskId: id, taskStatus: text,
+  executionMode: persistedMode, policyMode: deliveryPolicyMode, realDeliveryAuthorized: flag,
+  canDeliver: flag, sideEffectsPerformed: disabled, blockers: array(deliveryBlocker),
+  repository: shape({
+    projectId: nullable(text), projectName: nullable(text), rootPath: nullable(text), remoteName: text,
+    remoteUrlDisplay: nullable(text), remoteFingerprint: nullable(text), remoteKind: deliveryRemoteKind,
+    remoteAllowedByPolicy: flag, remoteDiagnostic: nullable(text), currentBranch: nullable(text),
+    currentHeadSha: nullable(text), baselineRef: text, baselineSha: nullable(text), baselineResolved: flag,
+    workingTreeDirty: nullable(flag), userRepoUntouchedNote: text,
+  }),
+  candidate: shape({
+    requirementVersion: count, requirementDigest: nullable(text), candidateId: nullable(id),
+    candidateRound: nullable(count), candidateDigest: nullable(text), candidateTreeSha: nullable(text),
+    candidateTreeVerified: flag, candidateTreeError: nullable(text), authorizationPassed: flag,
+    authorizationFailureCode: nullable(text), authorizationReason: text, evidenceFingerprint: nullable(text),
+    matchedEvidenceIds: strings, verificationPlanVersion: nullable(text),
+  }),
+  diffSummary: shape({ changedFiles: strings, additions: count, deletions: count }),
+  verificationSummary: shape({
+    status: text, passed: nullable(flag), totalCases: count, passedCases: count, failedCases: count,
+    hardChecksStatus: text, hardChecksPassed: count, hardChecksTotal: count,
+  }),
+  reviewSummary: shape({ status: text, verdict: nullable(text), independencePolicy: text, independencePassed: nullable(flag) }),
+  remainingRisks: strings, unverifiedItems: strings,
+  target: shape({
+    defaultBranch: text, targetBranch: text, targetRef: text, branchValid: flag,
+    branchValidationError: nullable(text), remoteBranchState: deliveryRemoteBranchState,
+    remoteBranchSha: nullable(text), remoteBranchDiagnostic: nullable(text),
+  }),
+  commit: shape({
+    suggestedMessage: text, commitMessage: text, commitMessageSha256: digest,
+    messageValid: flag, messageValidationError: nullable(text),
+  }),
+  snapshotDigest: digest, activeDelivery: nullable(deliveryRecord),
+  latestDelivery: nullable(deliveryRecord), history: array(deliveryRecord),
+});
+const deliveryExecuteResponse = fieldsOf<DeliveryExecuteResponse>({
+  idempotentReplay: flag, delivery: deliveryRecord, preview: deliveryPreview,
+});
+const deliveryReconcileOutcome: Check = v =>
+  v === "no_delivery" || v === "already_pushed" || v === "reconciled_pushed" ||
+  v === "remote_absent_retryable" || v === "remote_conflict" || v === "remote_unreachable";
+const deliveryReconcileResponse = fieldsOf<DeliveryReconcileResponse>({
+  outcome: deliveryReconcileOutcome, reason: text, delivery: nullable(deliveryRecord), preview: deliveryPreview,
+});
 
 function validTasks(parts: string[], url: URL, method: string, body: Record<string, unknown>): boolean {
   const [, , , taskId, section, ref, subSection, subAction] = parts;
@@ -692,6 +768,20 @@ function validTasks(parts: string[], url: URL, method: string, body: Record<stri
     return array(summary)(body["tasks"]) && nullable(text)(body["nextCursor"]);
   }
   if (taskId === "preview") return preview(body["preview"]);
+  if (section === "delivery") {
+    if ((!ref && method === "GET") || (ref === "preview" && method === "POST")) {
+      const d = body["delivery"];
+      return record(d) && d["taskId"] === taskId && deliveryPreview(d) &&
+        (d["executionMode"] === "supervised_delivery" || (d["realDeliveryAuthorized"] === false && d["canDeliver"] === false));
+    }
+    if ((ref === "execute" || ref === "retry-push") && method === "POST") {
+      return deliveryExecuteResponse(body) && record(body["delivery"]) && body["delivery"]["taskId"] === taskId;
+    }
+    if (ref === "reconcile" && method === "POST") {
+      return deliveryReconcileResponse(body) && record(body["preview"]) && body["preview"]["taskId"] === taskId;
+    }
+    return false;
+  }
   if (section === "review") {
     const bundle = body["review"];
     return isReview(bundle, taskId) && consistentDelivery(bundle);
