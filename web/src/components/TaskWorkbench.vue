@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { dateText } from "../display/format";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ApiRequestError, apiRequest } from "../workbenchApi";
 import type { ConfigurationBundle } from "../configurationTypes";
-import type { TaskListItem, TaskListPage, TaskView, WorkbenchCapabilitiesView } from "../taskTypes";
+import type { TaskListItem, TaskListPage, TaskView, WorkbenchCapabilitiesView } from "../../../shared/contracts/task";
 import { loadPendingSubmissions, removePendingSubmission } from "../taskSubmissions";
 import TaskCreatePanel from "./TaskCreatePanel.vue";
 import TaskDetailPanel from "./TaskDetailPanel.vue";
@@ -361,7 +362,6 @@ function nodeText(task: TaskListItem): string {
   const node = task.progress.currentNode;
   return node === null ? "等待派发" : `${node.nodeType} · 第 ${String(node.round)} 轮 · ${node.status}`;
 }
-function dateText(iso: string): string { return new Date(iso).toLocaleString("zh-CN", { hour12: false }); }
 </script>
 
 <template>

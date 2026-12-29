@@ -15,16 +15,16 @@ import type {
   DeliveryRemoteBranchState,
   DeliveryRetryPushRequest,
 } from "../../shared/contracts/delivery.js";
-import type { TaskReviewBundle as WorkbenchTaskReviewBundle } from "../workbenchReviewService.js";
-import { resolveTaskPathPolicy } from "../pathPolicy.js";
+import type { TaskReviewBundle as WorkbenchTaskReviewBundle } from "../workbench/reviewService.js";
+import { resolveTaskPathPolicy } from "../workspace/pathPolicy.js";
 import {
   parseProjectProfileBinding,
   validateProfileVerificationEvidenceContent,
-} from "../projectProfileVerifier.js";
-import { resolveEvidencePath } from "../redaction.js";
-import type { SqliteStateStore } from "../stateStore.js";
-import type { CandidateRecord, TaskRecord } from "../stateTypes.js";
-import { V02COrchestrator } from "../v02cOrchestrator.js";
+} from "../verification/projectProfileVerifier.js";
+import { resolveEvidencePath } from "../security/redaction.js";
+import type { SqliteStateStore } from "../storage/stateStore.js";
+import type { CandidateRecord, TaskRecord } from "../storage/stateTypes.js";
+import { V02COrchestrator } from "../orchestration/fourRole/orchestrator.js";
 import {
   assertDeliveryLeaseHeld,
   computeApprovalKey,

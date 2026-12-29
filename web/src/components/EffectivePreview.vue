@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateText } from "../display/format";
 import { computed, reactive, ref, watch } from "vue";
 import { ApiRequestError, apiRequest } from "../workbenchApi";
 import { ROLE_LABELS, ROLE_ORDER, type AgentRole, type ConfigurationSnapshot, type ConnectionView, type IndependencePolicy, type ProjectRoleBinding, type RoleConfig, type RoleConfigPatch, type RolePolicyView, type RoleResolution, type RoleTemplate, type SnapshotIntegrityIssue, type SnapshotSummary, type ToolKind } from "../configurationTypes";
@@ -172,7 +173,6 @@ function roleSourceSummary(role: AgentRole): string {
   if (item === undefined) return "";
   return `工具:${sourceText(item.sources.toolKind)} · 连接:${sourceText(item.sources.connectionId)} · 模型:${sourceText(item.sources.requestedModel)} · 超时:${sourceText(item.sources.timeoutMs)}`;
 }
-function dateText(iso: string): string { return new Date(iso).toLocaleString("zh-CN", { hour12: false }); }
 function independenceBadgeText(value: RoleResolution): string {
   if (value.independence.configurationPrecheck.sessionHomeConflict) return "配置预检冲突";
   if (!value.independence.executionFacts.observed) return "真实会话未核验";

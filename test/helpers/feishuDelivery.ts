@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import type { FeishuProjectBindingView } from "../../shared/contracts/feishuNotification.js";
-import { DecisionNotificationSenderWorker, FeishuNotificationAdapter, type FeishuRealDeliveryAuthorization } from "../../src/notifications/index.js";
-import type { SqliteStateStore } from "../../src/stateStore.js";
+import {
+  DecisionNotificationSenderWorker, FeishuNotificationAdapter, type FeishuRealDeliveryAuthorization,
+} from "../../src/notifications/index.js";
+import type { SqliteStateStore } from "../../src/storage/stateStore.js";
 
 export function offlineDeliveryPolicy(binding: FeishuProjectBindingView) {
   const authorization: FeishuRealDeliveryAuthorization = {

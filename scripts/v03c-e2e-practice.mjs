@@ -85,13 +85,13 @@ async function main() {
   git(sourceRepo, "rev-parse", "--verify", `${baselineSha}^{commit}`);
 
   const [{ ProjectService, WorkbenchStore, startWorkbenchServer }, { RoleConfigService }, { RoleConfigStore }, { SqliteStateStore }, { WorkbenchTaskService, V03C_EXECUTION_MODE }, { WorkbenchReviewService }, { resolveEvidencePath }] = await Promise.all([
-    requireDistModule("dist/src/workbench.js"),
-    requireDistModule("dist/src/roleConfigService.js"),
-    requireDistModule("dist/src/roleConfigStore.js"),
-    requireDistModule("dist/src/stateStore.js"),
-    requireDistModule("dist/src/workbenchTaskService.js"),
-    requireDistModule("dist/src/workbenchReviewService.js"),
-    requireDistModule("dist/src/redaction.js"),
+    requireDistModule("dist/src/workbench/server.js"),
+    requireDistModule("dist/src/config/roleConfigService.js"),
+    requireDistModule("dist/src/config/roleConfigStore.js"),
+    requireDistModule("dist/src/storage/stateStore.js"),
+    requireDistModule("dist/src/workbench/taskService.js"),
+    requireDistModule("dist/src/workbench/reviewService.js"),
+    requireDistModule("dist/src/security/redaction.js"),
   ]);
 
   const tmpRoot = await mkdtemp(path.join(os.tmpdir(), "soloforge-v03c-e2e-"));

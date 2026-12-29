@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { getDisposableFixturePreview } from "../fixture.js";
-import { SqliteStateStore } from "../stateStore.js";
-import type { ExecutionAttemptRecord, TaskRecord, WorkspaceLeaseRecord } from "../stateTypes.js";
+import { getDisposableFixturePreview } from "../scenarios/fixture.js";
+import { SqliteStateStore } from "../storage/stateStore.js";
+import type { ExecutionAttemptRecord, TaskRecord, WorkspaceLeaseRecord } from "../storage/stateTypes.js";
 import { isRecord, type NumberedAcceptanceCriterion } from "../types.js";
 
 export const DEFAULT_VERIFICATION_PLAN_VERSION = "v01-fixture-assertions-v1";
@@ -109,8 +109,8 @@ export function computeBaselineFixtureDigest(): string {
   return `fixture-sha256:${createHash("sha256").update(JSON.stringify(normalized), "utf8").digest("hex").slice(0, 16)}`;
 }
 
-export function makeId(prefix: string): string {
-  const now = new Date();
+export function makeId(prefix: string, nowMs: number = Date.now()): string {
+  const now = new Date(nowMs);
   const pad = (n: number): string => String(n).padStart(2, "0");
   const stamp = [
     now.getUTCFullYear(),

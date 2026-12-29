@@ -1,7 +1,7 @@
 import { invalidateDecisionNotificationsForTask } from "../notifications/index.js";
-import { isPidAlive } from "../processExecutor.js";
-import { SqliteStateStore } from "../stateStore.js";
-import { canTransitionCandidate, canTransitionNode, canTransitionTask } from "../stateTypes.js";
+import { isPidAlive } from "../adapters/processExecutor.js";
+import { SqliteStateStore } from "../storage/stateStore.js";
+import { canTransitionCandidate, canTransitionNode, canTransitionTask } from "../storage/stateTypes.js";
 import { hasUnconfirmedExit } from "./taskPrimitives.js";
 import type { CancelTaskResult } from "./taskContracts.js";
 

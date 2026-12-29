@@ -8,11 +8,11 @@ import type {
   DeliveryCredentialStatusView,
   DeliveryHostAuthorizationView,
 } from "../../shared/contracts/delivery.js";
-import type { AdapterInternalHooks } from "../adapter.js";
-import type { ProjectProfileOfflineRoleProvider } from "../projectProfileVerifier.js";
-import { redactText } from "../redaction.js";
+import type { AdapterInternalHooks } from "../adapters/adapter.js";
+import type { ProjectProfileOfflineRoleProvider } from "../verification/projectProfileVerifier.js";
+import { redactText } from "../security/redaction.js";
 import { isRecord, type AgentRole } from "../types.js";
-import { parseIsolatedTaskConstraints } from "../pathPolicy.js";
+import { parseIsolatedTaskConstraints } from "../workspace/pathPolicy.js";
 
 export const V05D_SUPERVISED_HOST_AUTH_SCHEMA = "v05d-supervised-host-auth.1" as const;
 
@@ -71,7 +71,7 @@ export interface DeliveryCredentialRef {
 export type SupervisedDeliveryExecutionConfig =
   | {
       readonly kind: "real_cli";
-      readonly external?: import("../v02Roles.js").ExternalOptions;
+      readonly external?: import("../roles/executor.js").ExternalOptions;
       readonly envSources?: Partial<Record<AgentRole, NodeJS.ProcessEnv>>;
       readonly commandTimeoutMs?: number;
       readonly casesTimeoutMs?: number;
@@ -79,7 +79,7 @@ export type SupervisedDeliveryExecutionConfig =
     }
   | {
       readonly kind: "fake_cli";
-      readonly external?: import("../v02Roles.js").ExternalOptions;
+      readonly external?: import("../roles/executor.js").ExternalOptions;
       readonly testHooks?: Readonly<Record<AgentRole, AdapterInternalHooks>>;
       readonly envSources?: Partial<Record<AgentRole, NodeJS.ProcessEnv>>;
       readonly roleProvider?: ProjectProfileOfflineRoleProvider;

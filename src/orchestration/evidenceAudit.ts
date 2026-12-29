@@ -1,27 +1,20 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot } from "../adapterCommon.js";
-import { isShortModelAlias } from "../executionConfig.js";
-import { redactText, resolveEvidencePath } from "../redaction.js";
-import { SqliteStateStore } from "../stateStore.js";
+import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot } from "../adapters/adapterCommon.js";
+import { isShortModelAlias } from "../config/executionConfig.js";
+import { redactText, resolveEvidencePath } from "../security/redaction.js";
+import { SqliteStateStore } from "../storage/stateStore.js";
 import type {
-  CandidateRecord,
-  EvidenceIntegrityCheck,
-  EvidenceRecord,
-  ExecutionAttemptRecord,
-  ExecutionNodeRecord,
-  TaskRecord,
-} from "../stateTypes.js";
+  CandidateRecord, EvidenceIntegrityCheck, EvidenceRecord, ExecutionAttemptRecord,
+  ExecutionNodeRecord, TaskRecord,
+} from "../storage/stateTypes.js";
 import { isIndependencePolicy, isRecord, isSafeRelativePosixPath, type IndependencePolicy } from "../types.js";
 import {
-  validateV02BDesignReportContent,
-  validateV02BDeveloperReportContent,
-  validateV02BReviewReportContent,
-  validateV02BSealedTestPlanContent,
-  validateV02BVerificationReportContent,
-  type V02BIndependenceFacts,
-} from "../v02bContracts.js";
-import type { V02BMinimalFailureHandoff, V02BSealedTestPlan } from "../v02bVerifier.js";
+  validateV02BDesignReportContent, validateV02BDeveloperReportContent,
+  validateV02BReviewReportContent, validateV02BSealedTestPlanContent,
+  validateV02BVerificationReportContent, type V02BIndependenceFacts,
+} from "./sealedPlan/contracts.js";
+import type { V02BMinimalFailureHandoff, V02BSealedTestPlan } from "../verification/planVerifier.js";
 import { computeFileSha256Sync } from "./taskPrimitives.js";
 import { readEvidenceJsonRecordSync } from "./reportValidation.js";
 

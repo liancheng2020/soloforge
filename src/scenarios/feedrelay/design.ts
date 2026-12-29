@@ -1,12 +1,12 @@
-import { applyConstraintsToPathPolicy } from "../../pathPolicy.js";
-import type { RequirementVersionRecord } from "../../stateTypes.js";
+import { applyConstraintsToPathPolicy } from "../../workspace/pathPolicy.js";
+import type { RequirementVersionRecord } from "../../storage/stateTypes.js";
 import type { NumberedAcceptanceCriterion } from "../../types.js";
-import type { V02CDecisionOption, V02CDecisionRecord } from "../../v02cTypes.js";
+import type { V02CDecisionOption, V02CDecisionRecord } from "../../orchestration/fourRole/types.js";
 import {
   createIsolatedBaselineWorkspace,
   cleanupIsolatedWorkspace,
   type V03CIsolatedProjectConfig,
-} from "../../isolatedWorkspace.js";
+} from "../../workspace/isolatedWorkspace.js";
 import { resolveIsolatedPersistenceMode, type IsolatedPersistenceMode } from "./intent.js";
 import { discoverDeliveryFilterEntry } from "./discovery.js";
 

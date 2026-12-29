@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { shortSha } from "../display/format";
 import { V02C_LIMIT_DEFAULTS as limits } from "../../../shared/contracts/budget";
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { ApiRequestError, apiRequest } from "../workbenchApi";
@@ -12,7 +13,7 @@ import {
   type RoleConfigPatch,
   type RoleResolution,
 } from "../configurationTypes";
-import type { TaskExecutionMode, TaskOverrideDraft, TaskPreview, TaskView, WorkbenchCapabilitiesView } from "../taskTypes";
+import type { TaskExecutionMode, TaskOverrideDraft, TaskPreview, TaskView, WorkbenchCapabilitiesView } from "../../../shared/contracts/task";
 import {
   loadPendingSubmissions,
   removePendingSubmission,
@@ -156,7 +157,6 @@ function sourceSummary(resolution: RoleResolution, role: AgentRole): string {
 function minutes(ms: number): string {
   return `${String(ms / 60_000)} 分钟`;
 }
-function shortSha(sha: string): string { return sha.slice(0, 10); }
 function newIdempotencyKey(): string {
   return `ui-${crypto.randomUUID()}`;
 }

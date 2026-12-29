@@ -2,35 +2,23 @@ import { createHash } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { decisionOptionDisplayLabel } from "../../shared/contracts/review.js";
 import type { FeishuTransportMode } from "../../shared/contracts/feishuNotification.js";
-import { redactText } from "../redaction.js";
+import { redactText } from "../security/redaction.js";
 import { isRecord } from "../types.js";
 import {
-  assertValidFeishuTransportMode,
-  FeishuConfigError,
-  matchesFeishuRealDeliveryAuthorization,
-  resolveFeishuCredentials,
-  validateFeishuRealDeliveryAuthorization,
-  validateFeishuRecipient,
-  validateFeishuTargetChatId,
-  type FeishuBindingConsistencyResult,
-  type FeishuNotificationTargetBindingSnapshot,
-  type FeishuRealDeliveryAuthorization,
+  assertValidFeishuTransportMode, FeishuConfigError, matchesFeishuRealDeliveryAuthorization,
+  resolveFeishuCredentials, validateFeishuRealDeliveryAuthorization, validateFeishuRecipient,
+  validateFeishuTargetChatId, type FeishuBindingConsistencyResult,
+  type FeishuNotificationTargetBindingSnapshot, type FeishuRealDeliveryAuthorization,
   type ValidatedFeishuRealDeliveryAuthorization,
 } from "./feishuConfig.js";
 import {
-  DECISION_NOTIFICATION_ACTION_HINT,
-  isSafeNotificationMetadataToken,
-  SAFE_EXTERNAL_MESSAGE_ID_PATTERN,
-  SAFE_WORKER_ID_PATTERN,
-  sanitizeNotificationErrorSummary,
+  DECISION_NOTIFICATION_ACTION_HINT, isSafeNotificationMetadataToken,
+  SAFE_EXTERNAL_MESSAGE_ID_PATTERN, SAFE_WORKER_ID_PATTERN, sanitizeNotificationErrorSummary,
   sanitizeNotificationText,
 } from "./sanitizer.js";
 import type {
-  DecisionNotificationAdapter,
-  DecisionNotificationChannel,
-  DecisionNotificationDeliveryContext,
-  DecisionNotificationDeliveryRequest,
-  DecisionNotificationDeliveryResult,
+  DecisionNotificationAdapter, DecisionNotificationChannel, DecisionNotificationDeliveryContext,
+  DecisionNotificationDeliveryRequest, DecisionNotificationDeliveryResult,
   NotificationDeliverySource,
 } from "./types.js";
 

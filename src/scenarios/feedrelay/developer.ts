@@ -1,15 +1,15 @@
 import path from "node:path";
-import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../pathPolicy.js";
-import { computeCandidateDigest } from "../../reviewRunner.js";
-import type { RequirementVersionRecord } from "../../stateTypes.js";
-import type { V02BMinimalFailureHandoff } from "../../v02bVerifier.js";
-import type { V02CDecisionRecord } from "../../v02cTypes.js";
+import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../workspace/pathPolicy.js";
+import { computeCandidateDigest } from "../../roles/reviewRunner.js";
+import type { RequirementVersionRecord } from "../../storage/stateTypes.js";
+import type { V02BMinimalFailureHandoff } from "../../verification/planVerifier.js";
+import type { V02CDecisionRecord } from "../../orchestration/fourRole/types.js";
 import {
   applyDeliveredPatchToCleanWorkspace,
   captureWorkspaceSnapshot,
   computeWorkspaceDiff,
   computeWorkspaceSnapshotDigest,
-} from "../../workspaceDiff.js";
+} from "../../workspace/workspaceDiff.js";
 import {
   sha256,
   createIsolatedBaselineWorkspace,
@@ -17,7 +17,7 @@ import {
   safeWriteIsolatedFile,
   ISOLATED_WORKSPACE_IGNORE_DIRS,
   type V03CIsolatedProjectConfig,
-} from "../../isolatedWorkspace.js";
+} from "../../workspace/isolatedWorkspace.js";
 import { resolveIsolatedPersistenceMode } from "./intent.js";
 import { discoverDeliveryFilterEntry } from "./discovery.js";
 import {

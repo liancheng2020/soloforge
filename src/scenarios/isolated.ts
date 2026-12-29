@@ -1,4 +1,6 @@
-import { readRegisteredProjectFromDb, verifyIsolatedSourceRepository, type V03CIsolatedProjectConfig } from "../isolatedWorkspace.js";
+import {
+  readRegisteredProjectFromDb, verifyIsolatedSourceRepository, type V03CIsolatedProjectConfig,
+} from "../workspace/isolatedWorkspace.js";
 import { buildIsolatedStageDecisionOptions, runIsolatedPracticeDesign } from "./feedrelay/design.js";
 import { resolveIsolatedPersistenceMode } from "./feedrelay/intent.js";
 import { generateIsolatedPracticeTestPlan } from "./feedrelay/testPlan.js";

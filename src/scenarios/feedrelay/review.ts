@@ -1,8 +1,10 @@
-import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../pathPolicy.js";
-import type { CandidateRecord, RequirementVersionRecord } from "../../stateTypes.js";
-import type { V02BVerificationReport } from "../../v02bVerifier.js";
-import type { V02CDecisionRecord, V02CHardCheckResult, V02CResolvedDecisionConclusion } from "../../v02cTypes.js";
-import type { V03CIsolatedProjectConfig } from "../../isolatedWorkspace.js";
+import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../workspace/pathPolicy.js";
+import type { CandidateRecord, RequirementVersionRecord } from "../../storage/stateTypes.js";
+import type { V02BVerificationReport } from "../../verification/planVerifier.js";
+import type {
+  V02CDecisionRecord, V02CHardCheckResult, V02CResolvedDecisionConclusion,
+} from "../../orchestration/fourRole/types.js";
+import type { V03CIsolatedProjectConfig } from "../../workspace/isolatedWorkspace.js";
 import { resolveIsolatedPersistenceMode } from "./intent.js";
 
 export interface IsolatedReviewAuditResult {

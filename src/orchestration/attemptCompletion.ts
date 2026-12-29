@@ -1,14 +1,10 @@
 import { createHash } from "node:crypto";
-import { CURRENT_CANDIDATE_DIGEST_VERSION, computeCandidateDigest } from "../reviewRunner.js";
-import { SqliteStateStore } from "../stateStore.js";
+import { CURRENT_CANDIDATE_DIGEST_VERSION, computeCandidateDigest } from "../roles/reviewRunner.js";
+import { SqliteStateStore } from "../storage/stateStore.js";
 import {
-  canTransitionAttempt,
-  canTransitionNode,
-  canTransitionTask,
-  type CandidateRecord,
-  type EventProcessingResult,
-  type NodeStatus,
-} from "../stateTypes.js";
+  canTransitionAttempt, canTransitionNode, canTransitionTask, type CandidateRecord,
+  type EventProcessingResult, type NodeStatus,
+} from "../storage/stateTypes.js";
 import { computeRequirementDigest, makeId, ownsAttemptLease, validLeaseTime } from "./taskPrimitives.js";
 import type { SubmitCompletionInput, SubmitCompletionResult } from "./taskContracts.js";
 import { TaskEvidenceAudit } from "./evidenceAudit.js";

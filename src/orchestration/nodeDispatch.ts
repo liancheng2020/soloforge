@@ -1,5 +1,5 @@
-import { SqliteStateStore } from "../stateStore.js";
-import type { DependencyType, ExecutionNodeRecord, NodeRole, NodeStatus, NodeType } from "../stateTypes.js";
+import { SqliteStateStore } from "../storage/stateStore.js";
+import type { DependencyType, ExecutionNodeRecord, NodeRole, NodeStatus, NodeType } from "../storage/stateTypes.js";
 import { makeId } from "./taskPrimitives.js";
 
 export function createNodeInternal(

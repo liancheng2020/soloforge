@@ -2,21 +2,21 @@ import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { FeishuNotificationDispatchPolicy } from "../../src/notifications/index.js";
-import { redactUnknown } from "../../src/redaction.js";
-import { RoleConfigService, type ProjectConfigurationContext } from "../../src/roleConfigService.js";
-import { RoleConfigStore, insertSnapshotRecord } from "../../src/roleConfigStore.js";
-import { SqliteStateStore } from "../../src/stateStore.js";
+import { redactUnknown } from "../../src/security/redaction.js";
+import { RoleConfigService, type ProjectConfigurationContext } from "../../src/config/roleConfigService.js";
+import { RoleConfigStore, insertSnapshotRecord } from "../../src/config/roleConfigStore.js";
+import { SqliteStateStore } from "../../src/storage/stateStore.js";
 import type { AgentRole } from "../../src/types.js";
 import {
-  computeDeliveryRecordsBaselineRef,
-  V02B_DEFAULT_RAW_REQUIREMENT,
-  V02B_FROZEN_ACCEPTANCE_CRITERIA,
-} from "../../src/v02bFixture.js";
-import { V02COrchestrator } from "../../src/v02cOrchestrator.js";
-import { buildV02CConfigSnapshot, runV02CFourRoleTask } from "../../src/v02cRunner.js";
-import { V02C_LIMIT_DEFAULTS, type BudgetPolicyConfig, type V02CFaults, type V02CLimits, type V02CScenario } from "../../src/v02cTypes.js";
-import { ProjectService, WorkbenchStore } from "../../src/workbench.js";
-import { V03B1_EXECUTION_MODE, V03B1_TASK_SCHEMA } from "../../src/workbenchTaskService.js";
+  computeDeliveryRecordsBaselineRef, V02B_DEFAULT_RAW_REQUIREMENT, V02B_FROZEN_ACCEPTANCE_CRITERIA,
+} from "../../src/orchestration/sealedPlan/fixture.js";
+import { V02COrchestrator } from "../../src/orchestration/fourRole/orchestrator.js";
+import { buildV02CConfigSnapshot, runV02CFourRoleTask } from "../../src/orchestration/fourRole/runner.js";
+import {
+  V02C_LIMIT_DEFAULTS, type BudgetPolicyConfig, type V02CFaults, type V02CLimits, type V02CScenario,
+} from "../../src/orchestration/fourRole/types.js";
+import { ProjectService, WorkbenchStore } from "../../src/workbench/server.js";
+import { V03B1_EXECUTION_MODE, V03B1_TASK_SCHEMA } from "../../src/workbench/taskService.js";
 import { sha256, canonicalJson } from "./workbenchFixture.js";
 
 export async function seedTaskInDb(requirement: string, params: {

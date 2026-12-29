@@ -1,15 +1,12 @@
 import { createHash } from "node:crypto";
-import { redactText } from "../redaction.js";
-import { isNodeType, type NodeType } from "../stateTypes.js";
+import { redactText } from "../security/redaction.js";
+import { isNodeType, type NodeType } from "../storage/stateTypes.js";
 import { isAgentRole, isRecord, type AgentRole } from "../types.js";
-import type { V02CDecisionRecord } from "../v02cTypes.js";
+import type { V02CDecisionRecord } from "../orchestration/fourRole/types.js";
 import {
-  isDecisionNotificationType,
-  type DecisionNotificationOptionSummary,
-  type DecisionNotificationPayloadV1,
-  type DecisionNotificationRecord,
-  type DecisionNotificationType,
-  type NotificationDeliverySource,
+  isDecisionNotificationType, type DecisionNotificationOptionSummary,
+  type DecisionNotificationPayloadV1, type DecisionNotificationRecord,
+  type DecisionNotificationType, type NotificationDeliverySource,
 } from "./types.js";
 
 const REDACTED = "[REDACTED]";

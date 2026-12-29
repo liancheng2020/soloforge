@@ -1,31 +1,29 @@
-import { parseIsolatedProjectConfig } from "../isolatedWorkspace.js";
-import { isProjectProfileTask, matchesInitialProfileCriteria } from "../projectProfileVerifier.js";
-import { redactText } from "../redaction.js";
-import type { V02CDecisionRecord, V02CTaskPolicy, V02CUsageLedgerEntry } from "../v02cTypes.js";
-import { isPidAlive } from "../processExecutor.js";
+import { parseIsolatedProjectConfig } from "../workspace/isolatedWorkspace.js";
+import { isProjectProfileTask, matchesInitialProfileCriteria } from "../verification/projectProfileVerifier.js";
+import { redactText } from "../security/redaction.js";
+import type { V02CDecisionRecord, V02CTaskPolicy, V02CUsageLedgerEntry } from "./fourRole/types.js";
+import { isPidAlive } from "../adapters/processExecutor.js";
 import {
-  canTransitionNode,
-  canTransitionTask,
-  type EvidenceIntegrityCheck,
-  type EvidenceRecord,
-  type EvidenceType,
-  type ExecutionAttemptRecord,
-  type ExecutionNodeRecord,
-  type OrchestrationEventRecord,
-  type WorkspaceLeaseRecord,
-  type NodeType,
-  type RecoveryInspectionResult,
-  type TaskRecord,
-  type TaskStatus,
-} from "../stateTypes.js";
-import { InvalidUsageRowError } from "../stateStore.js";
-import { readAttemptParticipant } from "../v02Roles.js";
+  canTransitionNode, canTransitionTask, type EvidenceIntegrityCheck, type EvidenceRecord,
+  type EvidenceType, type ExecutionAttemptRecord, type ExecutionNodeRecord,
+  type OrchestrationEventRecord, type WorkspaceLeaseRecord, type NodeType,
+  type RecoveryInspectionResult, type TaskRecord, type TaskStatus,
+} from "../storage/stateTypes.js";
+import { InvalidUsageRowError } from "../storage/stateStore.js";
+import { readAttemptParticipant } from "../roles/executor.js";
 import { AGENT_ROLES, isRecord } from "../types.js";
-import { createEvidenceValidationContext, validateRegisteredEvidence } from "../workbenchEvidenceValidator.js";
-import { lacksUsageExtension, matchesLegacyParticipantApi, matchesParticipantUsage, isV02COfflineFixture, isTrustedVerifiableCostSource, MAX_BUDGET_USD_CEILING, parseStoredRoleLaunchLimits, V02C_LIMIT_CEILINGS } from "../v02cPolicies.js";
-import { computeBufferSha256, computeRequirementDigest, hasUnconfirmedExit, matchesWorkbenchExecutionProfile, ownsWorkspaceLease, validLeaseTime } from "./taskPrimitives.js";
+import { createEvidenceValidationContext, validateRegisteredEvidence } from "../workbench/evidenceValidator.js";
+import {
+  lacksUsageExtension, matchesLegacyParticipantApi, matchesParticipantUsage, isV02COfflineFixture,
+  isTrustedVerifiableCostSource, MAX_BUDGET_USD_CEILING, parseStoredRoleLaunchLimits,
+  V02C_LIMIT_CEILINGS,
+} from "./fourRole/policies.js";
+import {
+  computeBufferSha256, computeRequirementDigest, hasUnconfirmedExit,
+  matchesWorkbenchExecutionProfile, ownsWorkspaceLease, validLeaseTime,
+} from "./taskPrimitives.js";
 import { checkEvidenceDiskIntegrity, readJsonRecordSync } from "./v02cEvidence.js";
-import type { V02COrchestrator } from "../v02cOrchestrator.js";
+import type { V02COrchestrator } from "./fourRole/orchestrator.js";
 
 export const MAX_DECISION_NOTE_LENGTH = 500;
 

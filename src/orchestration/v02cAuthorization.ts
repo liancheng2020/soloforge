@@ -1,29 +1,25 @@
 import { readFileSync } from "node:fs";
-import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot } from "../adapterCommon.js";
-import { isShortModelAlias } from "../executionConfig.js";
-import { resolveEvidencePath } from "../redaction.js";
-import type { CandidateAuthorizationResult, ExecutionAttemptRecord, TaskRecord } from "../stateTypes.js";
+import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot } from "../adapters/adapterCommon.js";
+import { isShortModelAlias } from "../config/executionConfig.js";
+import { resolveEvidencePath } from "../security/redaction.js";
+import type { CandidateAuthorizationResult, ExecutionAttemptRecord, TaskRecord } from "../storage/stateTypes.js";
 import { computeBufferSha256 as sha256, hasUnconfirmedExit } from "./taskPrimitives.js";
 import {
-  deriveV02BIndependenceOutcome,
-  validateV02BDesignReportContent,
-  validateV02BDeveloperReportContent,
-  validateV02BReviewReportContent,
-  validateV02BVerificationReportContent,
-  type V02BIndependenceFacts,
-} from "../v02bContracts.js";
-import { resolveTaskPathPolicy } from "../pathPolicy.js";
+  deriveV02BIndependenceOutcome, validateV02BDesignReportContent,
+  validateV02BDeveloperReportContent, validateV02BReviewReportContent,
+  validateV02BVerificationReportContent, type V02BIndependenceFacts,
+} from "./sealedPlan/contracts.js";
+import { resolveTaskPathPolicy } from "../workspace/pathPolicy.js";
 import {
-  matchesInitialProfileCriteria,
-  parseProjectProfileBinding,
+  matchesInitialProfileCriteria, parseProjectProfileBinding,
   validateProfileVerificationEvidenceContent,
-} from "../projectProfileVerifier.js";
-import type { V02BMinimalFailureHandoff } from "../v02bVerifier.js";
-import { inspectV02CHardChecks, sortEvidenceByExecutionOrder } from "../v02cPolicies.js";
+} from "../verification/projectProfileVerifier.js";
+import type { V02BMinimalFailureHandoff } from "../verification/planVerifier.js";
+import { inspectV02CHardChecks, sortEvidenceByExecutionOrder } from "./fourRole/policies.js";
 import { isIndependencePolicy, isRecord, type IndependencePolicy } from "../types.js";
 import { auditUsageHistory } from "./v02cRecovery.js";
 import { readJsonRecordSync, evidenceDiskOk } from "./v02cEvidence.js";
-import type { V02COrchestrator } from "../v02cOrchestrator.js";
+import type { V02COrchestrator } from "./fourRole/orchestrator.js";
 import { isSupportedFrozenIntent } from "../scenarios/isolatedIntent.js";
 
 export function persistedIndependenceFacts(

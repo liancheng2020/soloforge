@@ -1,34 +1,20 @@
 import type { SQLInputValue } from "node:sqlite";
-import type { SqliteStateStore } from "../stateStore.js";
+import type { SqliteStateStore } from "../storage/stateStore.js";
 import {
-  makeStoreSanitizeOptions,
-  matchesNotificationAttempt,
-  parseNotificationRowChecked,
-  prepareLossless,
-  readTrustedNowMs,
-  SELECT_NOTIFICATION,
-  selectRawById,
-  type SqlRow,
+  makeStoreSanitizeOptions, matchesNotificationAttempt, parseNotificationRowChecked,
+  prepareLossless, readTrustedNowMs, SELECT_NOTIFICATION, selectRawById, type SqlRow,
 } from "./decisionOutbox.js";
 import { hasDecisionNotificationsTable } from "./outboxSchema.js";
 import {
-  isCanonicalTimestamp,
-  isSafeNotificationMetadataToken,
-  notificationIdempotencyKey,
-  SAFE_ERROR_CODE_PATTERN,
-  SAFE_IDEMPOTENCY_KEY_PATTERN,
-  sanitizeNotificationErrorSummary,
+  isCanonicalTimestamp, isSafeNotificationMetadataToken, notificationIdempotencyKey,
+  SAFE_ERROR_CODE_PATTERN, SAFE_IDEMPOTENCY_KEY_PATTERN, sanitizeNotificationErrorSummary,
   sanitizeNotificationText,
 } from "./sanitizer.js";
 import {
-  isDecisionNotificationChannel,
-  type ActiveSendingNotificationEntry,
-  type DecisionNotificationChannel,
-  type DecisionNotificationRecord,
-  type IsolatedSendingNotificationDiagnostic,
-  type NotificationRecoveryIsolationCode,
-  type RecoverDecisionNotificationsInput,
-  type RecoverDecisionNotificationsResult,
+  isDecisionNotificationChannel, type ActiveSendingNotificationEntry,
+  type DecisionNotificationChannel, type DecisionNotificationRecord,
+  type IsolatedSendingNotificationDiagnostic, type NotificationRecoveryIsolationCode,
+  type RecoverDecisionNotificationsInput, type RecoverDecisionNotificationsResult,
   type RecoveredDecisionNotificationEntry,
 } from "./types.js";
 

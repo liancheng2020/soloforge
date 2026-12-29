@@ -1,10 +1,10 @@
 import { GitDeliverer, GitDeliveryError } from "../src/delivery/index.js";
-import { RoleConfigService, type ProjectConfigurationContext } from "../src/roleConfigService.js";
-import { RoleConfigStore } from "../src/roleConfigStore.js";
-import { SqliteStateStore } from "../src/stateStore.js";
-import { ProjectService, WorkbenchStore } from "../src/workbench.js";
-import { WorkbenchReviewService } from "../src/workbenchReviewService.js";
-import { WorkbenchTaskService } from "../src/workbenchTaskService.js";
+import { RoleConfigService, type ProjectConfigurationContext } from "../src/config/roleConfigService.js";
+import { RoleConfigStore } from "../src/config/roleConfigStore.js";
+import { SqliteStateStore } from "../src/storage/stateStore.js";
+import { ProjectService, WorkbenchStore } from "../src/workbench/server.js";
+import { WorkbenchReviewService } from "../src/workbench/reviewService.js";
+import { WorkbenchTaskService } from "../src/workbench/taskService.js";
 import type { DeliveryExecuteRequest, DeliveryRetryPushRequest } from "../shared/contracts/delivery.js";
 
 interface ExecuteWorkerPayload {

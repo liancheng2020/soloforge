@@ -65,3 +65,35 @@ export function connectionFactory(prefix: string, gatewayName: string) {
     };
   };
 }
+
+export function listBareRemoteBranches(bareDir: string): ReadonlyMap<string, string> {
+  const out = git(bareDir, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads");
+  const map = new Map<string, string>();
+  for (const line of out.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [ref, sha] = trimmed.split(/\s+/, 2);
+    if (ref && sha) map.set(ref, sha);
+  }
+  return map;
+}
+
+export interface RepoSnapshotState {
+  readonly branch: string;
+  readonly headSha: string;
+  readonly statusPorcelain: string;
+  readonly stagedDiff: string;
+  readonly unstagedDiff: string;
+  readonly refs: string;
+}
+
+export function captureRepoState(repoDir: string): RepoSnapshotState {
+  return {
+    branch: git(repoDir, "rev-parse", "--abbrev-ref", "HEAD"),
+    headSha: git(repoDir, "rev-parse", "HEAD"),
+    statusPorcelain: git(repoDir, "status", "--porcelain=v1"),
+    stagedDiff: git(repoDir, "diff", "--cached"),
+    unstagedDiff: git(repoDir, "diff"),
+    refs: git(repoDir, "for-each-ref", "--format=%(refname) %(objectname)"),
+  };
+}

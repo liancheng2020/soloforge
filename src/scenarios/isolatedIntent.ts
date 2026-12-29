@@ -1,5 +1,5 @@
-import type { RequirementVersionRecord } from "../stateTypes.js";
-import type { V02CDecisionRecord } from "../v02cTypes.js";
+import type { RequirementVersionRecord } from "../storage/stateTypes.js";
+import type { V02CDecisionRecord } from "../orchestration/fourRole/types.js";
 import { resolveIsolatedPersistenceMode } from "./feedrelay/intent.js";
 
 // Recheck previously persisted authorizations without loading the browser/runtime adapter.

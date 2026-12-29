@@ -6,10 +6,10 @@ import {
   listDecisionNotifications,
   updateDecisionNotificationStatus,
 } from "../src/notifications/index.js";
-import { SqliteStateStore } from "../src/stateStore.js";
-import { V02COrchestrator } from "../src/v02cOrchestrator.js";
-import { createManualV02CClock, runV02CFourRoleTask } from "../src/v02cRunner.js";
-import type { V02CDecisionRequestInput } from "../src/v02cTypes.js";
+import { SqliteStateStore } from "../src/storage/stateStore.js";
+import { V02COrchestrator } from "../src/orchestration/fourRole/orchestrator.js";
+import { createManualV02CClock, runV02CFourRoleTask } from "../src/orchestration/fourRole/runner.js";
+import type { V02CDecisionRequestInput } from "../src/orchestration/fourRole/types.js";
 
 async function waitUntil(targetEpochMs: number): Promise<void> {
   const remaining = targetEpochMs - Date.now();

@@ -1,28 +1,20 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type {
-  FeishuBindingStatus,
-  FeishuCredentialRef,
-  FeishuNotificationConfigResponse,
-  FeishuNotificationPreflightResponse,
-  FeishuPreflightCredentialCheck,
-  FeishuPreflightIssue,
-  FeishuPreflightResult,
-  FeishuPreflightStatus,
-  FeishuProjectBindingView,
-  FeishuRealDeliveryAuthorizationScope,
-  FeishuRecipientIdType,
-  FeishuServerPolicyView,
+  FeishuBindingStatus, FeishuCredentialRef, FeishuNotificationConfigResponse,
+  FeishuNotificationPreflightResponse, FeishuPreflightCredentialCheck, FeishuPreflightIssue,
+  FeishuPreflightResult, FeishuPreflightStatus, FeishuProjectBindingView,
+  FeishuRealDeliveryAuthorizationScope, FeishuRecipientIdType, FeishuServerPolicyView,
   FeishuTransportMode,
 } from "../../shared/contracts/feishuNotification.js";
 import {
-  FEISHU_BINDING_STATUSES,
-  FEISHU_RECIPIENT_ID_TYPES,
-  isFeishuTransportMode,
+    FEISHU_BINDING_STATUSES,
+    FEISHU_RECIPIENT_ID_TYPES,
+    isFeishuTransportMode,
 } from "../../shared/contracts/feishuNotification.js";
-import { redactText } from "../redaction.js";
-import type { SqliteStateStore } from "../stateStore.js";
-import type { TaskRecord } from "../stateTypes.js";
+import { redactText } from "../security/redaction.js";
+import type { SqliteStateStore } from "../storage/stateStore.js";
+import type { TaskRecord } from "../storage/stateTypes.js";
 import { isRecord } from "../types.js";
 import { hasFeishuNotificationBindingsTable } from "./feishuBindingSchema.js";
 import { isCanonicalTimestamp, sanitizeNotificationText } from "./sanitizer.js";

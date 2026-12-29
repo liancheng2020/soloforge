@@ -10,7 +10,7 @@
   "scripts": {
     "build": "npm run build:backend && npm run build:web",
     "typecheck": "tsc -p tsconfig.json --noEmit && vue-tsc -p web/tsconfig.json --noEmit",
-    "test": "npm run build && node --test --test-concurrency=3 dist/test/*.test.js",
+    "test": "npm run build && node scripts/test.mjs",
     "demo": "npm run build && node dist/src/cli.js demo",
     "demo:v02a": "npm run build && node dist/src/cli.js task demo",
     "demo:v02b": "npm run build && node dist/src/cli.js task demo-v02b",
@@ -22,10 +22,9 @@
     "build:workbench": "npm run build && node dist/src/cli.js workbench",
     "workbench": "node dist/src/cli.js workbench",
     "dev:web": "vite --config web/vite.config.ts",
-    "test:web": "node --test dist/test/workbench.test.js"
+    "test:web": "npm run build && node scripts/test.mjs --web"
   },
   "devDependencies": {
-    "@playwright/test": "^1.66.1",
     "@types/node": "^22.15.0",
     "@vitejs/plugin-vue": "^6.1.2",
     "playwright": "^1.66.1",

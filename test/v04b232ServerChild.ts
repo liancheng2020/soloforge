@@ -1,11 +1,11 @@
-import { runV02CFourRoleTask } from "../src/v02cRunner.js";
+import { runV02CFourRoleTask } from "../src/orchestration/fourRole/runner.js";
 import { writeSync } from "node:fs";
 import {
   getDecisionNotification,
   LocalMockNotificationAdapter,
 } from "../src/notifications/index.js";
-import { SqliteStateStore } from "../src/stateStore.js";
-import { startWorkbenchServer } from "../src/workbench.js";
+import { SqliteStateStore } from "../src/storage/stateStore.js";
+import { startWorkbenchServer } from "../src/workbench/server.js";
 
 async function waitForGoLine(): Promise<string> {
   return await new Promise<string>((resolve, reject) => {

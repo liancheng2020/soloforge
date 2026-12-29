@@ -1,25 +1,25 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../pathPolicy.js";
-import { executeProcess } from "../../processExecutor.js";
-import { redactText, resolveEvidencePath, toRelativeEvidencePath } from "../../redaction.js";
-import type { CandidateRecord } from "../../stateTypes.js";
+import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../workspace/pathPolicy.js";
+import { executeProcess } from "../../adapters/processExecutor.js";
+import { redactText, resolveEvidencePath, toRelativeEvidencePath } from "../../security/redaction.js";
+import type { CandidateRecord } from "../../storage/stateTypes.js";
 import { isRecord, type FailureCode } from "../../types.js";
 import {
   deriveV02BMinimalFailureHandoff,
   validateV02BCasesAgainstPlan,
   validateV02BSealedTestPlanContent,
-} from "../../v02bContracts.js";
+} from "../../orchestration/sealedPlan/contracts.js";
 import type {
   V02BMinimalFailureHandoff,
   V02BVerificationCaseResult,
   V02BVerificationReport,
-} from "../../v02bVerifier.js";
+} from "../../verification/planVerifier.js";
 import {
   applyDeliveredPatchToCleanWorkspace,
   captureWorkspaceSnapshot,
   computeWorkspaceSnapshotDigest,
-} from "../../workspaceDiff.js";
+} from "../../workspace/workspaceDiff.js";
 import {
   sha256,
   resolveSoloforgePackageRoot,
@@ -27,7 +27,7 @@ import {
   cleanupIsolatedWorkspace,
   ISOLATED_WORKSPACE_IGNORE_DIRS,
   type V03CIsolatedProjectConfig,
-} from "../../isolatedWorkspace.js";
+} from "../../workspace/isolatedWorkspace.js";
 
 export async function runIsolatedPracticeVerification(params: {
   readonly config: V03CIsolatedProjectConfig;

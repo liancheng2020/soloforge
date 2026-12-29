@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, realpathSync, type Stats } from "node:fs";
 import path from "node:path";
-import { resolveEvidencePath } from "../redaction.js";
-import type { EvidenceRecord } from "../stateTypes.js";
+import { resolveEvidencePath } from "../security/redaction.js";
+import type { EvidenceRecord } from "../storage/stateTypes.js";
 import { computeFileSha256Sync } from "./taskPrimitives.js";
 import { isRecord } from "../types.js";
 

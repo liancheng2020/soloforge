@@ -1,6 +1,6 @@
-import type { ExecutionAttemptRecord, ExecutionNodeRecord } from "../stateTypes.js";
-import type { V02COrchestrator } from "../v02cOrchestrator.js";
-import type { V02CClock, V02CRunResult, V02CRunStatus } from "../v02cTypes.js";
+import type { ExecutionAttemptRecord, ExecutionNodeRecord } from "../storage/stateTypes.js";
+import type { V02COrchestrator } from "./fourRole/orchestrator.js";
+import type { V02CClock, V02CRunResult, V02CRunStatus } from "./fourRole/types.js";
 
 export interface FinalReportInput {
   readonly status: V02CRunStatus;

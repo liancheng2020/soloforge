@@ -1,15 +1,7 @@
 import type {
-  AttemptStatus,
-  AttemptTelemetryInput,
-  CandidateRecord,
-  EventProcessingResult,
-  EvidenceInput,
-  ExecutionAttemptRecord,
-  ExecutionNodeRecord,
-  OrchestrationEventRecord,
-  TaskRecord,
-  WorkflowMode,
-} from "../stateTypes.js";
+  AttemptStatus, AttemptTelemetryInput, CandidateRecord, EventProcessingResult, EvidenceInput,
+  ExecutionAttemptRecord, ExecutionNodeRecord, OrchestrationEventRecord, TaskRecord, WorkflowMode,
+} from "../storage/stateTypes.js";
 import type { CandidateDigestVersion, ExecutionMode, NumberedAcceptanceCriterion } from "../types.js";
 
 export interface CreateTaskInput {

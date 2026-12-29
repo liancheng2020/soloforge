@@ -1,36 +1,36 @@
-import type { AdapterPreflightResult } from "./adapter.js";
+import type { AdapterPreflightResult } from "./adapters/adapter.js";
 import {
   listCollabIds,
   readCollabReport,
   runCollabPreflightAndDisclosure,
   runMultiRoleCollab,
   type CollabPreExecutionPlan,
-} from "./collabRunner.js";
+} from "./orchestration/collabRunner.js";
 import {
   listDesignIds,
   readDesignReport,
   runDesignAnalysis,
-} from "./designRunner.js";
+} from "./roles/designRunner.js";
 import {
   applyExecutionProfileOverrides,
   collectRuntimeSensitiveValues,
   loadExecutionProfileFromFile,
   type ExecutionProfile,
-} from "./executionConfig.js";
+} from "./config/executionConfig.js";
 import {
   redactText,
   sanitizeCollabReport,
   sanitizeCrossReviewReport,
   sanitizeDesignReport,
   sanitizeRunReport,
-} from "./redaction.js";
+} from "./security/redaction.js";
 import {
   evaluateCrossReviewFreshness,
   listReviewIds,
   readCrossReviewReport,
   runIndependentReview,
   type ReviewReusabilityStatus,
-} from "./reviewRunner.js";
+} from "./roles/reviewRunner.js";
 import {
   buildRealExecutionDisclosure,
   getDefaultEvidenceBaseDir,
@@ -40,7 +40,7 @@ import {
   runAgentTask,
   runOfflineTask,
   type RealExecutionDisclosure,
-} from "./runner.js";
+} from "./orchestration/runner.js";
 import {
   isTaskStatus,
   isWorkflowMode,
@@ -48,7 +48,7 @@ import {
   WORKFLOW_MODES,
   type TaskStatus,
   type WorkflowMode,
-} from "./stateTypes.js";
+} from "./storage/stateTypes.js";
 import { formatV02BFourRoleReportHuman, handleTaskCliCommand } from "./taskCli.js";
 import {
   INDEPENDENCE_POLICIES,
@@ -63,14 +63,14 @@ import {
   type MockScenario,
   type RunReport,
 } from "./types.js";
-import { listV02BReportIds, readV02BReport } from "./v02bReport.js";
-import type { V02BFourRoleReport } from "./v02bRunner.js";
-import { formatV02CFourRoleReportHuman } from "./v02cDemo.js";
-import { auditV02Identity } from "./v02IdentityAudit.js";
-import { listV02CReportIds, readV02CReport } from "./v02cReport.js";
-import type { V02CScenario } from "./v02cTypes.js";
-import { loadV02RealRoleProfiles, runV02RealPreflightAndDisclosure } from "./v02RealExecution.js";
-import { parseWorkbenchCliArgs, startWorkbenchServer } from "./workbench.js";
+import { listV02BReportIds, readV02BReport } from "./orchestration/sealedPlan/report.js";
+import type { V02BFourRoleReport } from "./orchestration/sealedPlan/runner.js";
+import { formatV02CFourRoleReportHuman } from "./orchestration/fourRole/demo.js";
+import { auditV02Identity } from "./roles/identityAudit.js";
+import { listV02CReportIds, readV02CReport } from "./orchestration/fourRole/report.js";
+import type { V02CScenario } from "./orchestration/fourRole/types.js";
+import { loadV02RealRoleProfiles, runV02RealPreflightAndDisclosure } from "./orchestration/realExecution.js";
+import { parseWorkbenchCliArgs, startWorkbenchServer } from "./workbench/server.js";
 
 let activeRuntimeSecrets: readonly string[] = [];
 

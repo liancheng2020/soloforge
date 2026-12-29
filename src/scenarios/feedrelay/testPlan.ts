@@ -1,16 +1,16 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { applyConstraintsToPathPolicy } from "../../pathPolicy.js";
-import { toRelativeEvidencePath } from "../../redaction.js";
-import type { RequirementVersionRecord } from "../../stateTypes.js";
-import type { V02BSealedTestPlan, V02BTestPlanExpectedCase } from "../../v02bVerifier.js";
-import type { V02CDecisionRecord } from "../../v02cTypes.js";
+import { applyConstraintsToPathPolicy } from "../../workspace/pathPolicy.js";
+import { toRelativeEvidencePath } from "../../security/redaction.js";
+import type { RequirementVersionRecord } from "../../storage/stateTypes.js";
+import type { V02BSealedTestPlan, V02BTestPlanExpectedCase } from "../../verification/planVerifier.js";
+import type { V02CDecisionRecord } from "../../orchestration/fourRole/types.js";
 import {
   sha256,
   createIsolatedBaselineWorkspace,
   cleanupIsolatedWorkspace,
   type V03CIsolatedProjectConfig,
-} from "../../isolatedWorkspace.js";
+} from "../../workspace/isolatedWorkspace.js";
 import { resolveIsolatedPersistenceMode } from "./intent.js";
 import { discoverDeliveryFilterEntry } from "./discovery.js";
 import { buildIsolatedBrowserCasesScript } from "./browserCases.js";

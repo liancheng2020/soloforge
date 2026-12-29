@@ -1,60 +1,31 @@
+export { type RepoSnapshotState, captureRepoState, listBareRemoteBranches } from "./workbenchFixture.js";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { evaluateCrossModelIndependence, resolveParticipantCanonicalFamily } from "../../src/crossModelIndependence.js";
-import { computeCandidateDigest, CURRENT_CANDIDATE_DIGEST_VERSION } from "../../src/reviewRunner.js";
+import {
+  evaluateCrossModelIndependence, resolveParticipantCanonicalFamily,
+} from "../../src/roles/crossModelIndependence.js";
+import { computeCandidateDigest, CURRENT_CANDIDATE_DIGEST_VERSION } from "../../src/roles/reviewRunner.js";
 import { persistedIndependenceFacts } from "../../src/orchestration/v02cAuthorization.js";
 import { computeRequirementDigest } from "../../src/orchestration/taskPrimitives.js";
-import { redactUnknown } from "../../src/redaction.js";
-import { RoleConfigService, type ProjectConfigurationContext } from "../../src/roleConfigService.js";
-import { RoleConfigStore, insertSnapshotRecord } from "../../src/roleConfigStore.js";
-import type { ConnectionView, RoleConfig } from "../../src/roleConfigTypes.js";
-import { SqliteStateStore } from "../../src/stateStore.js";
+import { redactUnknown } from "../../src/security/redaction.js";
+import { RoleConfigService, type ProjectConfigurationContext } from "../../src/config/roleConfigService.js";
+import { RoleConfigStore, insertSnapshotRecord } from "../../src/config/roleConfigStore.js";
+import type { ConnectionView, RoleConfig } from "../../src/config/roleConfigTypes.js";
+import { SqliteStateStore } from "../../src/storage/stateStore.js";
 import type { AdapterName, AgentRole, NumberedAcceptanceCriterion, RoleParticipantSummary } from "../../src/types.js";
-import { deriveV02BIndependenceOutcome } from "../../src/v02bContracts.js";
-import type { V02BDesignReport, V02BDeveloperReport, V02BReviewReport } from "../../src/v02bRunner.js";
-import type { V02BSealedTestPlan, V02BVerificationReport } from "../../src/v02bVerifier.js";
-import { V02COrchestrator } from "../../src/v02cOrchestrator.js";
-import { buildV02CConfigSnapshot } from "../../src/v02cRunner.js";
-import { V02C_LIMIT_DEFAULTS, type V02CFourRoleReport, type V02CLimits } from "../../src/v02cTypes.js";
-import { ProjectService, WorkbenchStore } from "../../src/workbench.js";
-import { V03B1_TASK_SCHEMA, V05A_SUPERVISED_DELIVERY_MODE } from "../../src/workbenchTaskService.js";
+import { deriveV02BIndependenceOutcome } from "../../src/orchestration/sealedPlan/contracts.js";
+import type { V02BDesignReport, V02BDeveloperReport, V02BReviewReport } from "../../src/orchestration/sealedPlan/runner.js";
+import type { V02BSealedTestPlan, V02BVerificationReport } from "../../src/verification/planVerifier.js";
+import { V02COrchestrator } from "../../src/orchestration/fourRole/orchestrator.js";
+import { buildV02CConfigSnapshot } from "../../src/orchestration/fourRole/runner.js";
+import { V02C_LIMIT_DEFAULTS, type V02CFourRoleReport, type V02CLimits } from "../../src/orchestration/fourRole/types.js";
+import { ProjectService, WorkbenchStore } from "../../src/workbench/server.js";
+import { V03B1_TASK_SCHEMA, V05A_SUPERVISED_DELIVERY_MODE } from "../../src/workbench/taskService.js";
 import { canonicalJson, connectionFactory, git, sha256 } from "./workbenchFixture.js";
 
 const v05aConnectionPayload = connectionFactory("V05A_DELIVERY", "V05A Supervised Gateway");
-
-export interface RepoSnapshotState {
-  readonly branch: string;
-  readonly headSha: string;
-  readonly statusPorcelain: string;
-  readonly stagedDiff: string;
-  readonly unstagedDiff: string;
-  readonly refs: string;
-}
-
-export function captureRepoState(repoDir: string): RepoSnapshotState {
-  return {
-    branch: git(repoDir, "rev-parse", "--abbrev-ref", "HEAD"),
-    headSha: git(repoDir, "rev-parse", "HEAD"),
-    statusPorcelain: git(repoDir, "status", "--porcelain=v1"),
-    stagedDiff: git(repoDir, "diff", "--cached"),
-    unstagedDiff: git(repoDir, "diff"),
-    refs: git(repoDir, "for-each-ref", "--format=%(refname) %(objectname)"),
-  };
-}
-
-export function listBareRemoteBranches(bareDir: string): ReadonlyMap<string, string> {
-  const out = git(bareDir, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads");
-  const map = new Map<string, string>();
-  for (const line of out.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const [ref, sha] = trimmed.split(/\s+/, 2);
-    if (ref && sha) map.set(ref, sha);
-  }
-  return map;
-}
 
 export interface V05ADeliveryTestWorkspace {
   readonly rootDir: string;

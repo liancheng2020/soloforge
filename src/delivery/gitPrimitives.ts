@@ -9,10 +9,10 @@ import type {
   DeliveryPolicyMode,
   DeliveryRemoteKind,
 } from "../../shared/contracts/delivery.js";
-import { isPathAllowedByPolicy, normalizeRepoRelativePath } from "../pathPolicy.js";
-import { executeProcess } from "../processExecutor.js";
-import { redactText, toRelativeEvidencePath } from "../redaction.js";
-import { applyDeliveredPatchToCleanWorkspace } from "../workspaceDiff.js";
+import { isPathAllowedByPolicy, normalizeRepoRelativePath } from "../workspace/pathPolicy.js";
+import { executeProcess } from "../adapters/processExecutor.js";
+import { redactText, toRelativeEvidencePath } from "../security/redaction.js";
+import { applyDeliveredPatchToCleanWorkspace } from "../workspace/workspaceDiff.js";
 import {
   classifyRemoteProtocol,
   hasPlaintextCredentialInRemoteUrl,

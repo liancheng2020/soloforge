@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { dateText } from "../display/format";
 import { computed } from "vue";
 import { decisionOptionDisplayLabel } from "../reviewTypes";
 import type { EvidenceInspectRequest, ReviewTimelineNode, TaskReviewBundle } from "../reviewTypes";
@@ -93,9 +94,6 @@ function durationText(ms: number | null): string {
   return `${(ms / 60_000).toFixed(1)} 分钟`;
 }
 
-function dateText(iso: string): string {
-  return new Date(iso).toLocaleString("zh-CN", { hour12: false });
-}
 
 function disagreementCategoryLabel(cat: string): string {
   const map: Readonly<Record<string, string>> = {

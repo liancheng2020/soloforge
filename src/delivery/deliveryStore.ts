@@ -3,9 +3,9 @@ import os from "node:os";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { GitDeliveryStatus } from "../../shared/contracts/delivery.js";
 import { sha256Hex, validateCommitMessage, validateTargetBranch } from "./gitPrimitives.js";
-import { redactText } from "../redaction.js";
-import type { SqliteStateStore } from "../stateStore.js";
-import { VALID_TASK_TRANSITIONS, type OrchestrationEventType, type TaskStatus } from "../stateTypes.js";
+import { redactText } from "../security/redaction.js";
+import type { SqliteStateStore } from "../storage/stateStore.js";
+import { VALID_TASK_TRANSITIONS, type OrchestrationEventType, type TaskStatus } from "../storage/stateTypes.js";
 import { hasGitDeliveriesTable, hasGitDeliveryRetryRequestsTable } from "./deliverySchema.js";
 import {
   canRetrySameCommitRecord,

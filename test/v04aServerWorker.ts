@@ -1,5 +1,5 @@
-import { startWorkbenchServer, type WorkbenchServerHandle } from "../src/workbench.js";
-import type { NodeType } from "../src/stateTypes.js";
+import { startWorkbenchServer, type WorkbenchServerHandle } from "../src/workbench/server.js";
+import type { NodeType } from "../src/storage/stateTypes.js";
 
 type CrashMode = "none" | "mid_stage" | "after_commit" | "before_decision_commit";
 

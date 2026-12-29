@@ -172,7 +172,7 @@ async function main(): Promise<void> {
     return;
   }
   if (mode.startsWith("v02-")) {
-    const fixture = await import("../src/v02bFixture.js");
+    const fixture = await import("../src/orchestration/sealedPlan/fixture.js");
     if (mode === "v02-overwrite") await writeFile(targetFile, "unauthorized");
     const source = mode === "v02-rework" && stdinPrompt.includes('"round":1')
       ? fixture.CANDIDATE_A_BUGGY_AC3_DELIVERY_FILTER_MJS : fixture.CANDIDATE_B_FIXED_DELIVERY_FILTER_MJS;

@@ -1,26 +1,16 @@
 import type {
-  EventProcessingResult,
-  ExecutionNodeRecord,
-  TaskRecord,
-  ExecutionAttemptRecord,
-  EvidenceInput,
-} from "../stateTypes.js";
+  EventProcessingResult, ExecutionNodeRecord, TaskRecord, ExecutionAttemptRecord, EvidenceInput,
+} from "../storage/stateTypes.js";
 import {
-  validateV02BDesignReportContent,
-  validateV02BDeveloperReportContent,
-  validateV02BReviewReportContent,
-  validateV02BSealedTestPlanContent,
+  validateV02BDesignReportContent, validateV02BDeveloperReportContent,
+  validateV02BReviewReportContent, validateV02BSealedTestPlanContent,
   validateV02BVerificationReportContent,
-} from "../v02bContracts.js";
-import type { V02BMinimalFailureHandoff } from "../v02bVerifier.js";
+} from "./sealedPlan/contracts.js";
+import type { V02BMinimalFailureHandoff } from "../verification/planVerifier.js";
 import type { SubmitCompletionInput, SubmitCompletionResult } from "./taskContracts.js";
 import {
-  readEvidenceJsonRecordSync,
-  validateDesignReportContent,
-  validateDeveloperReportContent,
-  isFourRoleV02BWorkflow,
-  validateVerificationReportContent,
-  validateReviewReportContent,
+  readEvidenceJsonRecordSync, validateDesignReportContent, validateDeveloperReportContent,
+  isFourRoleV02BWorkflow, validateVerificationReportContent, validateReviewReportContent,
 } from "./reportValidation.js";
 import { TaskEvidenceAudit } from "./evidenceAudit.js";
 

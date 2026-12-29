@@ -8,17 +8,17 @@ import {
   resumePersistentCollabTask,
   runPersistentCollabTask,
   type PersistentCollabResult,
-} from "./collabRunner.js";
+} from "./orchestration/collabRunner.js";
 import {
   applyExecutionProfileOverrides,
   createDefaultMockRoleProfile,
   loadExecutionProfileFromFile,
   type ExecutionProfile,
-} from "./executionConfig.js";
-import { rejectRealRepositoryPath } from "./fixture.js";
-import { isPidAlive } from "./processExecutor.js";
-import { redactText } from "./redaction.js";
-import { getDefaultStateDbPath, SqliteStateStore } from "./stateStore.js";
+} from "./config/executionConfig.js";
+import { rejectRealRepositoryPath } from "./scenarios/fixture.js";
+import { isPidAlive } from "./adapters/processExecutor.js";
+import { redactText } from "./security/redaction.js";
+import { getDefaultStateDbPath, SqliteStateStore } from "./storage/stateStore.js";
 import {
   isTaskStatus,
   isWorkflowMode,
@@ -29,35 +29,35 @@ import {
   type TaskRecord,
   type TaskStatus,
   type WorkflowMode,
-} from "./stateTypes.js";
+} from "./storage/stateTypes.js";
 import {
   DEFAULT_WORKSPACE_KEY,
   TaskOrchestrator,
-} from "./taskOrchestrator.js";
+} from "./orchestration/taskOrchestrator.js";
 import { isRecord, type IndependencePolicy, type MockScenario } from "./types.js";
 import {
   computeDeliveryRecordsBaselineRef,
   validateV02BFixedRequirement,
   V02B_DEFAULT_RAW_REQUIREMENT,
-} from "./v02bFixture.js";
+} from "./orchestration/sealedPlan/fixture.js";
 import {
   buildV02BConfigSnapshot,
   resumeV02BFourRoleTask,
   runV02BFourRoleTask,
   type V02BFourRoleReport,
   type V02BRunResult,
-} from "./v02bRunner.js";
-import { formatV02CFourRoleReportHuman, runV02COfflineDemo, type V02CDemoSummary } from "./v02cDemo.js";
-import { V02COrchestrator } from "./v02cOrchestrator.js";
-import { resolveV02CScenarioProfile } from "./v02cPolicies.js";
+} from "./orchestration/sealedPlan/runner.js";
+import { formatV02CFourRoleReportHuman, runV02COfflineDemo, type V02CDemoSummary } from "./orchestration/fourRole/demo.js";
+import { V02COrchestrator } from "./orchestration/fourRole/orchestrator.js";
+import { resolveV02CScenarioProfile } from "./orchestration/fourRole/policies.js";
 import {
   buildV02CConfigSnapshot,
   resumeV02CFourRoleTask,
   runV02CFourRoleTask,
-} from "./v02cRunner.js";
-import type { V02CLimits, V02CRunResult, V02CScenario } from "./v02cTypes.js";
+} from "./orchestration/fourRole/runner.js";
+import type { V02CLimits, V02CRunResult, V02CScenario } from "./orchestration/fourRole/types.js";
 
-import { loadV02RealRoleProfiles } from "./v02RealExecution.js";
+import { loadV02RealRoleProfiles } from "./orchestration/realExecution.js";
 
 async function externalRoleOptions(flags: TaskCliFlags, task: TaskRecord | null) {
   const { designerConfigPath: designer, testerConfigPath: tester, developerConfigPath: developer, reviewerConfigPath: reviewer } = flags;

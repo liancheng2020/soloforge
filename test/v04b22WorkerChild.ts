@@ -3,7 +3,7 @@ import {
   DecisionNotificationSenderWorker,
   LocalMockNotificationAdapter,
 } from "../src/notifications/index.js";
-import { SqliteStateStore } from "../src/stateStore.js";
+import { SqliteStateStore } from "../src/storage/stateStore.js";
 
 async function waitForGoSignal(): Promise<void> {
   await new Promise<void>((resolve, reject) => {

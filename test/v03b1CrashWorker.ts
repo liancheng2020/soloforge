@@ -1,8 +1,8 @@
-import { RoleConfigService, type ProjectConfigurationContext } from "../src/roleConfigService.js";
-import { RoleConfigStore } from "../src/roleConfigStore.js";
-import { SqliteStateStore } from "../src/stateStore.js";
-import { ProjectService, WorkbenchStore } from "../src/workbench.js";
-import { WorkbenchTaskService } from "../src/workbenchTaskService.js";
+import { RoleConfigService, type ProjectConfigurationContext } from "../src/config/roleConfigService.js";
+import { RoleConfigStore } from "../src/config/roleConfigStore.js";
+import { SqliteStateStore } from "../src/storage/stateStore.js";
+import { ProjectService, WorkbenchStore } from "../src/workbench/server.js";
+import { WorkbenchTaskService } from "../src/workbench/taskService.js";
 
 async function main(): Promise<void> {
   const [dbPath, evidenceBaseDir, bodyJson, idempotencyKey, mode] = process.argv.slice(2);

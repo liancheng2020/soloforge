@@ -5,7 +5,7 @@ import {
   LocalMockNotificationAdapter,
   recoverInterruptedDecisionNotifications,
 } from "../src/notifications/index.js";
-import { SqliteStateStore } from "../src/stateStore.js";
+import { SqliteStateStore } from "../src/storage/stateStore.js";
 
 async function waitUntil(targetEpochMs: number): Promise<void> {
   const remaining = targetEpochMs - Date.now();

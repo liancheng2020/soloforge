@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { WorkbenchServerHandle } from "../../src/workbench.js";
+import type { WorkbenchServerHandle } from "../../src/workbench/server.js";
 
 export function record(value: unknown): Record<string, unknown> {
   assert.equal(typeof value, "object");

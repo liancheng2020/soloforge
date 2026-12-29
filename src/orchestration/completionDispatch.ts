@@ -1,16 +1,10 @@
-import { SqliteStateStore } from "../stateStore.js";
+import { SqliteStateStore } from "../storage/stateStore.js";
 import {
-  canTransitionCandidate,
-  canTransitionNode,
-  type CandidateRecord,
-  type DependencyType,
-  type ExecutionNodeRecord,
-  type TaskStatus,
-  type TaskRecord,
-  type RequirementVersionRecord,
-} from "../stateTypes.js";
-import { buildReworkHandoffSummary } from "../v02bContracts.js";
-import type { V02BMinimalFailureHandoff } from "../v02bVerifier.js";
+  canTransitionCandidate, canTransitionNode, type CandidateRecord, type DependencyType,
+  type ExecutionNodeRecord, type TaskStatus, type TaskRecord, type RequirementVersionRecord,
+} from "../storage/stateTypes.js";
+import { buildReworkHandoffSummary } from "./sealedPlan/contracts.js";
+import type { V02BMinimalFailureHandoff } from "../verification/planVerifier.js";
 import { DEFAULT_VERIFICATION_PLAN_VERSION } from "./taskPrimitives.js";
 import type { SubmitCompletionInput } from "./taskContracts.js";
 import { isFanInWorkflowMode, isFourRoleV02BWorkflow } from "./reportValidation.js";

@@ -1,5 +1,5 @@
 import { canonicalJson } from "../../shared/canonicalJson.js";
-import type { TaskExecutionMode, TaskOverrideDraft } from "./taskTypes";
+import type { TaskExecutionMode, TaskOverrideDraft } from "../../shared/contracts/task";
 import { normalizeTaskOptionalText, normalizeTaskRequiredText } from "../../shared/taskIntent";
 
 export const PENDING_SUBMISSION_STORAGE_KEY = "soloforge:v03b1:pending-submissions:v1";

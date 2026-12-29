@@ -1,12 +1,12 @@
 import { realpathSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../pathPolicy.js";
+import { applyConstraintsToPathPolicy, isPathAllowedByPolicy } from "../../workspace/pathPolicy.js";
 import {
   isPathWithinRoot,
   ISOLATED_WORKSPACE_IGNORE_DIRS,
   type V03CIsolatedProjectConfig,
-} from "../../isolatedWorkspace.js";
+} from "../../workspace/isolatedWorkspace.js";
 
 async function listAllowedRepoFiles(
   rootDir: string,

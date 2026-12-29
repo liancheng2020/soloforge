@@ -210,6 +210,10 @@ if (argv.includes("--version")) {
   }
 } else {
   const mode = process.env["FAKE_CODEX_MODE"] ?? "approve";
+  if (mode === "subscription-limit") {
+    process.stderr.write("You have hit your usage limit. Please try again at 1:01 AM.\n");
+    process.exit(1);
+  }
   const stdinPrompt = argv.includes("-") ? readStdinSync() : "";
   const requestedModel = findFlagValue(argv, "--model") ?? "gpt-5.3-codex";
   const schemaPath = findFlagValue(argv, "--output-schema");

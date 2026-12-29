@@ -1,13 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
-import { redactText, resolveEvidencePath } from "../redaction.js";
-import { CURRENT_CANDIDATE_DIGEST_VERSION } from "../reviewRunner.js";
-import type { CandidateRecord, RequirementVersionRecord, WorkflowMode } from "../stateTypes.js";
+import { redactText, resolveEvidencePath } from "../security/redaction.js";
+import { CURRENT_CANDIDATE_DIGEST_VERSION } from "../roles/reviewRunner.js";
+import type { CandidateRecord, RequirementVersionRecord, WorkflowMode } from "../storage/stateTypes.js";
 import {
-  isCrossReviewReport,
-  isDesignReport,
-  isRecord,
-  isRunReport,
-  isSafeRelativePosixPath,
+  isCrossReviewReport, isDesignReport, isRecord, isRunReport, isSafeRelativePosixPath,
   type NumberedAcceptanceCriterion,
 } from "../types.js";
 import type { FrozenDesignPayload, SealedCandidatePayload } from "./taskContracts.js";

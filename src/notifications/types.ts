@@ -1,11 +1,10 @@
 import type { FeishuTransportMode } from "../../shared/contracts/feishuNotification.js";
-import type { SqliteStateStore } from "../stateStore.js";
-import type { NodeType } from "../stateTypes.js";
+import type { SqliteStateStore } from "../storage/stateStore.js";
+import type { NodeType } from "../storage/stateTypes.js";
 import type { AgentRole } from "../types.js";
-import type { V02CDecisionRecord } from "../v02cTypes.js";
+import type { V02CDecisionRecord } from "../orchestration/fourRole/types.js";
 import type {
-  FeishuNotificationTargetBindingSnapshot,
-  FeishuRealDeliveryAuthorization,
+  FeishuNotificationTargetBindingSnapshot, FeishuRealDeliveryAuthorization,
   ValidatedFeishuRealDeliveryAuthorization,
 } from "./feishuConfig.js";
 

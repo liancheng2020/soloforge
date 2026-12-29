@@ -1,0 +1,340 @@
+# CLI 与协议参考
+
+[快速开始](../../README.md) · [版本路线图](../../ROADMAP.md)
+
+以下按命令和工作流说明行为。V01 指早期固定样例，V02 包含持久化任务与四角色模式。真实交付另见[交付指南](../guides/delivery.md)。示例中的路径均相对于仓库根目录。
+
+## 真实 CLI 的准备与复核
+
+先选择角色配置。下例只做离线预检，检查 CLI 版本、能力、权限、会话隔离和认证前提，并展示待发送的样例与费用边界。账号模式会检查专用目录的登录状态。未安装 CLI、未配置环境变量或策略不满足时，预检可能阻塞；这不影响离线演示。
+
+```bash
+node dist/src/cli.js collab \
+  --designer-config docs/examples/v01c2-codex-designer-chatgpt-config.example.json \
+  --developer-config docs/examples/v01b2-real-execution-config.example.json \
+  --reviewer-config docs/examples/v01c2-codex-reviewer-deepseek-config.example.json \
+  --preflight --disclosure
+```
+
+- 模板是严格配置，不是本机实测配置。要复现受监督策略，请先阅读[本次配置与限制](../archive/v0.1/v0.1-acceptance.md#策略与限制)，在 Git 忽略的 `.soloforge/` 目录中使用独立副本，不要改全局 CLI 设置或把密钥写入 JSON。
+- 真实运行需对每个角色显式授权 `policy.allowRealExecution` 和 `policy.allowSendRepoContent`，核对预检后再将预检参数替换成 `--allow-real-execution`。一次 CLI 启动可能请求上游多次，预算不是硬上限。
+- 可分步执行 `design`、`run --design-report` 和 `review --developer-report … --design-report …`。分步报告不能替代一份完整的 `collab` 结果。运行 `node dist/src/cli.js --help` 查看参数。
+
+报告按 ID 保存到 `--evidence-dir`（默认 `.soloforge/runs`，不入 Git）。协作报告通过 `roles.*.reportPath` 关联三个角色报告；开发证据包含 `workspace.diff`、脱敏日志和逐阶段验证结果。用 `report` 重读历史结论，复用审查前还应检查候选是否仍然一致：
+
+```bash
+# 将变量设为本机实际报告 ID。检查需要原始报告和配套证据。
+node dist/src/cli.js report "$COLLAB_ID"
+node dist/src/cli.js report "$REVIEW_ID" --check-freshness \
+  --developer-report "$RUN_ID" --design-report "$DESIGN_ID"
+```
+
+## 执行配置与离线预检（V01-B1 / V01-C1）
+
+执行配置将以下 5 项独立管理（见示例 [docs/examples/v01b1-execution-config.example.json](../examples/v01b1-execution-config.example.json) 与 [docs/examples/v01c1-codex-reviewer-config.example.json](../examples/v01c1-codex-reviewer-config.example.json)）：
+
+- **Role**：`developer` / `designer` / `tester` / `reviewer`
+- **CLI Tool**：`mock`、`claude_code_cli` 或 `codex_cli`；正式配置仅接受受信任命令名（`claude` / `codex`，来自系统/NVM/Homebrew/Caskroom/npm/官方安装器等受信任安装来源，或用户在 `tool.approvedExecutablePath` 显式批准的绝对路径），始终拒绝项目目录、临时目录与全局可写目录内的同名程序；预检与执行阶段通过实际路径与文件 SHA-256/inode 绑定同一可执行程序身份，发生变化立即阻塞（`executable_identity_changed`）；Fake CLI 仅限内部测试钩子注入
+- **Connection**：连接名、服务商、协议（`anthropic_messages_compatible` / `openai_responses_compatible`）、网关地址或 `baseUrlEnvVar`、认证方式和凭据环境变量名。按 CLI 所需协议选择接入地址，不按模型名称推断协议。
+- **Model**：`requestedModel`、`expectedModelFamily`、`strictModelVerification` 与可选 `trustedAliasTarget`。报告分开记录 `requestedModel`、`returnedModel` 与 `verifiedUpstreamModel`，同一模型家族的不同型号（如 `gemini-2.5-pro` 与 `gemini-2.5-flash`）判定为 `alias_mismatch`；短别名（如 `pro`/`sonnet`）不得跳过一致性检查，只有显式配置 `trustedAliasTarget` 且实测匹配时方可核验通过，否则标记 `unverified_alias` 或 `alias_mismatch`；模拟模式（`fake_cli`）永不冒充真实核验或真实计费
+- **Execution Policy**：`allowRealExecution`（默认 `false`）、`allowSendRepoContent`（默认 `false`）且调用侧 `explicitRealExecutionAuthorized` 默认 `false`（配置与本次调用双授权缺一不可）；开发者固定样例白名单为 `[Read, Edit]`，审查者严格限制为只读（`permissionMode: "plan"`、`allowedTools` 仅允许 `["Read"]` 子集，严禁 `bypassPermissions`）；隔离模式区分 `strict_isolated` / `supervised_degraded`；超时、取消（`AbortSignal` 贯穿离线预检与完整执行流程）及预算限制；离线预检、开发执行与独立审查共享单写入锁退出保护机制，退出无法确认时持久化阻塞锁
+
+## 角色权限矩阵、产品设计与独立审查（V01-C1）
+
+- **解耦的 Codex CLI 适配器**：`CodexCliAdapter` 不绑定单一业务角色，复用 `ExecutionAdapter` 与 `src/adapters/adapterCommon.ts`，支持 **Designer** 与 **Reviewer** 分别使用独立配置、提示词、隔离会话目录（`HOME` / `CODEX_HOME` / `XDG_*`）、独立凭据与独立 `--output-schema` 契约文件（`${role}-output.schema.json`）；不读写用户 `~/.codex` 配置。
+- **强制角色权限矩阵（`src/roles/rolePermissions.ts`）**：由配置校验、编排器与全部适配器（`ClaudeCodeAdapter` / `CodexCliAdapter` / `MockAdapter`）共同强制执行，不依赖提示词，不因更换工具绕过：
+  - `designer`：只读分析（`plan` + `[Read]`，`--sandbox read-only`，前后快照校验零修改，违约阻塞 `designer_workspace_modified`）；
+  - `developer`：仅允许修改候选工作区（`[Read, Edit]`，越界或符号链接逃逸阻断）；
+  - `tester`：仅允许写入独立验证区，**V01 三角色命令未启用，执行前直接拒绝**（`role_not_implemented`）；
+  - `reviewer`：只读审查（`plan` + `[Read]`，`--sandbox read-only`，前后快照校验零修改，违约阻塞 `reviewer_workspace_modified`）。
+- **Designer 产品设计角色（`src/roles/designRunner.ts`）**：输入原始需求、项目指引与一次性代码基线，输出结构化需求说明、技术方案、修改范围、非目标、风险、待确认问题及带编号验收标准（`AC-1`..`AC-N`）。进入 `ready` 必须同时满足具备有效编号验收标准且不存在待确认问题（`openQuestions.length === 0`）；遇到关键歧义或遗留待确认问题时一律阻塞（`needs_clarification` / `design_needs_clarification`），禁止替用户裁决，也禁止进入后续审查（`design_not_ready`）；缺少验收标准时拒绝进入就绪态（`missing_acceptance_criteria` / `designReadiness: not_ready`）。
+- **Reviewer 独立只读审查（`src/roles/reviewRunner.ts`）**：
+  - 审查前先核验开发报告 `candidateArtifact`（补丁与代码快照 SHA-256）、持久化逐条测试证据（`baseline/candidate/clean-replay-verifier.json` 的用例标识、通过状态、预期值、实际值、消息、`redactedStdout` 与汇总一致性），并在干净副本重新验证；空补丁、篡改补丁、缺失/矛盾证据均在启动审查前拒绝（`candidate_evidence_mismatch` / `clean_replay_failed`）。
+  - 在全新隔离会话中仅接收已冻结需求（可选 `--design-report`）、带编号验收标准（`[AC-1]`..`[AC-N]`）、候选补丁（`workspace.diff`）与客观程序化验证结果，**绝不继承** Designer 或 Developer 的对话历史、`textResponse` 或 `actorClaim`。
+  - 强制要求返回逐项验收 `criteriaResults` 且与冻结编号 1 对 1 完整对应（拒绝缺失、重复、未知编号或空证据）；任一验收项为 `fail`、`unverified` 或存在 `critical`/`high` 问题时均不得通过。
+  - **上游阻断状态继承与交付资格分离**：Reviewer 报告显式记录 `developerStatus`、`developerFailureCode` 与 `deliveryEligible`；若上游 Developer 非 `passed` 或存在阻断原因（例如严格模式下 `model_unverified`、`invalid_text_response`），即便测试通过且诊断性审查给出了 `approve` 意见，最终仍继承阻断/失败（`upstream_developer_blocked` / `upstream_developer_not_passed`，`deliveryEligible: false`），`independent_session` 绝不能绕过上游严格策略。
+- **统一模型身份校验、跨模型独立性与规范化候选摘要**：
+  - Designer、Developer、Reviewer 统一执行 `evaluateRoleModelIdentityPolicy`：`alias_mismatch` 一律失败（`model_mismatch`）；严格模式下任何未核验身份（含 `fake_cli` 的 `simulated_unverified`）一律阻塞（`model_unverified`），不受 `independent_session` 覆盖。
+  - 跨模型独立性区分不同工具（`differentTools`）、不同会话（`differentSessions`）、不同模型（`differentModels`）与不同规范模型家族（`differentModelFamilies`）。`strict_cross_model` 要求开发与审查双方均具备可信上游模型核验且分属不同规范模型家族，同模型、同家族不同名、网关别名回显或未核验模型均**拒绝通过且绝不自动降级**。
+  - 新版报告使用确定性结构化规范 JSON 计算 `v2-canonical-json` 候选摘要（`candidateDigest` + `candidateDigestVersion`），并持久化完整 `frozenRequirementSummary` 与 `frozenAcceptanceCriteria`；`report <reviewId> --check-freshness`（及 `evaluateCrossReviewFreshness`）区分历史执行状态与当前可复用性，同时复核持久化测试证据一致性与上游开发状态；历史缺失字段或 `v1-legacy` 摘要报告仅允许兼容只读查看，绝不认定为当前可复用审批。
+
+> **隔离边界说明：** 报告与预检严格区分 **CLI 权限限制**（Claude Code 的 `--bare`/`--safe-mode`/`--restricted`/`--no-session-persistence`/`--strict-mcp-config`/`--disable-slash-commands`/`--permission-prompts`，以及 Codex CLI 的 `-a never` / `--sandbox read-only` / `--ephemeral` / `--ignore-user-config` / `--ignore-rules` / `--no-subagents`）与 **操作系统级沙箱**（覆盖 CLI 执行与候选/干净副本代码验证阶段）。当前运行环境尚不提供宿主机统一 OS/网络级沙箱，因此 `strict_isolated` 模式会直接阻塞（`isolation_unsupported`），仅在显式配置 `supervised_degraded` 时按受监督模式降级运行并明确记录隔离缺口。
+>
+> **执行来源与用量口径：** 运行报告（`v01-b.2`）与独立审查报告（`v01-c.1`）均通过 `executionMode` 明确区分 `mock` / `fake_cli` / `real_cli`（历史 `v01-b.1` 归档报告标注为 `legacy_unverified`）；分开统计 `cliLaunchCount`、`conversationTurns` 与 `apiRequestCount`（未知记 `null`）；缺失、空白或非法 JSON 审查输出不会误报通过（`invalid_review_output`）。
+
+## A1–A5 命令行场景速查
+
+除 `npm test` 一次性验证全部正反例外，也可通过 CLI 单独触发各离线场景（均在一次性临时目录运行，结果退出码 `0` 表示通过，`1` 表示失败或阻塞）：
+
+| 验收项 | 命令示例 | 预期行为 |
+| --- | --- | --- |
+| A1 正常修复 | `npm run demo` | 基线断言先失败（1/4 通过），替身仅改 `src/tags.mjs`，候选断言 4/4 通过，报告可重读 |
+| A2 声称完成但未改文件 | `npm run soloforge -- run --scenario no_change` | 替身退出 0 且声称完成，外部断言失败（`assertion_failed`） |
+| A2 错误实现（错误去重） | `npm run soloforge -- run --scenario wrong_implementation` | 替身退出 0 且声称完成，外部断言捕获重复项丢失（`assertion_failed`） |
+| A3 非零退出 | `npm run soloforge -- run --scenario non_zero_exit` | 判失败（`non_zero_exit`） |
+| A3 输出损坏 | `npm run soloforge -- run --scenario corrupted_output` | 替身退出 0 但协议 JSON 损坏，判失败（`corrupted_output`） |
+| A3 零测试 | `npm run soloforge -- run --simulate-zero-tests` | 验证器退出 0 但断言数为 0，判失败（`zero_tests`） |
+| A4 超时终止进程树 | `npm run soloforge -- run --scenario hang_with_child --timeout-ms 600` | 触发超时，回收替身及其子进程并确认退出（`timed_out`） |
+| A5 越界修改 | `npm run soloforge -- run --scenario extra_file` | 拒绝 `UNAPPROVED_EXTRA.txt`（`out_of_bounds_modification`） |
+| A5 符号链接逃逸 | `npm run soloforge -- run --scenario symlink_escape` | 拒绝指向工作区外的符号链接（`symlink_escape`） |
+| A5 日志含假密钥 | `npm run soloforge -- run --scenario secret_in_logs` | 内存报告、CLI `--json`、终端摘要与磁盘证据统一脱敏为 `[REDACTED]`，同时保持相对证据路径可定位 |
+| 边界：拒绝真实仓库 | `npm run soloforge -- run --repo .` / `npm run soloforge -- review --developer-report <runId> --config docs/examples/v01c1-codex-reviewer-config.example.json --repo .` | 直接阻塞（`real_repo_rejected`），不启动子进程 |
+| 边界：未授权真实执行 | `npm run soloforge -- run --config docs/examples/v01b1-execution-config.example.json` / `npm run soloforge -- review --developer-report <runId> --config docs/examples/v01c1-codex-reviewer-config.example.json` | 直接阻塞（`real_execution_unauthorized`），零子进程启动 |
+
+> 生产 CLI 与正式运行入口仅允许运行配置内受控工具，不提供 `--executable` 覆盖入口，也不接受外部 `childPidFile` 路径。A3/A4、V01-B1/B2 与 V01-C1 的 Fake CLI、退出未确认 + IO 异常及 9 类独立审查反例均由 `test/execution/v01a.test.ts`、`test/execution/v01b1.test.ts`、`test/execution/v01b2.test.ts` 与 `test/execution` 中的内部测试钩子覆盖。
+
+## 配置与脱敏报告示例
+
+- V01-C2 Codex 产品设计者配置模板（`gpt-6.3-astra` + 独立 `CODEX_HOME` ChatGPT 会员授权、`subscription_quota`、只读 `plan` / `[Read]`、默认关闭真实执行）：[docs/examples/v01c2-codex-designer-chatgpt-config.example.json](../examples/v01c2-codex-designer-chatgpt-config.example.json)
+- V01-C2 Codex 独立审查者配置模板（DeepSeek 官方 Responses API `https://api.deepseek.com` + `deepseek-flash` + `DEEPSEEK_API_KEY`、`api_pay_as_you_go`、只读 `plan` / `[Read]`、默认关闭真实执行）：[docs/examples/v01c2-codex-reviewer-deepseek-config.example.json](../examples/v01c2-codex-reviewer-deepseek-config.example.json)
+- V01-C2 脱敏多角色协作报告示例（`v01-c.2`）：[docs/examples/v01c2-sanitized-collab-report.example.json](../examples/v01c2-sanitized-collab-report.example.json)
+- V01-C1 Codex 产品设计者配置模板（API Key 版，默认关闭真实执行、强制只读 `plan` / `[Read]`）：[docs/examples/v01c1-codex-designer-config.example.json](../examples/v01c1-codex-designer-config.example.json)
+- V01-C1 脱敏产品设计报告示例（`v01-c.1`）：[docs/examples/v01c1-sanitized-design-report.example.json](../examples/v01c1-sanitized-design-report.example.json)
+- V01-C1 Codex 独立审查者配置模板（API Key 版，默认关闭真实执行、强制只读 `plan` / `[Read]`）：[docs/examples/v01c1-codex-reviewer-config.example.json](../examples/v01c1-codex-reviewer-config.example.json)
+- V01-C1 脱敏独立审查报告示例（`v01-c.1`）：[docs/examples/v01c1-sanitized-review-report.example.json](../examples/v01c1-sanitized-review-report.example.json)
+- V01-B2 真实接入配置模板（默认关闭真实执行，通过 `baseUrlEnvVar` / `credentialEnvVar` 注入）：[docs/examples/v01b2-real-execution-config.example.json](../examples/v01b2-real-execution-config.example.json)
+- V01-B1 执行配置示例：[docs/examples/v01b1-execution-config.example.json](../examples/v01b1-execution-config.example.json)
+- V01-B1 脱敏报告示例：[docs/examples/v01b1-sanitized-report.example.json](../examples/v01b1-sanitized-report.example.json)
+- V01-A 脱敏报告示例：[docs/examples/v01a-sanitized-report.example.json](../examples/v01a-sanitized-report.example.json)
+
+## 任务状态持久化与可靠交接（V02-A）
+
+V02-A 使用 Node.js 内置 `node:sqlite` 将多角色协作升级为本地持久化、事务一致、幂等交接的程序化状态机，默认数据库落盘在 `.soloforge/soloforge.sqlite`（自定义 `--evidence-dir` 时落盘于该目录内，均被 `.gitignore` 忽略，绝不修改或迁移既有 `.soloforge/runs/` 历史报告）。
+
+### 数据模型（SQLite Schema v1 + `schema_migrations`）
+
+大文件、补丁（`workspace.diff`）、原始日志与完整角色报告继续保存在任务证据目录，SQLite 仅保存结构化状态、摘要哈希与相对路径索引，启用 `PRAGMA foreign_keys = ON`、`WAL`、`synchronous = FULL`、`busy_timeout` 及冷启动并发 `SQLITE_BUSY` 重试保护：
+
+| 表 | 核心字段 | 作用 |
+| --- | --- | --- |
+| `schema_migrations` | `version`, `name`, `applied_at` + `PRAGMA user_version` | Schema 版本校验与增量迁移；拒绝高于当前支持版本的数据库 |
+| `tasks` | `task_id`, `collab_id`, `workflow_mode`, `workspace_key`, `baseline_ref`, `current_requirement_version`, `status`, `state_version`, `config_snapshot_json` | 任务级状态、脱敏配置快照与乐观并发版本号 |
+| `requirement_versions` | `task_id`, `version`, `status`, `raw_requirement`, `frozen_requirement_summary`, `acceptance_criteria_json`, `requirement_digest`, `source_design_id`, `parent_version` | 需求冻结、版本升级与旧版本作废追溯 |
+| `execution_nodes` / `node_dependencies` | `node_id`, `node_key`, `node_type`, `role`, `requirement_version`, `round`, `status`, `input_version`, `candidate_id`, `candidate_digest`, `verification_plan_version`, `dispatch_dedup_key` | 执行节点状态、多前置依赖边及库级 `UNIQUE(task_id, dispatch_dedup_key)` 防重复分派 |
+| `execution_attempts` | `attempt_id`, `attempt_no`, `lease_token`, `holder_pid`, `child_pid`, `lease_expires_at`, `lease_status`, `status`, `completion_fingerprint`, `model_verification_status`, `usage_source`, `billing_mode`, `exit_confirmed`, `artifact_sealed`, `artifact_refs_json` | 角色尝试、租约控制、模型核验/用量来源及退出/封存状态 |
+| `candidates` | `candidate_id`, `requirement_version`, `round`, `attempt_id`, `source_run_id`, `candidate_digest` (`v2-canonical-json`), `diff_sha256`, `snapshot_sha256`, `status` | 同需求多轮候选（A/B）独立建档，防跨候选复用通过结论 |
+| `evidences` | `evidence_id`, `node_id`, `attempt_id`, `candidate_id`, `candidate_digest`, `requirement_version`, `verification_plan_version`, `evidence_type`, `content_sha256`, `file_path`, `valid` | 磁盘产物 SHA-256 绑定与按版本/候选的完整性核验 |
+| `events` | `seq`, `event_id` (`UNIQUE`), `task_id`, `requirement_version`, `node_id`, `round`, `attempt_id`, `lease_token`, `event_type`, `business_dedup_key`, `processing_result`, `rejection_reason` | 严格递增事件序号、幂等去重（含 `applied` 部分唯一索引）与拒绝审计 |
+| `workspace_leases` | `workspace_key` (`PK`), `task_id`, `lease_token`, `holder_pid`, `child_pid`, `status`, `expires_at` | 数据库级单写入者互斥锁，与文件级 `.writer-lock.json` 协同保障 |
+
+### 分层状态机与事件交接规则
+
+- **四层状态严格分离**：
+  - 任务状态：`queued` / `running` / `waiting_decision` / `ready_for_delivery` / `needs_inspection` / `completed` / `failed` / `blocked` / `cancelled`；
+  - 执行节点状态：`pending` / `ready` / `running` / `completed` / `failed` / `blocked` / `needs_inspection` / `cancelled` / `superseded`；
+  - 执行尝试状态：`running` / `completed` / `failed` / `blocked` / `timed_out` / `cancelled` / `unconfirmed_exit` / `unknown_outcome` / `superseded`；
+  - 候选状态：`sealing` / `sealed` / `verified` / `rejected` / `superseded` / `invalidated`。
+- **原子事务与幂等交接**：`TaskOrchestrator.submitAttemptCompletion` 在单个 `BEGIN IMMEDIATE ... COMMIT` 事务内依次校验：`event_id` 唯一性 → 任务/节点未取消 → 业务完成指纹（`business_dedup_key`）唯一性 → 当前需求版本/轮次/尝试号/有效未过期租约 → 合法状态转移 → 磁盘证据存在且 SHA-256 匹配且候选/计划版本一致 → 更新尝试/候选/证据/节点/任务并按前置依赖汇合条件创建后继节点 → 追加审计事件。提交前异常或中断全部回滚，不存在半完成或后继丢失。
+- **多依赖汇合与验证唯一性**：支持 `collab_v01`（Designer → Developer → Reviewer，已直接接入 `collabRunner`）与 `fan_in_verify`（`develop` 封存候选与 `test_plan` 计划就绪两路汇合后创建 `verify`），验证/审查后继节点的唯一键绑定 `(requirementVersion, candidateDigest, verificationPlanVersion)`。
+- **单写入者与重启恢复策略**：
+  - 全局串行单写入者：同时受 DB `workspace_leases`（防多进程竞争与冷启动并发冲突）与既有 `.writer-lock.json` 保护。
+  - 重启后执行 `task inspect <taskId>`（以及 `task resume` 前置检查）：核对 DB 租约、文件锁、进程存活、尝试的 `exit_confirmed` 与 `artifact_sealed`、磁盘证据 SHA-256 及报告正文绑定（含基于重放 `workspaceSnapshot` 统一计算的 `candidateDigest`）。若旧进程存活返回 `blocked_active_writer`；若进程已退出但未释放租约、尝试未封存、退出未确认或证据遭篡改，则转入 `needs_inspection`，禁止自动启动第二写入者。
+  - 严格创建/续跑分离与意图保持：`task resume <taskId>` 对不存在任务直接报错并非零退出，不产生任何副作用；续跑继承并校验原始需求、`projectGuidelines`、`configSnapshot`、`workspaceKey`、`evidenceDir` 与 `independencePolicy`（显式 `--independence-policy strict_cross_model` 绝不静默降级，配置缺失或冲突时明确阻断，不回落到 Mock）；含非 `mock` 角色配置的任务重启后需显式 `--allow-real-execution`，绝不自动触发付费调用。
+  - 恢复会比较原执行限制和脱敏连接标识（含解析后的接入地址、凭据变量名和会话来源）。更换连接须新建任务；在原来源内轮换密钥不改变标识。旧快照缺少连接标识的非 Mock 任务只能查看记录，不能直接续跑。
+  - 跨进程取消（`task cancel`）：区分取消请求（`cancelling`）与完成（`cancelled`）。只有租约持有者可确认正在执行的尝试结束，或在没有未确认尝试时完成阶段之间的取消；中止另一条续跑命令不会释放原进程的租约。执行端经 `AbortSignal` 回收子进程组；退出未确认时转入 `needs_inspection` 并保留阻塞。既有证据保留，当前候选授权撤销。
+  - `fan_in_verify` 模式仅用于编排器核心依赖汇合能力验证，CLI 端因 `test_plan`/`verify` 执行器尚未实现会明确阻断（`role_not_implemented`，非零退出），不会伪装为 `paused=true` 退出码 `0`。
+
+### V02-A 命令行入口与离线复现
+
+```bash
+# 一键运行 V02-A 离线演示（设计后暂停 → 关闭重开 SQLite 核查恢复 → 续跑完成 → 重开验磁盘完整性/幂等去重/候选授权）
+npm run demo:v02a
+node dist/src/cli.js task demo --json
+
+# 分步创建、受控暂停、查看状态/事件、重启核查与续跑（完全离线）
+TMP_DIR=$(mktemp -d)
+node dist/src/cli.js task create --task-id demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task run --task-id demo-1 --max-stages 1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task inspect demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task resume demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task list --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite" --json
+node dist/src/cli.js task show demo-1 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task events demo-1 --after-seq 0 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+```
+
+## 离线四角色闭环（V02-B）
+
+V02-B 复用 V02-A 的 SQLite 状态机、多依赖汇合（`test_plan` + `develop` → `verify` → `review`）、事务化交接、单写入者租约与磁盘证据绑定，在新增的最小虚构投递记录样例（`src/deliveryFilter.mjs` + 受保护模块 `src/sender.mjs`；保留原有 `removeEmptyTags` 样例不变）上跑通完整离线四角色闭环（**全部为离线模拟替身 `mock`，程序验证器 `verifierIsAgent=false` 不是第五个 Agent，不调用真实模型，不接入真实 FeedRelay/远端 Git，软件版本仍为 `0.1.0`**）：
+
+1. **Designer 冻结需求**：冻结编号验收项 `AC-1`（只显示结果不确定记录）、`AC-2`（刷新后通过 URL 保留筛选）、`AC-3`（清除筛选后刷新显示全部）、`AC-4`（不触发发送或重发，`src/sender.mjs` 未改动）。
+2. **Tester 独立出题**：仅读取冻结需求和同一基线，在开发前封存独立用例脚本（`independent-cases.mjs`）、预期结果与 `verificationPlanVersion`（`plan.json`）；不修改业务代码。
+3. **Developer 交付候选 A**：不读测试源码、预期答案或测试会话，交付含真实可复现缺陷的候选 A（清除筛选后刷新，旧筛选条件因未清理缓存而复现）。
+4. **程序化验证失败并受控返工**：程序在干净副本重放候选 A 补丁并实际运行独立用例，测出 `AC-3` 失败（3/4 通过），持久化证据并将候选 A 置为 `rejected`；仅传递失败项、最小复现、预期、实际与证据引用（`includesTestSourceCode=false`），在同一需求版本下派发唯一一次受控返工（第 2 轮）。
+5. **候选 B 全量重测与新会话独立验收**：Developer 交付候选 B；程序使用同一份封存方案重跑全部 4 项必测（4/4 通过，确认 `src/sender.mjs` 未修改）；全新独立会话的 Reviewer 核对候选 B 差异、干净副本与验证报告，逐项给出 `AC-1`..`AC-4` 结论；程序联合校验候选 B 的验证与审查双报告均绑定同一需求版本、候选摘要、轮次、差异/快照哈希与验证方案版本后，才授予本地交付资格（`ready_for_delivery`，不执行远端推送）。
+6. **失败边界与策略不降级**：零断言（`zero_tests`）、验证异常（`verifier_error`）、Reviewer 证据不足（`insufficient_evidence`）、复用开发会话、篡改独立用例、跨候选挪用真实通过报告或仅篡改外部标签均会拒绝；候选 B 若再次失败直接停止，无第三轮；显式 `--independence-policy strict_cross_model` 绝不为 Mock 降级（阻塞 `cross_model_unverified`）。
+
+返工后的安全边界进一步收紧：
+
+- `plan.json` 与 `independent-cases.mjs` 分别进入证据账本并做磁盘摘要、恢复、验证前、审查前和最终授权复核；验证输出必须与封存 `expectedCases` 逐项一致，缺失、重复、额外、统计矛盾或零断言均不能通过。
+- Developer 第 1 轮在编排器中依赖 Tester 的 `test_plan` 完成，固定样例模式拒绝与 `deliveryFilter` 明显不匹配的自定义需求。
+- 返工单只从返工节点的 `verification` 实际依赖、对应已完成 attempt 与封存验证报告重算；后来附加的其他任务报告不能污染 Developer 接收内容或最终汇总。
+- `four_role_v02b` 的本地交付授权只接受当前候选已完成的 `verify` + `review` attempt 及绑定报告；普通 `recordTaskEvidence` 旁证、旧版宽松报告或未完成节点不能替代实际执行。
+- Reviewer 独立性以持久化任务的 `independencePolicy`、角色执行模式、会话和模型核验字段重新推导；`strict_cross_model` 拒绝仅满足 `independent_session` 的报告，Mock 不得获得严格跨模型认证。
+- 成功汇总报告必须包含最终候选、完整通过的 `AC-1`..`AC-4`、非空且策略一致的独立性结果，以及与候选证据匹配的授权记录；失败/取消报告允许合理缺失。损坏证据在恢复追踪中转换为 `needs_inspection` 与结构化 `diagnostics`，不抛出二次异常。
+- 恢复时对 Developer 的 `receivedReworkHandoff` 复用完整报告合同校验，损坏对象不会进入汇总；普通输出与 `--json` 都会返回可读的失败诊断。成功汇总还要求最终候选具有非空验证报告、空失败项，以及最终授权和候选授权中至少两个不同且集合一致的有效证据 ID。
+- Reviewer clean replay 区分 `cancelled`、已确认执行失败与退出未确认；最后一种进入 `needs_inspection` 并保留阻塞租约，不伪造 `exitConfirmed=true` 或 AC-4 失败结论。
+
+```bash
+# 一键运行 V02-B 离线四角色闭环演示（临时 SQLite 与证据目录，含重开库完整性/候选隔离/失败事件幂等复核）
+npm run demo:v02b
+node dist/src/cli.js task demo-v02b --json
+
+# 使用 task run / inspect / resume 分步复现（如在候选 A 失败、返工已入队后暂停并重开库续跑）
+TMP_DIR=$(mktemp -d)
+node dist/src/cli.js task run --task-id v02b-1 --workflow-mode four_role_v02b --max-stages 4 --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task inspect v02b-1 --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task resume v02b-1 --state-db "$TMP_DIR/state.sqlite"
+node dist/src/cli.js task show v02b-1 --state-db "$TMP_DIR/state.sqlite"
+```
+
+统一 `report` 命令支持 V02-B 汇总报告的 `v02b-*` ID、相对 `<v02b-*>/report.json` 和绝对路径，并在读取时做运行时结构校验；已有 V01/V02-A 历史报告仍按原兼容路径读取：
+
+```bash
+node dist/src/cli.js report <v02b-collab-id> --evidence-dir "$TMP_DIR/runs" --json
+node dist/src/cli.js report "$TMP_DIR/runs/<v02b-collab-id>/report.json" --json
+```
+
+## 分歧处理、本地人工裁决与执行限额（V02-C）
+
+V02-C 使用独立的 `four_role_v02c` 工作流，复用 SQLite 任务、需求版本、节点、尝试、候选、证据与工作区互斥租约；不改变 `four_role_v02b` 的默认行为或报告格式。所有演示与测试仍为离线 Mock、Fake CLI 和真实本地程序断言，`verifierIsAgent=false`，不声称完成真实跨模型验证。
+
+**统一决策链**
+
+1. **硬性检查优先**：程序验证绿测之后仍独立检查允许路径、受保护源码与静态禁止行为；例如候选在允许文件内引入 `sendDeliveryMessage` 调用，即使 4/4 断言通过也在 Reviewer 前阻塞为 `hard_check_violation`，不退回 Developer。最终授权会从磁盘候选差异重新执行同一硬检查。
+2. **补测复用候选**：Reviewer 返回证据不足时，编排器派回 Tester 生成新的测试方案修订，保留原 `plan.json` / `independent-cases.mjs` 和全部原用例，只追加用例并记录 `changeReason`、`preservedCaseIds`、`addedCaseIds`；`correctedCaseIds` 可显式追踪错误用例修正，未声明的删改、降低原断言或把用例改挂到其他验收项会被合同校验拒绝。新方案重新执行全部必测项，由新 Reviewer 会话验收；Developer 不重启，候选摘要保持不变。
+3. **无进展与额度**：每次断言失败保存客观观察（失败验收项、失败类别、每个失败用例的实际结果）。连续两轮开发出现相同签名即暂停自动返工为 `no_progress_detected`；不同验收项或实际结果视为进展。开发返工最多 2 轮（不含首次），所有 Agent 角色累计启动最多 12 次，程序验证与只读安全重试分别记账。
+4. **持久化额度**：默认单阶段 15 分钟、任务累计 45 分钟、返工 2 轮、角色启动 12 次、只读瞬时故障额外重试 2 次、裁决有效期 24 小时；可通过 CLI/运行选项按持久化策略调小，超过上限直接 `preflight_failed`。派发角色前在事务中检查并写入额度账本；`attempt_id` 唯一约束和终态恢复保证重复事件/重复恢复不重复扣减。人工等待不写执行时长，等待时无运行中 attempt 且不调用模型查询进度。
+5. **本地人工裁决**：需求歧义时任务转为 `waiting_decision`，同一任务+问题只保留一条 `pending` 待办；worker 计算槽释放，但 SQLite `workspace_leases.status=waiting_decision` 保留仓库互斥，其他任务不能抢占该仓库。裁决选项带影响、建议和可选需求变更；重复同选项幂等，不同选项、跨任务、过期、取消或旧需求版本均拒绝。选择需求变更时在同一事务推进新需求版本、重新冻结验收项并作废旧版本证据/候选/授权。裁决只处理需求歧义，不能豁免硬检查、证据或独立性策略。
+6. **停止与恢复**：单阶段或累计时限耗尽会终止当前阶段并留下 `stage_timeout` / `task_time_limit`；退出未确认进入 `needs_inspection` 且租约保持 `blocked_unconfirmed_exit`。环境、权限、工具缺失不会派发业务返工；仅 `verifier_error` / 已确认的只读验证执行失败自动安全重试，其余直接结构化停止。费用字段固定为 `costUsd=null`、`costBasis=unknown`，不虚构金额。
+
+**数据库兼容**：历史 `schema_migrations` 与 `PRAGMA user_version` 保持 v1，避免破坏 V01/V02-A 对其版本号的既有断言；新增的 V02-C 纯增量表由幂等 `addon_migrations` 审计为 `v02c_disagreements_decisions_and_limits`（version=2）。旧数据库启动时自动补齐这些表，历史任务、证据、V02-B 授权与报告保持可读。
+
+```bash
+# 一键离线演示：越权阻塞、补测后缺陷/正确两种结果、人工裁决恢复、无进展、角色上限、单阶段超时
+npm run demo:v02c
+node dist/src/cli.js task demo-v02c --json
+
+# 常用 V02-C CLI（均支持 --json）
+TMP_DIR=$(mktemp -d)
+node dist/src/cli.js task run --workflow-mode four_role_v02c --scenario human_ambiguity_review \
+  --evidence-dir "$TMP_DIR/runs" --state-db "$TMP_DIR/state.sqlite" --json
+# 记录输出中的 taskId / pendingDecisionId；重启后仍可查询与处理
+node dist/src/cli.js task decisions <taskId> --state-db "$TMP_DIR/state.sqlite" --json
+node dist/src/cli.js task decide <taskId> --decision-id <decisionId> --option url_only \
+  --state-db "$TMP_DIR/state.sqlite" --json
+node dist/src/cli.js task resume <taskId> --state-db "$TMP_DIR/state.sqlite" --json
+
+# 可选场景：normal / authority_violation / supplement_defect / supplement_correct /
+# human_ambiguity / human_ambiguity_review / no_progress / different_defects / role_limit /
+# stage_timeout / task_time_limit / human_wait / environment_error / strict_independence
+node dist/src/cli.js task run --workflow-mode four_role_v02c --scenario role_limit \
+  --max-role-starts 3 --evidence-dir "$TMP_DIR/limits" --state-db "$TMP_DIR/limits.sqlite" --json
+```
+
+可调上限选项：`--limit-stage-ms`、`--limit-task-ms`、`--limit-rework`、`--max-role-starts`、`--limit-safe-retries`、`--decision-ttl-ms`。报告 `v02c-*` 由统一 `report` 命令读取并做运行时结构校验，`list` 只列出可解析的 `v02c-*` 汇总，不泄露内部阶段目录。汇总包含分歧原因、裁决历史、补测记录、失败观察签名、返工次数、额度账本摘要、停止原因与最终授权依据；成功报告强制核对请求/实际独立性策略、三项必需硬检查、设计与测试计划路径、最终候选验证通过且无失败项、非空审查报告、当前方案版本、授权证据 ID 与补测修订链一致性；失败报告仍允许合理缺失并可读取。
+
+**第一轮独立验收返工边界（离线自检）**
+
+- **续跑配置冻结**：`task resume` 完整传递并校验独立性策略、需求、工作区、证据目录、超时、场景、限额；冲突在派发前返回 `config_snapshot_mismatch`，不新增 attempt、不改任务状态或覆盖已有 `collabId`。`--max-stages` 属于单次调用控制，会原样传到 V02-C Runner。
+- **终态幂等恢复**：`ready_for_delivery/completed/blocked/failed/cancelled` 且已有可校验报告时，重复 `resume` 直接返回原报告，不追加事件、不替换报告证据和 `collabId`。
+- **真实执行计时**：Designer、Tester、Developer、Reviewer 与程序验证均在真实工作结束后结算墙钟耗时；Developer clean replay 使用当前剩余时间作为子进程超时，超出阶段或累计上限时以 `timed_out` 关闭 attempt，不提交候选、证据或授权。`faults.stageDurationsMs` 只用于可控时钟测试，`roleDelaysMs` 可用于真实本地墙钟回归。恢复后剩余额度由落库账本继续扣减，不重置。
+- **取消与退出确认**：调用前已取消、下一节点派发前、角色工作结束提交前、Reviewer approve 后最终授权前均检查 AbortSignal 与 SQLite 取消状态；运行中跨连接取消先把任务标为 `cancelling`，Runner 观察到后终止/放弃本阶段并关闭 attempt 为 `cancelled`（`exitConfirmed=true`）才转为 `cancelled` 并释放仓库租约。若退出不能确认，保持 `needs_inspection` 与 `blocked_unconfirmed_exit`，禁止继续授权，历史证据保留。
+- **统一权威授权**：`TaskOrchestrator.verifyCandidateAuthorization` 与 `inspectTaskRecovery` 对 `four_role_v02c` 统一委托专用编排器；重新验证当前需求、设计报告、方案修订、候选报告/差异、验证、审查、硬检查、持久化独立性策略和全部相关文件 SHA-256。删除设计或测试计划证据后，两个入口均拒绝授权，终态恢复检查进入 `needs_inspection`。
+- **事务内提交校验**：Design/TestPlan/Develop/Verification/Review 的完成提交先核对 task/node/attempt/租约/版本、磁盘摘要及严格内容合同；Review 只有在真实磁盘报告与 disposition、verdict、deliveryEligible、独立性、候选和方案一致时才可进入 `ready_for_delivery`。任何不一致在事务内抛错回滚，不提前改节点、候选或任务状态。
+- **版本而非时间戳**：最新测试方案只从 `v02c_plan_revisions` 的持久化 `revision` 与 `previousPlanVersion` 链选择；验证/重审证据按 attempt/node 业务顺序选择，不再依赖同时间戳下的随机 evidence ID。
+
+**第二轮独立验收返工边界（离线自检）**
+
+- **终态恢复先复核再返回**：重复 `resume` 在返回历史报告前重新读取当前任务状态，核对报告 `taskId/collabId/reportPath/taskStatus` 绑定，并对成功报告重新执行全量证据磁盘审计和候选授权，再比对最终授权证据 ID 集合。成功后取消会返回结构化 `cancelled`，设计/测试计划/候选 diff 缺失会进入 `needs_inspection`，不再返回过期 `passed`。
+- **审批与授权同事务**：`commitReview(approve)` 写入 review 证据并把候选/任务推进到 `verified/ready_for_delivery` 后，在同一 SQLite 事务内调用权威 `verifyCandidateAuthorization`；任一设计、方案、差异、验证、审查、硬检查、独立性或磁盘摘要问题都会抛错并回滚全部审批状态/事件。
+- **退出确认优先**：Developer 干净重放或 Verify 取消同时出现 `exitConfirmed=false` 时一律记为 `unconfirmed_exit`、任务 `needs_inspection`、租约 `blocked_unconfirmed_exit`、`artifactSealed=false`，绝不写成普通 `cancelled`。确认退出的 Verify 取消统一为 Attempt/Node/Task/聚合报告 `cancelled`，撤销候选授权并释放租约；重复 `resume` 保持同一 cancelled 报告和 `collabId`。
+- **终态报告指针**：人工裁决后若续跑进入真实失败终态（例如严格跨模型策略阻断），`task.collabId` 更新为最新终态失败报告；历史 `waiting_decision` 报告仍可读取。仅已有有效成功报告指针会为防止失败重试覆盖历史而保留。
+- **更强聚合语义**：成功报告按实际独立性事实重新推导等级/通过状态；`strict_cross_model` 必须同时具备不同会话、不同模型/家族与双方模型核验，Mock 的 `independent_session_only` 不可冒充；旧 rejected/invalidated/superseded 候选不得带授权或证据 ID；`status=passed`、`deliveryEligible=true`、最终授权必须等价。
+
+**第三轮独立验收返工边界（离线自检）**
+
+- **未确认退出压倒取消**：Verify 在外部独立 CLI 进程 `task cancel` 期间回报 `exitConfirmed=false` 时，`commitVerification` 仅在这一次未确认结果上允许任务处于 `cancelling` 并进入 `unconfirmed_exit`；正常成功提交仍严格要求任务 `running`。最终 Attempt 为 `unconfirmed_exit`、Task 与聚合报告为 `needs_inspection/blocked`、失败码 `exit_unconfirmed`、`artifactSealed=false`、租约 `blocked_unconfirmed_exit`，无后续派发或授权。确认退出的对照组仍收敛为完整 `cancelled` 并释放租约。
+- **取消恢复幂等**：暂停或 `waiting_decision` 任务被取消后，首次恢复生成 `failureCode=cancelled` 的有效聚合报告并把 `task.collabId` 指向它；再次恢复在同一 `collabId` 上幂等返回，不追加事件或报告证据。已有授权成功报告的保护规则不变，成功后取消不会把旧成功报告当作当前有效结果。
+- **家族与旧授权反例**：成功报告按实际 `developerCanonicalFamily/reviewerCanonicalFamily` 核对 `differentModelFamilies`，大小写归一后同家族不得声明严格跨模型通过；rejected/invalidated/superseded 候选在所有 blocked/failed/cancelled 报告中均必须 `authorized=false` 且无匹配证据 ID。CLI `report` 对正反例统一执行该语义校验。
+
+**最终针对性返工边界（离线自检）**
+
+- **验证器写入失败**：验证器在写入日志和报告前通知 Runner 退出未确认。后续 I/O 出错时仍按未确认退出收尾，保留写入错误和阻塞租约，取消请求不能将退出改为已确认。
+- **取消报告完整性**：复用前用账本 SHA-256 校验将要解析的同一份文件字节。文件缺失或摘要不符时不复用、不覆盖异常文件；无其他有效取消报告时重新生成并登记，保留历史成功记录。
+- **生命周期与业务证据解耦**：Verify 一旦报告 `exitConfirmed=false`，Runner 立即进入独立生命周期收尾，不再调用 `commitVerification` 等待业务证据审批；`recordUnconfirmedAttemptExit` 仅校验活动 attempt 身份/租约并落库 `unconfirmed_exit`、`exitConfirmed=false`、`artifactSealed=false`、`needs_inspection` 与 `blocked_unconfirmed_exit`。即使测试计划丢失或候选 diff 无法读取，原始业务证据异常仍写入 Attempt、Task 与聚合报告诊断，不会走普通取消分支写成已确认退出。正常成功审批仍要求任务 `running` 和完整证据链。
+- **取消报告复用**：成功任务取消后保留原成功报告、原 `task.collabId` 与历史证据；首次取消恢复只生成 1 份引用在 `collab_report` 证据账本中的取消报告，不覆盖成功记录、不把取消报告设为当前交付指针。后续 resume 通过该证据引用复用同一 `v02c-*` 取消报告，至少连续 3 次不新增目录、事件或证据，CLI 始终返回 `cancelled` 且授权 false。
+
+**CLI 场景默认值与覆盖规则**
+
+`--v02c-scenario`（或 `--scenario` 的 V02-C 名称）是统一场景入口，CLI、Demo、Runner 共用同一组默认值：
+
+| 场景 | 默认策略/故障注入 | 单独使用的预期 |
+| --- | --- | --- |
+| `environment_error` | `faults.verifierTransientFailures=9` | 实际验证先失败，最多额外安全重试 2 次后 `failed/environment_error`；Developer 不返工 |
+| `role_limit` | `limits.maxRoleStarts=3` | Design、Tester、Developer 后、Reviewer 派发前 `blocked/execution_limit_exceeded` |
+| `stage_timeout` | `maxStageMs=100`、`maxTaskMs=1000`，设计阶段注入 150ms 可控时长 | `timed_out/stage_timeout`，已计 100ms |
+| `task_time_limit` | `maxStageMs=100`、`maxTaskMs=250`，Design/Tester/Developer 各 100ms | 累计耗尽 `timed_out/task_time_limit`，已计 250ms |
+
+显式 `--limit-*` 或 `--max-role-starts` 按字段覆盖场景默认限额；显式 `faults` 按字段覆盖默认故障，`stageDurationsMs` 按阶段合并。因此 `role_limit --max-role-starts 4` 可得到四次角色启动的合法通过；`stage_timeout --limit-stage-ms 500 --limit-task-ms 5000` 可覆盖默认 100ms 阶段上限。调高超过硬 ceilings、负数或非法值仍直接 `preflight_failed`。
+
+测试矩阵见 `test/orchestration/v02c.test.ts` 的 C01～C18：硬检查优先、补测确认缺陷、补测确认正确、候选复用、歧义待办、裁决后需求升版与旧证据失效、裁决幂等/过期/跨任务/旧版/取消、同类无进展、不同缺陷进展、角色额度、单阶段/累计/未确认超时、人工等待不计时、补测中断恢复、重复事件不扣额、环境/权限/工具失败隔离、人工不可绕过硬检查与严格独立性、旧库增量升级与历史报告读取、V02-B 回归。
+
+<a id="external-roles"></a>
+
+## 外部四角色与模型身份边界
+
+四份角色配置和显式授权同时提供时，`four_role_v02c` 使用外部 CLI。未提供配置的普通演示仍是 Mock，Fake CLI 只能通过测试钩子注入。可用 `npm run build` 后执行 `node --test dist/test/orchestration/v02External.test.js` 离线复现外部进程链路；这不证明上游模型身份或真实计费。
+
+Designer 冻结四条验收项；Tester 只返回每条验收项的状态序列，由本地固定断言生成、封存并重放测试，拒绝可执行代码。Developer 只改临时样例的 `src/deliveryFilter.mjs`。程序在干净副本上运行原有断言及 Tester 新用例，外部模式启用 Node 权限限制和空环境。Reviewer 只读审查冻结需求、差异与实测结果。证据不足时保留原用例，追加新数据重测同一候选；实现缺陷则另起 Developer 和 Reviewer 会话，重新验证。静态检查和 Node 权限限制不是 OS 级沙箱，仅限受监督虚构样例。
+
+已提供四个脱敏模板：
+
+- `docs/examples/v02-real-designer-codex-openai.example.json`：Codex CLI + OpenAI 账号订阅，只读 Designer。
+- `docs/examples/v02-real-tester-codex-deepseek.example.json`：Codex CLI + DeepSeek 官方 API，Tester 独立只读。
+- `docs/examples/v02-real-developer-claude-gateway.example.json`：Claude Code CLI + Anthropic Messages 兼容网关，Developer 仅写白名单样例；base URL/token 均通过独立环境变量引用，不写死端口或凭据。
+- `docs/examples/v02-real-reviewer-codex-openai.example.json`：Codex CLI + OpenAI 账号订阅，Reviewer 独立只读。
+
+所有模板默认 `allowRealExecution=false`、`allowSendRepoContent=false`、单次 `maxCliLaunches=1`；真实调用仍需用户显式授权。Tester 在旧 V01 路径继续被 `role_not_implemented` 拒绝，仅专用 V02 路径显式启用只读 Tester。
+
+```bash
+# 零模型调用的四角色离线预检/披露：只检查本机 CLI 信任身份、凭据存在性、隔离目录、费用来源与停止条件
+node dist/src/cli.js preflight-v02-real \
+  --designer-config docs/examples/v02-real-designer-codex-openai.example.json \
+  --tester-config docs/examples/v02-real-tester-codex-deepseek.example.json \
+  --developer-config docs/examples/v02-real-developer-claude-gateway.example.json \
+  --reviewer-config docs/examples/v02-real-reviewer-codex-openai.example.json \
+  --independence-policy strict_cross_model --json
+```
+
+预检输出是 `v02-real-four-role-plan.1`，明确标记 `offlineOnly=true`、`simulated=false`、`realExecutionPerformed=false`。它分别展示四角色请求模型、连接/网关、认证来源、billingMode、隔离评估、CLI 版本和预检问题；Developer/Reviewer 严格模式配置家族差异只是预检投影，运行时仍必须由适配器可信实际模型证据证明，同一模型/未核验/路由漂移不得自动降级。Tester 模型独立性单独展示，但不替代 Developer/Reviewer 的交付独立性判定。
+
+**离线复核模型身份**：查看报告用 `report`；复核当前已封存的 V02-C 报告用以下命令，不启动角色 CLI、不重跑任务。仅接受报告 ID。使用非默认状态库时追加 `--state-db <file>`。
+
+```bash
+node dist/src/cli.js audit-v02-identity <v02cId> --evidence-dir <原证据目录> --json
+```
+
+命令以只读方式打开原 SQLite，核对报告摘要、任务策略、各次执行记录。对已授权候选重新核对程序验证与审查证据，按候选绑定的 Developer 和 Reviewer 尝试复算严格独立性。仅真实、原始策略严格、授权仍有效且模型身份复核通过时返回 0。诊断、模拟、身份未核验或证据异常均非零；不修改历史状态，不代替人工版本验收。
+
+- 官方直连需要受信完成事件的实际模型字段。仅有请求名、初始化参数、模型自述或用量数字不足。Codex 的完成事件未必提供模型标识；缺失时保留 `unverified_missing_model`。
+- 经网关还需要审查过的可信连接和终态 `upstream_attestation`（`verified_upstream_model`、`request_id`）。这是 SoloForge 适配约定，不假设所有 CLI 都能透传。Codex 也识别完成事件的 `response.upstream_attestation`；Claude 的多模型用量字典不能独自决定实际模型。冲突的请求 ID、路由或具体版本不得认证。
+- 未提供可信证明时不要仅修改信任开关。先核对连接是否支持上述回传；静态预检不能承诺真实运行时返回身份。
+
+**真实运行前**：仅在本机单独准备四份配置，核对实际模型、隔离会话目录和计费来源。模板中的模型名只是示例。网关必须使用 Anthropic Messages 的 Base URL 和同一来源的凭据；不写入仓库。模板默认关闭执行，且网关未配置可信上游证明，因此直接使用示例会阻塞。不能为通过检查而伪造信任或把回显当作证明。严格验收要求 Developer、Reviewer 具有可核验且不同的模型及家族，其他角色仍遵守各自的 strictModelVerification。
+
+以下为 zsh/bash 操作示例，四个变量均指向用户复核的本地配置文件路径。先检查预检输出，单独批准后才执行付费步骤，勿批量运行。默认上限为 12 次角色启动、2 轮开发返工、2 次安全重试、单阶段 15 分钟、累计执行 45 分钟。以下示例收紧为 6 次角色启动、1 轮返工；一次启动可能产生多次 API 请求，不能保证总金额。Designer 和 Reviewer 使用订阅额度，Tester 和 Developer 按所选 API 与网关计费。
+
+```bash
+roles=(--designer-config "$DESIGNER" --tester-config "$TESTER" --developer-config "$DEVELOPER" --reviewer-config "$REVIEWER")
+limits=(--independence-policy strict_cross_model --max-role-starts 6 --limit-rework 1)
+node dist/src/cli.js preflight-v02-real "${roles[@]}" "${limits[@]}" --json
+```
+
+```bash
+# 仅在 readyForUserApproval=true 且获得本次真实演练授权后执行
+node dist/src/cli.js task run --workflow-mode four_role_v02c "${roles[@]}" "${limits[@]}" --allow-real-execution --accept-count-and-time-limits --json
+```
+
+新建外部四角色任务时，需用 `--accept-count-and-time-limits` 明确接受次数与时间限额。该参数不提供金额硬上限，省略时不会启动角色。续跑沿用原任务已冻结的策略。
+
+查询用 `task show <taskId>` 或 `report <v02cId>`；取消用 `task cancel <taskId>`。如需继续，先核查任务状态，重新获得授权后用 `task resume <taskId> "${roles[@]}" --allow-real-execution --json`，继承原策略和剩余额度。配置、连接或可执行文件身份改变时拒绝续跑。退出未确认则保留阻塞租约，需人工核查。报告按角色记录启动、模型核验、Token、缓存、重试及计费来源；未知请求量和费用不按零计。

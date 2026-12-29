@@ -1,3 +1,7 @@
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+import type { Page } from "playwright";
 import { existsSync } from "node:fs";
 import { chromium, type Browser } from "playwright";
 
@@ -25,4 +29,25 @@ export async function launchBrowser(t: { skip(message: string): void }): Promise
   const executable = browserExecutable();
   if (executable.path === null) { t.skip(executable.reason); return null; }
   return chromium.launch({ executablePath: executable.path, headless: true, args: ["--no-sandbox"] });
+}
+
+export async function assertNoHorizontalOverflow(page: Page, label: string): Promise<void> {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+    innerWidth: window.innerWidth,
+  }));
+  assert.ok(
+    metrics.scrollWidth <= metrics.innerWidth + 1,
+    `${label}: horizontal overflow detected (scrollWidth=${String(metrics.scrollWidth)}, innerWidth=${String(metrics.innerWidth)})`,
+  );
+}
+
+export function screenshotWriter(target: string | null, folder: string, scrollToTop: boolean) {
+  return async (page: Page, tempDir: string, name: string): Promise<void> => {
+    const directory = target ?? path.join(tempDir, folder);
+    await mkdir(directory, { recursive: true });
+    if (scrollToTop) await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: path.join(directory, name), fullPage: true });
+  };
 }

@@ -1,9 +1,7 @@
-import type { CandidateAuthorizationResult } from "../stateTypes.js";
-import { V02COrchestrator } from "../v02cOrchestrator.js";
+import type { CandidateAuthorizationResult } from "../storage/stateTypes.js";
+import { V02COrchestrator } from "./fourRole/orchestrator.js";
 import {
-  readEvidenceJsonRecordSync,
-  isFourRoleV02BWorkflow,
-  validateVerificationReportContent,
+  readEvidenceJsonRecordSync, isFourRoleV02BWorkflow, validateVerificationReportContent,
   validateReviewReportContent,
 } from "./reportValidation.js";
 import { TaskEvidenceAudit } from "./evidenceAudit.js";

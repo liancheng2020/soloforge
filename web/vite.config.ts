@@ -1,7 +1,7 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
 import path from "node:path";
-import { DEFAULT_WORKBENCH_DEV_PORT, resolveWorkbenchApiTarget, validateWorkbenchProxyRequest } from "../src/workbenchProxyGuard.js";
+import { DEFAULT_WORKBENCH_DEV_PORT, resolveWorkbenchApiTarget, validateWorkbenchProxyRequest } from "../src/workbench/proxyGuard.js";
 
 const apiTarget = resolveWorkbenchApiTarget(process.env["SOLOFORGE_WORKBENCH_API_TARGET"]);
 

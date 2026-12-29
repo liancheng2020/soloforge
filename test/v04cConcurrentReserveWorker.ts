@@ -1,17 +1,17 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { toRelativeEvidencePath } from "../src/redaction.js";
-import { SqliteStateStore } from "../src/stateStore.js";
+import { toRelativeEvidencePath } from "../src/security/redaction.js";
+import { SqliteStateStore } from "../src/storage/stateStore.js";
 import {
   DELIVERY_FIXTURE_ALLOWED_PATHS,
   DELIVERY_FIXTURE_PROTECTED_PATHS,
   V02B_DEFAULT_RAW_REQUIREMENT,
   V02B_FROZEN_ACCEPTANCE_CRITERIA,
   V02B_FROZEN_REQUIREMENT_SUMMARY,
-} from "../src/v02bFixture.js";
-import type { V02BDesignReport } from "../src/v02bRunner.js";
-import { V02COrchestrator } from "../src/v02cOrchestrator.js";
+} from "../src/orchestration/sealedPlan/fixture.js";
+import type { V02BDesignReport } from "../src/orchestration/sealedPlan/runner.js";
+import { V02COrchestrator } from "../src/orchestration/fourRole/orchestrator.js";
 
 const [dbPath, evidenceDir, taskId, workspaceKey, nodeId, startAtMsRaw] = process.argv.slice(2);
 if (!dbPath || !evidenceDir || !taskId || !workspaceKey || !nodeId || !startAtMsRaw) {

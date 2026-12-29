@@ -1,12 +1,9 @@
-import { isPidAlive } from "../processExecutor.js";
+import { isPidAlive } from "../adapters/processExecutor.js";
 import {
-  canTransitionNode,
-  canTransitionTask,
-  type EvidenceIntegrityCheck,
-  type RecoveryInspectionResult,
-} from "../stateTypes.js";
-import { V02COrchestrator } from "../v02cOrchestrator.js";
-import { readWriterLockState } from "../writerLock.js";
+  canTransitionNode, canTransitionTask, type EvidenceIntegrityCheck, type RecoveryInspectionResult,
+} from "../storage/stateTypes.js";
+import { V02COrchestrator } from "./fourRole/orchestrator.js";
+import { readWriterLockState } from "../storage/writerLock.js";
 import { isFourRoleV02BWorkflow, hasNonMockRoleInConfigSnapshot } from "./reportValidation.js";
 import { TaskEvidenceAudit } from "./evidenceAudit.js";
 
