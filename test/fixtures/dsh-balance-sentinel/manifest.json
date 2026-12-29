@@ -1,0 +1,29 @@
+{
+  "schemaVersion": "v05c-fixture-manifest.1",
+  "name": "dsh-balance-sentinel",
+  "version": "0.1.6",
+  "license": "MIT",
+  "sourceRepository": "https://github.com/liancheng2020/dsh-balance-sentinel",
+  "fileCount": 19,
+  "files": {
+    "package.json": "46963d594eb7d7650abba1df24f124197e2888576892135c52ba260e6ada03c3",
+    "index.js": "f10563489a216cfeda324bb896eed5f8a288267fe88ca2c7ccc5ff0d69727541",
+    "client.js": "6803a78ddab07284e3c855f2f1d8d587eb54d565f5d51b93f0cb11aa12facf6c",
+    "cordis.patch.yml": "83b3eafb402b686451ed1bc3b52f49245105bed905b82e2e29f7c2583c3f1b91",
+    "icon.svg": "fa74d73390903e2dab32354df4559336f538694198419aa7850f3ba977965d58",
+    "README.md": "60a55e7650d1050c7c12b59d0f08b8554e41337f74b1566dbc50efacf850f8ab",
+    "LICENSE": "081d23d4bdf165646fc134a0a5dd5adf645b5d53a739210b164c382934b1370f",
+    "lib/balance.js": "6e02a5edd0f8885ff0b9f13f33d56e2da90586d4fcf99c7bb193b36de81e0901",
+    "lib/localapi.js": "185bee7197f6cd99165edfa3b4e58663bfa681b5501a0dd0cd86024997463a60",
+    "lib/notify.js": "2bce2a61553d116d4280514d8990f29f4d09ffa480e9bfd5fda6286ea20e1789",
+    "lib/state.js": "9138285ec1e6d012e548781dc5901f26738e0d38e8541173096cb52a1a5b8722",
+    "lib/time.js": "3f8ce2154d96df22dc4928350d1f98d9818252888a43f60eea6a2185c0f47bb6",
+    "scripts/make-icon.mjs": "d40cff383d32e0a79884fffbf8082eda65adb13b8b0f2ad7a7030903d4ddb326",
+    "scripts/selftest-client.mjs": "45659798da0e77b46309da66a62d29bca99846f9c9e883f16c52cafc07494c18",
+    "scripts/selftest.mjs": "91b842552d448a6fadad41d3c26926b92309724a5fb7763f755ff3a1cb2f8d12",
+    "scripts/verify-dedup.mjs": "574709cdcaf6d71c179cb391b9c9120c65d565bf22dc641a8a4f576fddf31827",
+    "scripts/verify-market.mjs": "148cdafc808c73c706588de3cb39bb03807d2c5def29ac2b32076f2d25ff51ab",
+    "locale/en.json": "bd4c49df02b1e5787d731edafd9bd300395cb63d7a92907899601ee20d10ad40",
+    "locale/zh.json": "85ed3908b72b969774dde19bc2fe136393eeee5335dd427db3a99bd2522f2c13"
+  }
+}

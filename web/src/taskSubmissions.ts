@@ -53,7 +53,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isIntent(value: unknown): value is PendingTaskIntent {
   if (!isRecord(value) || typeof value["projectId"] !== "string" || typeof value["title"] !== "string" ||
       typeof value["requirement"] !== "string" || (value["constraints"] !== null && typeof value["constraints"] !== "string") ||
-      (value["executionMode"] !== "offline_mock_fixture" && value["executionMode"] !== "isolated_project_practice") || !isRecord(value["budgets"]) || !isRecord(value["overrides"])) return false;
+      (value["executionMode"] !== "offline_mock_fixture" && value["executionMode"] !== "isolated_project_practice" && value["executionMode"] !== "supervised_delivery") || !isRecord(value["budgets"]) || !isRecord(value["overrides"])) return false;
   const budgets = value["budgets"];
   return ["maxStageMs", "maxTaskMs", "maxReworkRounds", "maxRoleStarts", "maxSafeRetries"]
     .every((key) => typeof budgets[key] === "number" && Number.isSafeInteger(budgets[key]));

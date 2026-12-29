@@ -41,6 +41,11 @@ import {
   validateV02BVerificationReportContent,
 } from "./v02bContracts.js";
 import { resolveTaskPathPolicy } from "./pathPolicy.js";
+import {
+  matchesInitialProfileCriteria,
+  parseProjectProfileBinding,
+  validateProfileVerificationEvidenceContent,
+} from "./projectProfileVerifier.js";
 import type { V02BReviewReport } from "./v02bRunner.js";
 import type { V02BMinimalFailureHandoff, V02BSealedTestPlan, V02BVerificationReport } from "./v02bVerifier.js";
 import {
@@ -324,6 +329,8 @@ export interface V02CVerificationCommitInput {
   readonly reportRelPath: string;
   readonly reportSha256: string;
   readonly diffText: string;
+  readonly profileEvidenceRelPath?: string;
+  readonly profileEvidenceSha256?: string;
 }
 
 export interface V02CPauseAttemptForDecisionInput {
@@ -2508,6 +2515,9 @@ export class V02COrchestrator {
         input.evidence.contentSha256,
         "design report",
       );
+      if (!matchesInitialProfileCriteria(context.task.configSnapshot, context.node.requirementVersion, input.acceptanceCriteria)) {
+        throw new Error("Completion rejected: initial acceptance criteria differ from the workbench binding.");
+      }
       const parsedDesign = readJsonRecordSync(this.evidenceBaseDir, input.evidence.filePath);
       if (!parsedDesign.ok) throw new Error(`Completion rejected: ${parsedDesign.reason}`);
       const pathPolicy = resolveTaskPathPolicy(context.task);
@@ -2999,6 +3009,74 @@ export class V02COrchestrator {
       if (sha256(actualDiff) !== storedCandidate.diffSha256 || actualDiff !== input.diffText) {
         throw new Error("Completion rejected: verification diff content does not match the sealed candidate diff.");
       }
+      const projectProfile = parseProjectProfileBinding(context.task.configSnapshot);
+      let profileEvidenceEntry: EvidenceInput | null = null;
+      if (
+        projectProfile !== null &&
+        (report.passed || (report.exitConfirmed && report.status !== "cancelled") || input.profileEvidenceRelPath !== undefined)
+      ) {
+        if (projectProfile.baselineSha !== context.task.baselineRef) {
+          throw new Error(
+            `Completion rejected: project profile baselineSha (${projectProfile.baselineSha}) does not match task baselineRef (${context.task.baselineRef}).`,
+          );
+        }
+        if (
+          typeof input.profileEvidenceRelPath !== "string" ||
+          input.profileEvidenceRelPath.trim().length === 0 ||
+          typeof input.profileEvidenceSha256 !== "string" ||
+          input.profileEvidenceSha256.trim().length === 0
+        ) {
+          throw new Error("Completion rejected: project-profile task verification requires sealed profile_verification_evidence.");
+        }
+        this.verifyCompletionFileOrThrow(
+          input.profileEvidenceRelPath,
+          input.profileEvidenceSha256,
+          "profile verification evidence",
+        );
+        const parsedProfile = readJsonRecordSync(this.evidenceBaseDir, input.profileEvidenceRelPath);
+        if (!parsedProfile.ok) {
+          throw new Error(`Completion rejected: ${parsedProfile.reason}`);
+        }
+        const profileCheck = validateProfileVerificationEvidenceContent(parsedProfile.record, {
+          commands: projectProfile.commands,
+          taskId: context.task.taskId,
+          projectId: projectProfile.projectId,
+          baselineSha: context.task.baselineRef,
+          requirementVersion: context.node.requirementVersion,
+          verificationPlanVersion: report.verificationPlanVersion,
+          verifyId: report.verifyId,
+          nodeId: node.nodeId,
+          attemptId: context.attempt.attemptId,
+          candidateId: storedCandidate.candidateId,
+          candidateDigest: storedCandidate.candidateDigest,
+          diffSha256: storedCandidate.diffSha256,
+          snapshotSha256: storedCandidate.snapshotSha256,
+          expectedPassed: report.passed,
+        });
+        if (!profileCheck.ok) {
+          throw new Error(`Completion rejected: profile verification evidence failed validation: ${profileCheck.reason}`);
+        }
+        profileEvidenceEntry = {
+          evidenceType: "profile_verification_evidence",
+          filePath: input.profileEvidenceRelPath,
+          contentSha256: input.profileEvidenceSha256,
+          candidateId: candidate.candidateId,
+          candidateDigest: candidate.candidateDigest,
+          requirementVersion: node.requirementVersion,
+          verificationPlanVersion: report.verificationPlanVersion,
+          summary: {
+            projectId: profileCheck.evidence.projectId,
+            baselineSha: profileCheck.evidence.baselineSha,
+            verifyId: profileCheck.evidence.verifyId,
+            verifiedCandidateTreeSha: profileCheck.evidence.verifiedCandidateTreeSha,
+            passed: profileCheck.evidence.passed,
+            postCommandMutationDetected: profileCheck.evidence.postCommandMutationDetected,
+            mutatingStep: profileCheck.evidence.mutatingStep,
+          },
+        };
+      } else if (input.profileEvidenceRelPath !== undefined || input.profileEvidenceSha256 !== undefined) {
+        throw new Error("Completion rejected: unexpected profile_verification_evidence on non-project-profile task.");
+      }
       const assertionFailure = !report.passed && report.failureCode === "assertion_failed";
       const outcome: V02CFinishAttemptInput["outcome"] = !report.exitConfirmed
         ? "unconfirmed_exit"
@@ -3011,6 +3089,28 @@ export class V02COrchestrator {
               : assertionFailure
                 ? "failed"
                 : "failed";
+      const verificationEvidences: EvidenceInput[] = [
+        {
+          evidenceType: "verification_report",
+          filePath: input.reportRelPath,
+          contentSha256: input.reportSha256,
+          candidateId: candidate.candidateId,
+          candidateDigest: candidate.candidateDigest,
+          requirementVersion: node.requirementVersion,
+          verificationPlanVersion: report.verificationPlanVersion,
+          summary: {
+            passed: report.passed,
+            totalTests: report.totalTests,
+            passedTests: report.passedTests,
+            failedTests: report.failedTests,
+            failedCriteria: [...new Set(report.cases.filter((item) => !item.passed).map((item) => item.criterionId))],
+            failureCode: report.failureCode,
+          },
+        },
+      ];
+      if (profileEvidenceEntry !== null) {
+        verificationEvidences.push(profileEvidenceEntry);
+      }
       const finished = this.finishAttemptInternal({
         taskId: node.taskId,
         nodeId: node.nodeId,
@@ -3032,27 +3132,10 @@ export class V02COrchestrator {
             reportPath: report.evidence.reportPath,
             stdoutPath: report.evidence.stdoutPath,
             stderrPath: report.evidence.stderrPath,
+            ...(input.profileEvidenceRelPath !== undefined ? { profileEvidencePath: input.profileEvidenceRelPath } : {}),
           },
         },
-        evidences: [
-          {
-            evidenceType: "verification_report",
-            filePath: input.reportRelPath,
-            contentSha256: input.reportSha256,
-            candidateId: candidate.candidateId,
-            candidateDigest: candidate.candidateDigest,
-            requirementVersion: node.requirementVersion,
-            verificationPlanVersion: report.verificationPlanVersion,
-            summary: {
-              passed: report.passed,
-              totalTests: report.totalTests,
-              passedTests: report.passedTests,
-              failedTests: report.failedTests,
-              failedCriteria: [...new Set(report.cases.filter((item) => !item.passed).map((item) => item.criterionId))],
-              failureCode: report.failureCode,
-            },
-          },
-        ],
+        evidences: verificationEvidences,
       });
       const evidenceRefs = [input.reportRelPath, candidate.diffPath];
       if (!report.exitConfirmed) {

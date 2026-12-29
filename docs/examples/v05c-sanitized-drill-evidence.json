@@ -1,0 +1,321 @@
+{
+  "schemaVersion": "v05c-sanitized-drill-evidence.2",
+  "generatedBy": "SOLOFORGE_PRINT_DRILL=1 node --test --test-concurrency=3 dist/test/v05*.test.js",
+  "offlineOnly": true,
+  "simulated": true,
+  "realModelCalled": false,
+  "realRemotePushed": false,
+  "fixtureSource": {
+    "package": "dsh-balance-sentinel",
+    "version": "0.1.6",
+    "license": "MIT",
+    "fileCount": 19,
+    "manifestPath": "test/fixtures/dsh-balance-sentinel/manifest.json"
+  },
+  "drills": {
+    "balanceSentinelNodeEsm": {
+      "taskId": "task-v03b1-abb8a775a812d4e752f72b0b",
+      "requirement": "补齐余额哨兵查询失败与重启恢复回归",
+      "criteriaResults": [
+        {
+          "id": "AC-1",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141033-6892cb72/candidate.diff and programmatic case(s) case-ac1-full-sequence-stepwise under plan vp-v1.1-1fab305d: verified 3 notifications: warn -> critical -> recovered"
+        },
+        {
+          "id": "AC-2",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141033-6892cb72/candidate.diff and programmatic case(s) case-ac2-warn-query-failure-no-false-recovery under plan vp-v1.1-1fab305d: verified warn -> recovered"
+        },
+        {
+          "id": "AC-3",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141033-6892cb72/candidate.diff and programmatic case(s) case-ac3-recovery-cooldown-enforcement under plan vp-v1.1-1fab305d: cooldown and restart verified, undelivered episode silent"
+        },
+        {
+          "id": "AC-4",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141033-6892cb72/candidate.diff and programmatic case(s) case-ac4-regression-script under plan vp-v1.1-1fab305d: exit=0 stdout=QUERY_FAILURE_RECOVERY_REGRESSION_OK"
+        },
+        {
+          "id": "AC-5",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141033-6892cb72/candidate.diff and programmatic case(s) case-ac5-baseline-suites under plan vp-v1.1-1fab305d: verify-dedup=0 stdout=推送计数: 1 (应为 1)"
+        }
+      ],
+      "reviewStatus": "passed",
+      "profileEvidenceSha256": "9266fd786ae4388088a1b0186984b778c4e129e69a625fab91a3f487aa4a2e46",
+      "allowedPaths": [
+        "lib/**",
+        "scripts/**"
+      ],
+      "forbiddenPaths": [
+        ".git/**",
+        "package.json",
+        "index.js"
+      ],
+      "protectedPaths": [
+        ".git/**",
+        ".env",
+        ".env.*",
+        "**/*.pem",
+        "**/id_rsa"
+      ],
+      "requirementDigest": "9b3c7ed529efcba8d159a3a3d44a563c37cf281d8f358a087553bdb4c8c75e2f",
+      "executionMode": "offline_mock_fixture",
+      "realDeliveryAuthorized": false,
+      "verificationPlanVersion": "vp-v1.1-1fab305d",
+      "projectId": "prj-76d20c9b-7b2f-41e1-9a6d-83c9ae64316a",
+      "candidateId": "cand-v02c-r1-20261229-141033-bb591d05",
+      "candidateDigest": "f4707681fb95f10d0584e4cbb09eab216e8527efd92d6fc69acd2905df6c2c4c",
+      "baselineSha": "f4e791cd217ec38360591fdc4c3e6e2a0b0f601c",
+      "verifiedCandidateTreeSha": "c4e6a43f5c48a9d6f41441605f91f112f966c60a",
+      "commands": [
+        {
+          "slot": "test",
+          "command": "node scripts/selftest.mjs",
+          "exitCode": 0
+        }
+      ],
+      "telemetry": {
+        "sequences": {
+          "ac1": {
+            "trace": [
+              {
+                "step": "30",
+                "level": "normal",
+                "ok": true,
+                "transition": null,
+                "deliveredKind": null,
+                "newCount": 0,
+                "sentCount": 0
+              },
+              {
+                "step": "10",
+                "level": "warn",
+                "ok": true,
+                "transition": "warn",
+                "deliveredKind": "warn",
+                "newCount": 1,
+                "sentCount": 1
+              },
+              {
+                "step": "8",
+                "level": "warn",
+                "ok": true,
+                "transition": null,
+                "deliveredKind": null,
+                "newCount": 0,
+                "sentCount": 1
+              },
+              {
+                "step": "2",
+                "level": "critical",
+                "ok": true,
+                "transition": "critical",
+                "deliveredKind": "critical",
+                "newCount": 1,
+                "sentCount": 2
+              },
+              {
+                "step": "fail-1",
+                "level": "critical",
+                "ok": false,
+                "transition": null,
+                "deliveredKind": null,
+                "newCount": 0,
+                "sentCount": 2
+              },
+              {
+                "step": "fail-2-post-restart",
+                "level": "critical",
+                "ok": false,
+                "transition": null,
+                "deliveredKind": null,
+                "newCount": 0,
+                "sentCount": 2
+              },
+              {
+                "step": "30-recover",
+                "level": "normal",
+                "ok": true,
+                "transition": "recovered",
+                "deliveredKind": "recovered",
+                "newCount": 1,
+                "sentCount": 3
+              },
+              {
+                "step": "30-repeat",
+                "level": "normal",
+                "ok": true,
+                "transition": null,
+                "deliveredKind": null,
+                "newCount": 0,
+                "sentCount": 3
+              }
+            ],
+            "kindsOrder": [
+              "warn",
+              "critical",
+              "recovered"
+            ],
+            "notifications": [
+              {
+                "step": "10",
+                "kind": "warn",
+                "title": "余额哨兵 · DeepSeek 余额预警：¥10.00，低于 ¥20.00"
+              },
+              {
+                "step": "2",
+                "kind": "critical",
+                "title": "余额哨兵 · DeepSeek 余额告急：¥2.00，低于 ¥5.00"
+              },
+              {
+                "step": "30-recover",
+                "kind": "recovered",
+                "title": "余额哨兵 · DeepSeek 余额已恢复：¥30.00"
+              }
+            ]
+          },
+          "ac2": {
+            "kindsOrder": [
+              "warn",
+              "recovered"
+            ],
+            "sentCount": 2,
+            "titles": [
+              "余额哨兵 · DeepSeek 余额预警：¥10.00，低于 ¥20.00",
+              "余额哨兵 · DeepSeek 余额已恢复：¥30.00"
+            ]
+          },
+          "ac3": {
+            "attempts": 1,
+            "titles": [
+              "余额哨兵 · DeepSeek 余额预警：¥10.00，低于 ¥20.00",
+              "余额哨兵 · DeepSeek 余额已恢复：¥30.00"
+            ],
+            "pending": null
+          }
+        },
+        "notifications": [
+          {
+            "step": "10",
+            "kind": "warn",
+            "title": "余额哨兵 · DeepSeek 余额预警：¥10.00，低于 ¥20.00",
+            "text": "### 余额哨兵 · DeepSeek 余额预警：¥10.00，低于 ¥20.00\n\n- 当前余额：¥10.00\n- 预警阈值：¥20.00 · 告急阈值：¥5.00\n- 充值：https://platform.deepseek.com/\n\n数据来源：DeepSeek 官方账户余额。"
+          },
+          {
+            "step": "2",
+            "kind": "critical",
+            "title": "余额哨兵 · DeepSeek 余额告急：¥2.00，低于 ¥5.00",
+            "text": "### 余额哨兵 · DeepSeek 余额告急：¥2.00，低于 ¥5.00\n\n- 当前余额：¥2.00\n- 预警阈值：¥20.00 · 告急阈值：¥5.00\n- 充值：https://platform.deepseek.com/\n\n数据来源：DeepSeek 官方账户余额。"
+          },
+          {
+            "step": "30-recover",
+            "kind": "recovered",
+            "title": "余额哨兵 · DeepSeek 余额已恢复：¥30.00",
+            "text": "### 余额哨兵 · DeepSeek 余额已恢复：¥30.00\n\n- 当前余额：¥30.00，高于预警阈值 ¥20.00\n- 充值：https://platform.deepseek.com/\n\n数据来源：DeepSeek 官方账户余额。"
+          }
+        ]
+      },
+      "confirmation": "simulated_http_confirmation",
+      "request": {
+        "humanConfirmed": true,
+        "expectedSnapshotDigest": "3a75f0fe573974e509aecc0c5788c7fe5667136bf54555562f00383dcd3a12f8",
+        "expectedRequirementVersion": 1,
+        "expectedCandidateId": "cand-v02c-r1-20261229-141033-bb591d05",
+        "expectedCandidateDigest": "f4707681fb95f10d0584e4cbb09eab216e8527efd92d6fc69acd2905df6c2c4c",
+        "expectedCandidateTreeSha": "c4e6a43f5c48a9d6f41441605f91f112f966c60a",
+        "expectedEvidenceFingerprint": "93b14f561d012f894ed08ebedce55e555f3260dc93635940e1c75a826f2feff5",
+        "expectedBaselineSha": "f4e791cd217ec38360591fdc4c3e6e2a0b0f601c",
+        "expectedRemoteName": "origin",
+        "expectedRemoteFingerprint": "2712c89c6dc854d938c9c098835b668855edacc126e046bcee86b91649a6f977",
+        "targetBranch": "soloforge/task-v03b1-abb8a775a812d4e752f72-change-f6d1ff3c",
+        "commitMessage": "test: 补齐查询失败和重启恢复回归"
+      },
+      "deliveryId": "dlv-7c821ea7-a94c-4f8b-8e54-b91e48b923e7",
+      "commitSha": "de1de99b859d54e07b51d588aa1393c9f3fd43cb",
+      "commitTree": "c4e6a43f5c48a9d6f41441605f91f112f966c60a"
+    },
+    "pythonQuotaGuard": {
+      "taskId": "task-v03b1-a3509ecb55ace9de6e2c6c81",
+      "requirement": "修复额度查询失败误发恢复通知并补齐测试",
+      "criteriaResults": [
+        {
+          "id": "AC-1",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141055-84a6f944/candidate.diff and programmatic case(s) case-py-ac1-query-fail-preserves-level under plan vp-v1.1-74e79daa: preserved warn and critical with notify=None"
+        },
+        {
+          "id": "AC-2",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141055-84a6f944/candidate.diff and programmatic case(s) case-py-ac2-real-recovery-once under plan vp-v1.1-74e79daa: verified exact transitions"
+        },
+        {
+          "id": "AC-3",
+          "status": "pass",
+          "evidence": "Verified diff dev-v02c-r1-20261229-141055-84a6f944/candidate.diff and programmatic case(s) case-py-ac3-unittest-suite under plan vp-v1.1-74e79daa: ran=3 passed=3 skipped=0 missing="
+        }
+      ],
+      "reviewStatus": "passed",
+      "profileEvidenceSha256": "847485ff6111a6b93a3e6b2953030b6c1a59f525359daeb2d05fb89a7589792a",
+      "allowedPaths": [
+        "quota_guard/**",
+        "tests/**"
+      ],
+      "forbiddenPaths": [
+        ".git/**",
+        "pyproject.toml"
+      ],
+      "protectedPaths": [
+        ".git/**",
+        ".env",
+        ".env.*",
+        "**/*.pem",
+        "**/id_rsa"
+      ],
+      "requirementDigest": "ac9492c6fad202d9643bd30b3c5969f3f6f680f86439e2251a02e5363321bb6b",
+      "executionMode": "offline_mock_fixture",
+      "realDeliveryAuthorized": false,
+      "verificationPlanVersion": "vp-v1.1-74e79daa",
+      "projectId": "prj-ef088d37-bd8d-4320-b04b-3a56176b5b6e",
+      "candidateId": "cand-v02c-r1-20261229-141056-5afd16ee",
+      "candidateDigest": "d517a324f90fa31ba82abddb00ded5a5957cac68e7f2f5d375949fe68b7c57f5",
+      "baselineSha": "6d4149ddc257d1f07032991ccf23095e19d0d4fb",
+      "verifiedCandidateTreeSha": "7f183a97af8baf14b7af71113ea397aaad6bc87e",
+      "commands": [
+        {
+          "slot": "build",
+          "command": "python3 -B -m py_compile quota_guard/guard.py tests/test_guard.py",
+          "exitCode": 0
+        },
+        {
+          "slot": "test",
+          "command": "python3 -B -m unittest discover -s tests -p test_*.py",
+          "exitCode": 0
+        }
+      ],
+      "telemetry": {
+        "runtime": "python3"
+      },
+      "confirmation": "simulated_http_confirmation",
+      "request": {
+        "humanConfirmed": true,
+        "expectedSnapshotDigest": "eae6186c84ae09e7127001bd4b5f2ae3e29cca8747955de6ced58e58a8d613d2",
+        "expectedRequirementVersion": 1,
+        "expectedCandidateId": "cand-v02c-r1-20261229-141056-5afd16ee",
+        "expectedCandidateDigest": "d517a324f90fa31ba82abddb00ded5a5957cac68e7f2f5d375949fe68b7c57f5",
+        "expectedCandidateTreeSha": "7f183a97af8baf14b7af71113ea397aaad6bc87e",
+        "expectedEvidenceFingerprint": "e3a045991cdaf99346de16a8a8102af5ffd395560b2f5ebe96ef239bef621e83",
+        "expectedBaselineSha": "6d4149ddc257d1f07032991ccf23095e19d0d4fb",
+        "expectedRemoteName": "origin",
+        "expectedRemoteFingerprint": "7cf1bc78b0b5a095d1d7606596f7c146c07e01126aab910f108e1a6184cc8b5a",
+        "targetBranch": "soloforge/task-v03b1-a3509ecb55ace9de6e2c6-change-30676336",
+        "commitMessage": "fix: 查询失败时保留额度告警等级"
+      },
+      "deliveryId": "dlv-1089978a-4c10-49bc-8211-5e77661ef987",
+      "commitSha": "e7a53f9c5b5cb718d738deed7898fa899a0b9e88",
+      "commitTree": "7f183a97af8baf14b7af71113ea397aaad6bc87e"
+    }
+  }
+}

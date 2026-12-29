@@ -4,6 +4,11 @@ import path from "node:path";
 import { detectCanonicalModelFamily, isSameModelOrVersionSnapshot } from "./adapterCommon.js";
 import { isShortModelAlias } from "./executionConfig.js";
 import { resolveTaskPathPolicy } from "./pathPolicy.js";
+import {
+  isProjectProfileTask,
+  parseProjectProfileBinding,
+  validateProfileVerificationEvidenceContent,
+} from "./projectProfileVerifier.js";
 import { redactText } from "./redaction.js";
 import type {
   CandidateRecord,
@@ -1341,10 +1346,94 @@ function validateRegisteredEvidenceUncached(
       });
     }
 
+    case "profile_verification_evidence": {
+      const parsed = parseJsonObject(disk.text);
+      if (parsed === null) {
+        return emptyFailure("profile_verification_evidence_malformed", "项目画像验证证据 JSON 格式损坏。", disk, supersededByRequirementUpgrade);
+      }
+      if (ev.candidateId === null || ev.nodeId === null || ev.attemptId === null || ev.verificationPlanVersion === null) {
+        return emptyFailure("profile_verification_evidence_unbound", "项目画像验证证据缺少候选、节点、尝试或测试方案绑定。", disk, supersededByRequirementUpgrade);
+      }
+      const candidate = candidateById.get(ev.candidateId);
+      const node = nodeById.get(ev.nodeId);
+      if (
+        candidate === undefined ||
+        node === undefined ||
+        node.nodeType !== "verify" ||
+        node.candidateId !== candidate.candidateId ||
+        node.candidateDigest !== candidate.candidateDigest
+      ) {
+        return emptyFailure("profile_verification_evidence_node_mismatch", "项目画像验证证据绑定的 verify 节点与候选或摘要不一致。", disk, supersededByRequirementUpgrade);
+      }
+      const projectProfile = parseProjectProfileBinding(task.configSnapshot);
+      if (projectProfile === null) {
+        return emptyFailure("profile_verification_evidence_unbound", "项目档案不可用。", disk, supersededByRequirementUpgrade);
+      }
+      const matchingVerEv = detail.evidences
+        .filter(
+          (item) =>
+            item.evidenceType === "verification_report" &&
+            item.nodeId === ev.nodeId &&
+            item.attemptId === ev.attemptId &&
+            item.candidateId === candidate.candidateId &&
+            item.candidateDigest === candidate.candidateDigest &&
+            item.requirementVersion === candidate.requirementVersion &&
+            item.verificationPlanVersion === ev.verificationPlanVersion,
+        )
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.evidenceId.localeCompare(b.evidenceId))
+        .at(-1);
+      if (matchingVerEv === undefined) {
+        return emptyFailure("verification_report_missing", "项目画像验证证据缺少同节点/尝试的 verification_report 绑定。", disk, supersededByRequirementUpgrade);
+      }
+      const verCheck = validateRegisteredEvidence(ctx, matchingVerEv);
+      if (!verCheck.valid || verCheck.verificationReport === null) {
+        return emptyFailure("verification_report_invalid", `项目画像验证证据关联的程序验证报告校验失败：${verCheck.reason}`, disk, supersededByRequirementUpgrade);
+      }
+      const checked = validateProfileVerificationEvidenceContent(parsed, {
+        commands: projectProfile.commands,
+        taskId: task.taskId,
+        projectId: projectProfile.projectId,
+        baselineSha: projectProfile.baselineSha,
+        requirementVersion: candidate.requirementVersion,
+        verificationPlanVersion: ev.verificationPlanVersion,
+        verifyId: verCheck.verificationReport.verifyId,
+        nodeId: ev.nodeId,
+        attemptId: ev.attemptId,
+        candidateId: candidate.candidateId,
+        candidateDigest: candidate.candidateDigest,
+        diffSha256: candidate.diffSha256,
+        snapshotSha256: candidate.snapshotSha256,
+        expectedPassed: verCheck.verificationReport.passed,
+      });
+      if (!checked.ok) {
+        return emptyFailure(
+          "profile_verification_evidence_invalid",
+          `项目画像验证证据身份与树摘要校验失败：${checked.reason}`,
+          disk,
+          supersededByRequirementUpgrade,
+        );
+      }
+      return okResult(disk, supersededByRequirementUpgrade, {
+        parsedJson: parsed,
+      });
+    }
+
     case "collab_report": {
       const parsed = parseJsonObject(disk.text);
-      if (parsed === null || !isV02CFourRoleReport(parsed)) {
-        return emptyFailure("collab_report_invalid", "汇总报告结构校验失败。", disk, supersededByRequirementUpgrade);
+      const reportReqVersion = parsed !== null && typeof parsed["requirementVersion"] === "number" ? parsed["requirementVersion"] : null;
+      const reportReq = reportReqVersion !== null ? reqByVersion.get(reportReqVersion) : undefined;
+      const expectedCriteriaIds =
+        reportReq !== undefined && reportReq.acceptanceCriteria.length > 0
+          ? reportReq.acceptanceCriteria.map((item) => item.id.trim())
+          : undefined;
+      if (
+        parsed === null ||
+        !isV02CFourRoleReport(
+          parsed,
+          expectedCriteriaIds !== undefined ? { expectedCriteriaIds } : undefined,
+        )
+      ) {
+        return emptyFailure("collab_report_invalid", "汇总报告结构或验收标准条目校验失败。", disk, supersededByRequirementUpgrade);
       }
       if (parsed.taskId !== task.taskId) {
         return emptyFailure("collab_report_task_mismatch", "汇总报告 taskId 与当前任务不一致。", disk, supersededByRequirementUpgrade);
@@ -1357,6 +1446,44 @@ function validateRegisteredEvidenceUncached(
       const expectedCollabId = ev.summary["collabId"];
       if (typeof expectedCollabId === "string" && parsed.collabId !== expectedCollabId) {
         return emptyFailure("collab_report_id_mismatch", "汇总报告 collabId 与登记摘要不一致。", disk, supersededByRequirementUpgrade);
+      }
+      if (parsed.finalCandidateId !== null && parsed.verificationPlanVersion !== null) {
+        const matchingRevEv = detail.evidences
+          .filter(
+            (item) =>
+              item.evidenceType === "review_report" &&
+              item.candidateId === parsed.finalCandidateId &&
+              item.requirementVersion === parsed.requirementVersion &&
+              item.verificationPlanVersion === parsed.verificationPlanVersion,
+          )
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.evidenceId.localeCompare(b.evidenceId))
+          .at(-1);
+        if (matchingRevEv !== undefined) {
+          const revCheck = validateRegisteredEvidence(ctx, matchingRevEv);
+          const revCriteria = revCheck.valid && isRecord(revCheck.parsedJson) && Array.isArray(revCheck.parsedJson["criteriaResults"])
+            ? revCheck.parsedJson["criteriaResults"]
+            : null;
+          if (revCriteria !== null && (parsed.deliveryEligible || parsed.criteriaResults.length > 0)) {
+            const matchesReview =
+              parsed.criteriaResults.length === revCriteria.length &&
+              parsed.criteriaResults.every((item, idx) => {
+                const revItem = revCriteria[idx];
+                return (
+                  isRecord(revItem) &&
+                  revItem["id"] === item.id &&
+                  revItem["status"] === item.status
+                );
+              });
+            if (!matchesReview) {
+              return emptyFailure(
+                "collab_report_criteria_mismatch",
+                "汇总报告的验收标准逐条结果与独立审阅报告不一致。",
+                disk,
+                supersededByRequirementUpgrade,
+              );
+            }
+          }
+        }
       }
       return okResult(disk, supersededByRequirementUpgrade, { parsedJson: parsed, collabReport: parsed });
     }
@@ -1492,7 +1619,9 @@ export function auditTaskEvidences(
         criticalEvidenceIds.add(ev.evidenceId);
       }
       if (
-        (ev.evidenceType === "verification_report" || ev.evidenceType === "review_report") &&
+        (ev.evidenceType === "verification_report" ||
+          ev.evidenceType === "profile_verification_evidence" ||
+          ev.evidenceType === "review_report") &&
         ev.requirementVersion === reqVer &&
         (currentReqLatestPlanVersion === null || ev.verificationPlanVersion === currentReqLatestPlanVersion)
       ) {
@@ -1876,6 +2005,29 @@ export function auditTaskEvidences(
           code: "verification_report_missing",
           reason: `最终候选 ${finalCandidate.candidateId} 在当前测试方案${currentReqLatestPlanVersion !== null ? ` ${currentReqLatestPlanVersion}` : ""}下已完成程序验证或声称可交付，但缺少已登记的 verification_report 必要证据记录。`,
         });
+      }
+      if (isProjectProfileTask(task)) {
+        const hasCurrentProfileEvidence = detail.evidences.some(
+          (ev) =>
+            ev.evidenceType === "profile_verification_evidence" &&
+            ev.candidateId === finalCandidate.candidateId &&
+            ev.requirementVersion === reqVer &&
+            (currentReqLatestPlanVersion === null || ev.verificationPlanVersion === currentReqLatestPlanVersion),
+        );
+        if (!hasCurrentProfileEvidence) {
+          missingFinalVerificationReport = true;
+          addMissingDiagnostic({
+            evidenceId: `missing:profile_verification_evidence:${finalCandidate.candidateId}:${currentReqLatestPlanVersion ?? "latest"}`,
+            evidenceType: "profile_verification_evidence",
+            requirementVersion: reqVer,
+            candidateId: finalCandidate.candidateId,
+            verificationPlanVersion: currentReqLatestPlanVersion,
+            filePath: `(缺失 ${finalCandidate.candidateId} profile_verification_evidence)`,
+            affectedScopeLabel: `当前最终候选必要证据链（profile_verification_evidence · ${finalCandidate.candidateId} 缺失）`,
+            code: "profile_verification_evidence_missing",
+            reason: `项目画像任务最终候选 ${finalCandidate.candidateId} 缺少已登记的 profile_verification_evidence 证据记录（未绑定 verifiedCandidateTreeSha）。`,
+          });
+        }
       }
     }
 

@@ -3,6 +3,17 @@ import type {
   DeliveryRecordView,
   GitDeliveryStatus,
 } from "../../shared/contracts/delivery.js";
+import type {
+  DeliveryCredentialRef,
+  SupervisedDeliveryExecutionConfig,
+  SupervisedDeliveryHostOptions,
+} from "./deliveryAuth.js";
+
+export type {
+  DeliveryCredentialRef,
+  SupervisedDeliveryExecutionConfig,
+  SupervisedDeliveryHostOptions,
+};
 
 export interface DeliveryExecutionLease {
   readonly deliveryId: string;
@@ -96,8 +107,16 @@ export interface GitDelivererPolicyOptions {
   readonly mode?: DeliveryPolicyMode;
   /** Optional directory root restricting local bare test remotes (e.g., os.tmpdir() test dir). */
   readonly allowedBareRemoteRoot?: string;
+  /** Host-only opt-in for an offline profile drill. Pins each task to one disposable bare repo. */
+  readonly localProfileDrills?: ReadonlyMap<string, string>;
   /** Optional allowlist of exact remote fingerprints for authorized_remote mode. */
   readonly allowedRemoteFingerprints?: readonly string[];
+  /** Safe credential reference (env var only; plaintext secrets strictly rejected). */
+  readonly credential?: DeliveryCredentialRef;
+  /** Optional environment map used to resolve credential env vars (defaults to process.env). */
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  /** Trusted host authorization scope for supervised_delivery (supports live revocation). */
+  readonly hostAuthorization?: SupervisedDeliveryHostOptions;
   /** Default git remote name (default: "origin"). */
   readonly defaultRemoteName?: string;
   /** Git author name used for generated delivery commits. */

@@ -1,7 +1,10 @@
 export type {
   DeliveryBlocker,
+  DeliveryCredentialMode,
+  DeliveryCredentialStatusView,
   DeliveryExecuteRequest,
   DeliveryExecuteResponse,
+  DeliveryHostAuthorizationView,
   DeliveryPolicyMode,
   DeliveryPreviewRequest,
   DeliveryPreviewView,

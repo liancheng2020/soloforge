@@ -932,7 +932,10 @@ export function validateExecutionProfile(raw: unknown): ProfileValidationResult 
 
 export async function loadExecutionProfileFromFile(filePath: string): Promise<ExecutionProfile> {
   const resolved = path.resolve(filePath);
-  const rawText = await readFile(resolved, "utf8");
+  return parseExecutionProfileJson(await readFile(resolved, "utf8"), resolved);
+}
+
+export function parseExecutionProfileJson(rawText: string, resolved: string): ExecutionProfile {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);

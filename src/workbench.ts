@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { constants, mkdirSync } from "node:fs";
+import { constants, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { parseExecutionProfileJson } from "./executionConfig.js";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
@@ -10,13 +11,21 @@ import { RoleConfigService } from "./roleConfigService.js";
 import { RoleConfigStore } from "./roleConfigStore.js";
 import type {
   DeliveryExecuteRequest,
+  DeliveryPolicyMode,
   DeliveryPreviewRequest,
   DeliveryRetryPushRequest,
 } from "../shared/contracts/delivery.js";
 import {
+  evaluateSupervisedHostAuthorization,
+  supervisedBareRootDigest,
+  projectGrants,
   GitDeliverer,
   GitDeliveryError,
+  validateAllowedRemoteFingerprints,
+  validateDeliveryCredentialRef,
+  type DeliveryCredentialRef,
   type GitDelivererPolicyOptions,
+  type SupervisedDeliveryHostOptions,
 } from "./delivery/index.js";
 import type {
   FeishuConfirmDeliveryResponse,
@@ -584,7 +593,26 @@ export async function inspectLocalRepository(
   const dependencies = pkg !== null && isRecord(pkg["dependencies"]) ? Object.keys(pkg["dependencies"]) : [];
   const devDependencies = pkg !== null && isRecord(pkg["devDependencies"]) ? Object.keys(pkg["devDependencies"]) : [];
   const hasTsConfig = regularRootFiles.has("tsconfig.json");
-  const techStack = pkg === null ? (hasTsConfig ? ["typescript"] : ["unknown"]) : dependencies.concat(devDependencies).includes("typescript") || hasTsConfig ? ["nodejs", "typescript"] : ["nodejs"];
+  const hasPyproject =
+    regularRootFiles.has("pyproject.toml") &&
+    (await readOptionalRepoFile(rootPath, "pyproject.toml", MAX_MANIFEST_BYTES)) !== null;
+  const techStack =
+    pkg !== null
+      ? dependencies.concat(devDependencies).includes("typescript") || hasTsConfig
+        ? hasPyproject
+          ? ["nodejs", "typescript", "python"]
+          : ["nodejs", "typescript"]
+        : hasPyproject
+          ? ["nodejs", "python"]
+          : ["nodejs"]
+      : hasTsConfig
+        ? hasPyproject
+          ? ["typescript", "python"]
+          : ["typescript"]
+        : hasPyproject
+          ? ["python"]
+          : ["unknown"];
+  const manifestPath = pkg !== null ? "package.json" : hasPyproject ? "pyproject.toml" : null;
   const scripts = pkg !== null && isRecord(pkg["scripts"]) ? pkg["scripts"] : {};
   const runner = packageManager === "ambiguous" || packageManager === "unknown" ? null : packageManager;
   const commandFor = (key: "typecheck" | "test" | "build"): string | null => {
@@ -606,7 +634,7 @@ export async function inspectLocalRepository(
       techStack,
       packageManager,
       lockfiles,
-      manifestPath: pkg !== null ? "package.json" : null,
+      manifestPath,
       hasTsConfig,
       detectedAt: new Date().toISOString(),
     },
@@ -618,7 +646,9 @@ export async function inspectLocalRepository(
 export class WorkbenchStore {
   private readonly db: DatabaseSync;
 
-  constructor(readonly dbPath: string) {
+  private readonly approvedProjects = new Map<string, { version: number; grants: ReturnType<typeof projectGrants> }>();
+
+  constructor(readonly dbPath: string, private readonly host?: SupervisedDeliveryHostOptions) {
     dbPath = dbPath === ":memory:" ? dbPath : path.resolve(dbPath);
     if (dbPath !== ":memory:") mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
@@ -628,6 +658,25 @@ export class WorkbenchStore {
       schema_version INTEGER NOT NULL, config_version INTEGER NOT NULL, payload_json TEXT NOT NULL,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     ); CREATE TABLE IF NOT EXISTS workbench_meta (key TEXT PRIMARY KEY, value TEXT);`);
+    // Only the trusted host may grant project capabilities. Pin them to the
+    // registered version before HTTP starts. Never persist them in payload_json.
+    if (host?.enabled) {
+      for (const id of host.allowedProjectIds) {
+        const project = this.get(id);
+        if (project) this.approvedProjects.set(id, { version: project.configVersion, grants: projectGrants(host, id) });
+      }
+    }
+  }
+
+  supervisedHardLimits(project: ProjectRecord) {
+    const approved = this.approvedProjects.get(project.id);
+    const live = projectGrants(this.host, project.id);
+    const current = approved?.version === project.configVersion;
+    return {
+      ...project.hardLimits,
+      allowRepositoryScriptExecution: current && approved.grants.allowRepositoryScriptExecution && live.allowRepositoryScriptExecution,
+      allowOutboundRepoContent: current && approved.grants.allowOutboundRepoContent && live.allowOutboundRepoContent,
+    };
   }
 
   close(): void { this.db.close(); }
@@ -1086,6 +1135,8 @@ export interface ServerOptions {
   readonly notifications?: WorkbenchNotificationOptions;
   /** Independent Git deliverer policy (default: disabled / preview-only). */
   readonly delivery?: GitDelivererPolicyOptions;
+  /** Trusted host authorization for supervised_delivery tasks (default: OFF). */
+  readonly supervisedDelivery?: SupervisedDeliveryHostOptions;
 }
 
 export interface WorkbenchServerHandle {
@@ -1446,7 +1497,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
   let closing = false;
 
   try {
-    const store = new WorkbenchStore(dbPath);
+    const store = new WorkbenchStore(dbPath, options.supervisedDelivery);
     storeToClose = store;
     const service = new ProjectService(store);
     const roleConfigStore = new RoleConfigStore(dbPath);
@@ -1506,6 +1557,8 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       evidenceBaseDir: resolvedEvidenceBaseDir,
       inspectProject: (projectPath) => service.inspect(projectPath),
       feishuDispatchPolicy,
+      ...(options.supervisedDelivery !== undefined ? { supervisedDelivery: options.supervisedDelivery } : {}),
+      ...(options.delivery !== undefined ? { deliveryPolicy: options.delivery } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(options.taskTestHooks !== undefined ? { testHooks: options.taskTestHooks } : {}),
     });
@@ -1552,15 +1605,23 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
     });
     notificationWorkerToClose = notificationWorker;
     const reviewService = new WorkbenchReviewService({ stateStore, taskService });
+    const delivererPolicy: GitDelivererPolicyOptions | undefined =
+      options.delivery !== undefined || options.supervisedDelivery !== undefined
+        ? {
+            mode: options.delivery?.mode ?? "disabled",
+            ...options.delivery,
+            ...(options.supervisedDelivery !== undefined ? { hostAuthorization: options.supervisedDelivery } : {}),
+          }
+        : undefined;
     const deliverer = new GitDeliverer({
       stateStore,
       evidenceBaseDir: resolvedEvidenceBaseDir,
       getProject: (projectId) => {
         const proj = store.get(projectId);
-        return proj === null ? null : { id: proj.id, name: proj.name, rootPath: proj.git.rootPath };
+        return proj === null ? null : { id: proj.id, name: proj.name, rootPath: proj.git.rootPath, configVersion: proj.configVersion };
       },
       getReviewBundle: (taskId) => reviewService.getReview(taskId),
-      ...(options.delivery !== undefined ? { policy: options.delivery } : {}),
+      ...(delivererPolicy !== undefined ? { policy: delivererPolicy } : {}),
     });
     const webDistDir = path.resolve(options.webDistDir ?? path.join(process.cwd(), "web", "dist"));
     const sessionToken = randomBytes(32).toString("base64url");
@@ -1594,6 +1655,10 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
           if (cookies[cookieName] !== sessionToken) throw new WorkbenchError(401, "session_required", "缺少有效的本机工作台会话，请刷新页面。");
           if (url.pathname === "/api/session" && method === "GET") {
             sendJson(res, 200, { status: "authenticated", loopbackOnly: true });
+            return;
+          }
+          if (url.pathname === "/api/workbench/capabilities" && method === "GET") {
+            sendJson(res, 200, { capabilities: taskService.getCapabilities() });
             return;
           }
           if (url.pathname === "/api/projects" && method === "GET") {
@@ -2165,6 +2230,23 @@ export function parseWorkbenchCliArgs(
   let authBindingDigest: string | undefined;
   let authBy: string | undefined;
   let authAt: string | undefined;
+  let deliveryMode: DeliveryPolicyMode = "disabled";
+  let deliveryModeExplicit = false;
+  let deliveryRemoteName: string | undefined;
+  const deliveryFingerprints: string[] = [];
+  let deliveryHttpsTokenEnv: string | undefined;
+  let deliveryHttpsUsername: string | undefined;
+  let deliverySshKeyEnv: string | undefined;
+  let deliverySshKnownHosts: string | undefined;
+  let authorizeSupervisedDelivery = false;
+  let bareRoot: string | undefined;
+  let allowRealExecution = false;
+  const profilePaths = new Map<string, string>();
+  const supervisedProjects: string[] = [];
+  const scriptProjectIds: string[] = [];
+  const outboundProjectIds: string[] = [];
+  let supervisedAuthBy: string | undefined;
+  let supervisedAuthAt: string | undefined;
 
   const readRequiredValue = (flag: string, next: string | undefined): string => {
     if (next === undefined || next.trim().length === 0 || next.startsWith("--")) {
@@ -2233,11 +2315,190 @@ export function parseWorkbenchCliArgs(
     } else if (token === "--feishu-auth-at") {
       authAt = readRequiredValue("--feishu-auth-at", next);
       i += 1;
+    } else if (token === "--delivery-mode") {
+      const rawMode = readRequiredValue("--delivery-mode", next);
+      if (rawMode !== "disabled" && rawMode !== "local_bare_test_remote" && rawMode !== "authorized_remote") {
+        throw new Error("Invalid --delivery-mode value (must be disabled, local_bare_test_remote, or authorized_remote).");
+      }
+      deliveryMode = rawMode;
+      deliveryModeExplicit = true;
+      i += 1;
+    } else if (token === "--delivery-bare-root") {
+      bareRoot = readRequiredValue(token, next);
+      i += 1;
+    } else if (token === "--allow-real-execution") {
+      allowRealExecution = true;
+    } else if (token === "--designer-config" || token === "--developer-config" ||
+               token === "--tester-config" || token === "--reviewer-config") {
+      if (profilePaths.has(token)) throw new Error("Duplicate " + token);
+      profilePaths.set(token, readRequiredValue(token, next));
+      i += 1;
+    } else if (token === "--delivery-remote") {
+      deliveryRemoteName = readRequiredValue("--delivery-remote", next);
+      i += 1;
+    } else if (token === "--delivery-remote-fingerprint") {
+      deliveryFingerprints.push(readRequiredValue("--delivery-remote-fingerprint", next));
+      i += 1;
+    } else if (token === "--delivery-https-token-env") {
+      deliveryHttpsTokenEnv = readRequiredValue("--delivery-https-token-env", next);
+      i += 1;
+    } else if (token === "--delivery-https-username") {
+      deliveryHttpsUsername = readRequiredValue("--delivery-https-username", next);
+      i += 1;
+    } else if (token === "--delivery-ssh-key-env") {
+      deliverySshKeyEnv = readRequiredValue("--delivery-ssh-key-env", next);
+      i += 1;
+    } else if (token === "--delivery-ssh-known-hosts") {
+      deliverySshKnownHosts = readRequiredValue("--delivery-ssh-known-hosts", next);
+      i += 1;
+    } else if (token === "--authorize-supervised-delivery") {
+      authorizeSupervisedDelivery = true;
+    } else if (token === "--allow-project-scripts" || token === "--allow-project-outbound") {
+      (token === "--allow-project-scripts" ? scriptProjectIds : outboundProjectIds).push(readRequiredValue(token, next));
+      i += 1;
+    } else if (token === "--supervised-project") {
+      supervisedProjects.push(readRequiredValue("--supervised-project", next));
+      i += 1;
+    } else if (token === "--supervised-auth-by") {
+      supervisedAuthBy = readRequiredValue("--supervised-auth-by", next);
+      i += 1;
+    } else if (token === "--supervised-auth-at") {
+      supervisedAuthAt = readRequiredValue("--supervised-auth-at", next);
+      i += 1;
     } else {
       throw new Error(`Unknown workbench option: ${String(token)}`);
     }
   }
 
+  const hasAnyDeliveryScopeFlag =
+    deliveryRemoteName !== undefined ||
+    deliveryFingerprints.length > 0 ||
+    deliveryHttpsTokenEnv !== undefined ||
+    deliveryHttpsUsername !== undefined ||
+    deliverySshKeyEnv !== undefined ||
+    deliverySshKnownHosts !== undefined;
+  const hasAnySupervisedScopeFlag =
+    scriptProjectIds.length > 0 || outboundProjectIds.length > 0 || allowRealExecution || profilePaths.size > 0 || supervisedProjects.length > 0 || supervisedAuthBy !== undefined || supervisedAuthAt !== undefined;
+
+  if (bareRoot !== undefined) {
+    if (deliveryMode !== "local_bare_test_remote") throw new Error("--delivery-bare-root requires local_bare_test_remote.");
+    bareRoot = realpathSync(bareRoot);
+    if (!supervisedBareRootDigest(bareRoot)) {
+      throw new Error("--delivery-bare-root must be a dedicated subdirectory of the system temporary directory.");
+    }
+  }
+  let deliveryOptions: GitDelivererPolicyOptions | undefined;
+  if (deliveryMode === "disabled") {
+    if (hasAnyDeliveryScopeFlag) {
+      throw new Error("Delivery remote/fingerprint/credential flags cannot be combined with --delivery-mode disabled.");
+    }
+    if (deliveryModeExplicit) {
+      deliveryOptions = { mode: "disabled" };
+    }
+  } else {
+    if (deliveryHttpsTokenEnv !== undefined && deliverySshKeyEnv !== undefined) {
+      throw new Error("Cannot combine --delivery-https-token-env with --delivery-ssh-key-env.");
+    }
+    if (deliveryHttpsUsername !== undefined && deliveryHttpsTokenEnv === undefined) {
+      throw new Error("--delivery-https-username requires --delivery-https-token-env.");
+    }
+    if (deliverySshKnownHosts !== undefined && deliverySshKeyEnv === undefined) {
+      throw new Error("--delivery-ssh-known-hosts requires --delivery-ssh-key-env.");
+    }
+    let allowedRemoteFingerprints: readonly string[] | undefined;
+    if (deliveryMode === "authorized_remote" || deliveryFingerprints.length > 0) {
+      const fpCheck = validateAllowedRemoteFingerprints(deliveryFingerprints);
+      if (!fpCheck.ok) {
+        throw new Error(fpCheck.error ?? "Invalid --delivery-remote-fingerprint allowlist.");
+      }
+      allowedRemoteFingerprints = fpCheck.fingerprints;
+    }
+    let credential: DeliveryCredentialRef | undefined;
+    if (deliveryHttpsTokenEnv !== undefined) {
+      credential = {
+        mode: "https_token_env",
+        envVarName: deliveryHttpsTokenEnv,
+        ...(deliveryHttpsUsername !== undefined ? { username: deliveryHttpsUsername } : {}),
+      };
+    } else if (deliverySshKeyEnv !== undefined) {
+      credential = {
+        mode: "ssh_key_env",
+        envVarName: deliverySshKeyEnv,
+        ...(deliverySshKnownHosts !== undefined ? { sshKnownHostsEnvVar: deliverySshKnownHosts } : {}),
+      };
+    }
+    if (credential !== undefined) {
+      const credCheck = validateDeliveryCredentialRef(credential);
+      if (!credCheck.ok && credCheck.status.configured) {
+        throw new Error(credCheck.status.diagnostic ?? "Invalid delivery credential configuration.");
+      }
+      // Reject malformed env var names or plaintext secrets even when the env var is not currently set.
+      if (
+        !credCheck.ok &&
+        (credCheck.status.diagnostic?.includes("明文") ||
+          credCheck.status.diagnostic?.includes("格式") ||
+          credCheck.status.diagnostic?.includes("非法"))
+      ) {
+        throw new Error(credCheck.status.diagnostic);
+      }
+    }
+    deliveryOptions = {
+      mode: deliveryMode,
+      ...(bareRoot !== undefined ? { allowedBareRemoteRoot: bareRoot } : {}),
+      ...(deliveryRemoteName !== undefined ? { defaultRemoteName: deliveryRemoteName } : {}),
+      ...(allowedRemoteFingerprints !== undefined ? { allowedRemoteFingerprints } : {}),
+      ...(credential !== undefined ? { credential } : {}),
+    };
+  }
+
+  let supervisedDeliveryOptions: SupervisedDeliveryHostOptions | undefined;
+  if (!authorizeSupervisedDelivery) {
+    if (hasAnySupervisedScopeFlag) {
+      throw new Error("--supervised-* flags require --authorize-supervised-delivery.");
+    }
+  } else {
+    if (deliveryMode === "disabled") {
+      throw new Error("--authorize-supervised-delivery requires --delivery-mode local_bare_test_remote or authorized_remote.");
+    }
+    const candidateHostAuth: SupervisedDeliveryHostOptions = {
+      enabled: true,
+      allowedProjectIds: supervisedProjects, scriptProjectIds, outboundProjectIds,
+      authorizedBy: supervisedAuthBy ?? "local_cli_operator",
+      authorizedAt: supervisedAuthAt ?? new Date(now()).toISOString(),
+    };
+    const authCheck = evaluateSupervisedHostAuthorization(candidateHostAuth, null);
+    if (!authCheck.authorized) {
+      throw new Error(authCheck.reason ?? "Invalid --authorize-supervised-delivery scope.");
+    }
+    if (!allowRealExecution || profilePaths.size !== 4) {
+      throw new Error("Supervised execution requires --allow-real-execution and --designer-config, --tester-config, --developer-config, --reviewer-config.");
+    }
+    if (supervisedProjects.some(id => !scriptProjectIds.includes(id) || !outboundProjectIds.includes(id)) ||
+        [...scriptProjectIds, ...outboundProjectIds].some(id => !supervisedProjects.includes(id))) {
+      throw new Error("Each supervised CLI project requires --allow-project-scripts <id> and --allow-project-outbound <id> for that project only.");
+    }
+    const loadRole = (role: "designer" | "tester" | "developer" | "reviewer") => {
+      const name = profilePaths.get("--" + role + "-config");
+      if (!name) throw new Error("Missing supervised role: " + role);
+      const profile = parseExecutionProfileJson(readFileSync(name, "utf8"), name);
+      if (profile.role !== role || profile.tool.kind === "mock" ||
+          !profile.policy.allowRealExecution || !profile.policy.allowSendRepoContent) {
+        throw new Error("Invalid or unauthorized supervised role: " + role);
+      }
+      return profile;
+    };
+    const profiles = {
+      designer: loadRole("designer"), tester: loadRole("tester"),
+      developer: loadRole("developer"), reviewer: loadRole("reviewer"),
+    };
+    supervisedDeliveryOptions = {
+      ...candidateHostAuth, execution: { kind: "real_cli", external: { profiles, authorized: true } },
+    };
+  }
+
+  if (deliveryMode === "local_bare_test_remote" && !bareRoot) {
+    throw new Error("local_bare_test_remote requires --delivery-bare-root.");
+  }
   const hasAnyAuthScopeFlag =
     authProjectId !== undefined ||
     authBindingId !== undefined ||
@@ -2249,6 +2510,15 @@ export function parseWorkbenchCliArgs(
     authBy !== undefined ||
     authAt !== undefined;
 
+  const baseOptions: ServerOptions = {
+    host: "127.0.0.1",
+    port,
+    ...(dbPath !== undefined ? { dbPath } : {}),
+    ...(webDistDir !== undefined ? { webDistDir } : {}),
+    ...(deliveryOptions !== undefined ? { delivery: deliveryOptions } : {}),
+    ...(supervisedDeliveryOptions !== undefined ? { supervisedDelivery: supervisedDeliveryOptions } : {}),
+  };
+
   if (feishuMode === "disabled") {
     if (authorizeRealFeishu || hasAnyAuthScopeFlag || feishuApiBase !== undefined) {
       throw new Error(
@@ -2258,10 +2528,7 @@ export function parseWorkbenchCliArgs(
     return {
       help: false,
       serverOptions: {
-        host: "127.0.0.1",
-        port,
-        ...(dbPath !== undefined ? { dbPath } : {}),
-        ...(webDistDir !== undefined ? { webDistDir } : {}),
+        ...baseOptions,
         ...(feishuModeExplicit ? { notifications: { feishu: { transportMode: "disabled" } } } : {}),
       },
     };
@@ -2279,10 +2546,7 @@ export function parseWorkbenchCliArgs(
     return {
       help: false,
       serverOptions: {
-        host: "127.0.0.1",
-        port,
-        ...(dbPath !== undefined ? { dbPath } : {}),
-        ...(webDistDir !== undefined ? { webDistDir } : {}),
+        ...baseOptions,
         notifications: {
           feishu: {
             transportMode: "local_simulator",
@@ -2328,10 +2592,7 @@ export function parseWorkbenchCliArgs(
   return {
     help: false,
     serverOptions: {
-      host: "127.0.0.1",
-      port,
-      ...(dbPath !== undefined ? { dbPath } : {}),
-      ...(webDistDir !== undefined ? { webDistDir } : {}),
+      ...baseOptions,
       notifications: {
         feishu: {
           transportMode: "authorized_real",

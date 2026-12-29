@@ -13,6 +13,11 @@ import {
   type V02BIndependenceFacts,
 } from "../v02bContracts.js";
 import { resolveTaskPathPolicy } from "../pathPolicy.js";
+import {
+  matchesInitialProfileCriteria,
+  parseProjectProfileBinding,
+  validateProfileVerificationEvidenceContent,
+} from "../projectProfileVerifier.js";
 import type { V02BMinimalFailureHandoff } from "../v02bVerifier.js";
 import { inspectV02CHardChecks, sortEvidenceByExecutionOrder } from "../v02cPolicies.js";
 import { isIndependencePolicy, isRecord, type IndependencePolicy } from "../types.js";
@@ -152,6 +157,9 @@ export function authorizeCurrentCandidate(
   if (frozenReq === null || frozenReq.status !== "frozen" || frozenReq.sourceDesignId === null) {
     return deny("evidence_missing", "Frozen requirement/design binding is missing.");
   }
+  if (!matchesInitialProfileCriteria(task.configSnapshot, frozenReq.version, frozenReq.acceptanceCriteria)) {
+    return deny("candidate_evidence_mismatch", "Initial acceptance criteria differ from the workbench binding.");
+  }
   if (task.configSnapshot["v03cPractice"] !== undefined &&
       !isSupportedFrozenIntent(workflow.store.getRequirementVersion(taskId, 1), frozenReq, workflow.store.listV02CDecisions(taskId))) {
     return deny("candidate_not_authorized", "Original and frozen requirements must match the supported isolated scenario and its decision.");
@@ -266,6 +274,67 @@ export function authorizeCurrentCandidate(
       verificationCheck.ok ? "candidate_evidence_mismatch" : verificationCheck.failureCode,
       verificationCheck.ok ? "Verification report did not pass." : verificationCheck.reason,
     );
+  }
+  const projectProfile = parseProjectProfileBinding(task.configSnapshot);
+  if (task.configSnapshot["projectProfile"] !== undefined && projectProfile === null) {
+    return deny("candidate_evidence_mismatch", "Invalid frozen project profile.");
+  }
+  let profileEvidenceId: string | null = null;
+  if (projectProfile !== null) {
+    if (projectProfile.baselineSha !== task.baselineRef) {
+      return deny(
+        "candidate_evidence_mismatch",
+        `Project profile baselineSha (${projectProfile.baselineSha}) does not match task baselineRef (${task.baselineRef}).`,
+      );
+    }
+    const profileCandidates = evidences.filter(
+      (ev) =>
+        ev.valid &&
+        ev.evidenceType === "profile_verification_evidence" &&
+        ev.nodeId === verifyNode.nodeId &&
+        ev.attemptId === verifyAttempt.attemptId &&
+        ev.candidateId === candidateId &&
+        ev.candidateDigest === candidate.candidateDigest &&
+        ev.requirementVersion === task.currentRequirementVersion &&
+        ev.verificationPlanVersion === planVersion,
+    );
+    const profileEv = sortEvidenceByExecutionOrder(workflow.store, profileCandidates).at(-1);
+    if (profileEv === undefined) {
+      return deny(
+        "evidence_missing",
+        "No node/attempt-bound profile_verification_evidence exists for the current candidate and plan.",
+      );
+    }
+    if (!evidenceDiskOk(workflow.evidenceBaseDir, profileEv)) {
+      return deny(
+        "evidence_digest_mismatch",
+        "Project profile verification evidence failed disk digest verification.",
+      );
+    }
+    const parsedProfile = readJsonRecordSync(workflow.evidenceBaseDir, profileEv.filePath);
+    if (!parsedProfile.ok) {
+      return deny("candidate_evidence_mismatch", parsedProfile.reason);
+    }
+    const profileCheck = validateProfileVerificationEvidenceContent(parsedProfile.record, {
+      commands: projectProfile.commands,
+      taskId,
+      projectId: projectProfile.projectId,
+      baselineSha: task.baselineRef,
+      requirementVersion: task.currentRequirementVersion,
+      verificationPlanVersion: planArtifacts.plan.verificationPlanVersion,
+      verifyId: verificationCheck.report.verifyId,
+      nodeId: verifyNode.nodeId,
+      attemptId: verifyAttempt.attemptId,
+      candidateId,
+      candidateDigest: candidate.candidateDigest,
+      diffSha256: candidate.diffSha256,
+      snapshotSha256: candidate.snapshotSha256,
+      expectedPassed: true,
+    });
+    if (!profileCheck.ok) {
+      return deny(profileCheck.failureCode, `Project profile verification evidence validation failed: ${profileCheck.reason}`);
+    }
+    profileEvidenceId = profileEv.evidenceId;
   }
   const diffAbs = resolveEvidencePath(workflow.evidenceBaseDir, candidate.diffPath);
   let diffText: string;
@@ -402,6 +471,10 @@ export function authorizeCurrentCandidate(
     verificationPlanVersion: planArtifacts.plan.verificationPlanVersion,
     failureCode: null,
     reason: `Candidate ${candidate.candidateId} is authorized by current-plan verification, fresh-session review, hard checks, and persisted ${independence.policy} independence facts. Local authorization only; no remote push.`,
-    matchedEvidenceIds: [verificationEv.evidenceId, reviewEv.evidenceId],
+    ...(profileEvidenceId !== null ? { profileEvidenceId } : {}),
+    matchedEvidenceIds:
+      profileEvidenceId !== null
+        ? [verificationEv.evidenceId, reviewEv.evidenceId, profileEvidenceId]
+        : [verificationEv.evidenceId, reviewEv.evidenceId],
   };
 }

@@ -1,4 +1,5 @@
 import { parseIsolatedProjectConfig } from "../isolatedWorkspace.js";
+import { isProjectProfileTask, matchesInitialProfileCriteria } from "../projectProfileVerifier.js";
 import { redactText } from "../redaction.js";
 import type { V02CDecisionRecord, V02CTaskPolicy, V02CUsageLedgerEntry } from "../v02cTypes.js";
 import { isPidAlive } from "../processExecutor.js";
@@ -1260,7 +1261,8 @@ function requirementMatchesHistory(
   if (req.version === 1 && isRecord(fixture) && fixture["rawRequirement"] !== req.rawRequirement) return false;
   if (frozen && (req.status !== "frozen" || frozen.payload["sourceDesignId"] !== req.sourceDesignId)) return false;
   if (req.status !== "frozen") return req.status === "draft" && !origin.payload["requirementDigest"];
-  return req.frozenRequirementSummary !== null &&
+  return matchesInitialProfileCriteria(task.configSnapshot, req.version, req.acceptanceCriteria) &&
+    req.frozenRequirementSummary !== null &&
     req.requirementDigest === computeRequirementDigest(req.frozenRequirementSummary, req.acceptanceCriteria) &&
     req.requirementDigest === (frozen ?? origin).payload["requirementDigest"];
 }
@@ -1395,7 +1397,11 @@ export function inspectWorkflowRecovery(
     const attempt = attempts.find(a => a.nodeId === node.nodeId && a.attemptNo === node.latestAttemptNo &&
       a.requirementVersion === node.requirementVersion && a.role === node.role && a.round === node.round);
     const ids = attempt && finished.get(attempt.attemptId)?.payload["evidenceIds"];
-    for (const type of REQUIRED_EVIDENCE[node.nodeType]) {
+    const requiredTypes: readonly EvidenceType[] =
+      node.nodeType === "verify" && isProjectProfileTask(task)
+        ? ["verification_report", "profile_verification_evidence"]
+        : REQUIRED_EVIDENCE[node.nodeType];
+    for (const type of requiredTypes) {
       if (attempt && Array.isArray(ids) && evidences.some(ev => ev.valid && ev.nodeId === node.nodeId &&
           ev.requirementVersion === node.requirementVersion && ev.attemptId === attempt.attemptId &&
           ev.evidenceType === type && ids.includes(ev.evidenceId))) continue;

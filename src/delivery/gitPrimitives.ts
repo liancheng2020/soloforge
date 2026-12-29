@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
+  DeliveryCredentialStatusView,
   DeliveryPolicyMode,
   DeliveryRemoteKind,
 } from "../../shared/contracts/delivery.js";
@@ -12,6 +13,15 @@ import { isPathAllowedByPolicy, normalizeRepoRelativePath } from "../pathPolicy.
 import { executeProcess } from "../processExecutor.js";
 import { redactText, toRelativeEvidencePath } from "../redaction.js";
 import { applyDeliveredPatchToCleanWorkspace } from "../workspaceDiff.js";
+import {
+  classifyRemoteProtocol,
+  hasPlaintextCredentialInRemoteUrl,
+  validateAllowedRemoteFingerprints,
+  validateCredentialForRemoteUrl,
+  validateDeliveryCredentialRef,
+  withGitCredentialEnv,
+  type DeliveryCredentialRef,
+} from "./deliveryAuth.js";
 import { GitDeliveryError, type GitDelivererPolicyOptions, type GitDelivererTestHooks } from "./types.js";
 import { localBareFingerprint, localReceiveEnv } from "./localBareRemote.js";
 
@@ -84,11 +94,17 @@ export async function runSafeGit(
     readonly env?: Readonly<Record<string, string>>;
     readonly maxOutputBytes?: number;
     readonly allowFileProtocol?: boolean;
+    readonly hardenNetworkTransfer?: boolean;
   },
 ): Promise<SafeGitResult> {
   const prefixArgs = ["-c", `core.hooksPath=${NULL_DEVICE}`];
-  if (options?.allowFileProtocol) {
+  if (options?.allowFileProtocol === true) {
     prefixArgs.push("-c", "protocol.file.allow=always");
+  } else if (options?.allowFileProtocol === false) {
+    prefixArgs.push("-c", "protocol.file.allow=never");
+  }
+  if (options?.hardenNetworkTransfer) {
+    prefixArgs.push("-c", "http.followRedirects=false", "-c", "credential.helper=");
   }
   const exec = await executeProcess({
     executable: "git",
@@ -275,6 +291,9 @@ export interface InspectedRemote {
   readonly remoteKind: DeliveryRemoteKind;
   readonly remoteAllowedByPolicy: boolean;
   readonly diagnostic: string | null;
+  readonly plaintextCredentialDetected?: boolean;
+  readonly credentialProtocolMismatch?: boolean;
+  readonly credentialStatus?: DeliveryCredentialStatusView;
 }
 
 export async function inspectGitRemote(
@@ -325,6 +344,21 @@ export async function inspectGitRemote(
   const displayUrl = redactRemoteUrl(rawUrl);
   if (isNetworkRemoteUrl(rawUrl)) {
     const fingerprint = computeNetworkRemoteFingerprint(rawUrl);
+    const plaintextCredentialDetected = hasPlaintextCredentialInRemoteUrl(rawUrl);
+    const credCheck = validateDeliveryCredentialRef(policy.credential, policy.env);
+    if (plaintextCredentialDetected) {
+      return {
+        remoteName,
+        rawTarget: null,
+        remoteUrlDisplay: displayUrl,
+        remoteFingerprint: fingerprint,
+        remoteKind: "network",
+        remoteAllowedByPolicy: false,
+        plaintextCredentialDetected: true,
+        credentialStatus: credCheck.status,
+        diagnostic: "远端 URL 包含明文凭据（用户名/密码/令牌或敏感查询参数），严禁使用明文凭据推送；请移除 URL 内嵌凭据并改用安全环境变量凭据引用。",
+      };
+    }
     if (mode === "disabled") {
       return {
         remoteName,
@@ -347,15 +381,67 @@ export async function inspectGitRemote(
         diagnostic: "当前策略仅允许推送到本地临时裸仓库（local_bare_test_remote），已拦截网络远端推送。",
       };
     }
-    const allowed = (policy.allowedRemoteFingerprints ?? []).includes(fingerprint);
+    const protoCheck = validateCredentialForRemoteUrl(policy.credential, rawUrl);
+    if (!protoCheck.ok) {
+      return {
+        remoteName,
+        rawTarget: rawUrl,
+        remoteUrlDisplay: displayUrl,
+        remoteFingerprint: fingerprint,
+        remoteKind: "network",
+        remoteAllowedByPolicy: false,
+        credentialProtocolMismatch: true,
+        credentialStatus: { ...credCheck.status, diagnostic: protoCheck.reason },
+        diagnostic: protoCheck.reason,
+      };
+    }
+    const fpValidation = validateAllowedRemoteFingerprints(policy.allowedRemoteFingerprints);
+    if (!fpValidation.ok) {
+      return {
+        remoteName,
+        rawTarget: rawUrl,
+        remoteUrlDisplay: displayUrl,
+        remoteFingerprint: fingerprint,
+        remoteKind: "network",
+        remoteAllowedByPolicy: false,
+        credentialStatus: credCheck.status,
+        diagnostic: fpValidation.error,
+      };
+    }
+    const allowedByFp = fpValidation.fingerprints.includes(fingerprint);
+    if (!allowedByFp) {
+      return {
+        remoteName,
+        rawTarget: rawUrl,
+        remoteUrlDisplay: displayUrl,
+        remoteFingerprint: fingerprint,
+        remoteKind: "network",
+        remoteAllowedByPolicy: false,
+        credentialStatus: credCheck.status,
+        diagnostic: "该网络远端未在明确授权的 remoteFingerprint 白名单内，禁止推送。",
+      };
+    }
+    if (!credCheck.ok) {
+      return {
+        remoteName,
+        rawTarget: rawUrl,
+        remoteUrlDisplay: displayUrl,
+        remoteFingerprint: fingerprint,
+        remoteKind: "network",
+        remoteAllowedByPolicy: false,
+        credentialStatus: credCheck.status,
+        diagnostic: credCheck.status.diagnostic ?? "远端安全凭据校验失败，禁止推送。",
+      };
+    }
     return {
       remoteName,
       rawTarget: rawUrl,
       remoteUrlDisplay: displayUrl,
       remoteFingerprint: fingerprint,
       remoteKind: "network",
-      remoteAllowedByPolicy: allowed,
-      diagnostic: allowed ? null : "该网络远端未在明确授权的 remoteFingerprint 白名单内，禁止推送。",
+      remoteAllowedByPolicy: true,
+      credentialStatus: credCheck.status,
+      diagnostic: null,
     };
   }
 
@@ -526,6 +612,33 @@ export async function inspectGitRemote(
         diagnostic: "本地裸仓库或 allowedBareRemoteRoot 不在明确允许的系统临时目录范围内，已拦截推送。",
       };
     }
+    const credCheck = validateDeliveryCredentialRef(policy.credential, policy.env);
+    const localProtoCheck = validateCredentialForRemoteUrl(policy.credential, rawUrl);
+    if (!localProtoCheck.ok) {
+      return {
+        remoteName,
+        rawTarget: realLocalPath,
+        remoteUrlDisplay: redactText(realLocalPath),
+        remoteFingerprint: fingerprint,
+        remoteKind: "local_bare",
+        remoteAllowedByPolicy: false,
+        credentialProtocolMismatch: true,
+        credentialStatus: { ...credCheck.status, diagnostic: localProtoCheck.reason },
+        diagnostic: localProtoCheck.reason,
+      };
+    }
+    if (!credCheck.ok) {
+      return {
+        remoteName,
+        rawTarget: realLocalPath,
+        remoteUrlDisplay: redactText(realLocalPath),
+        remoteFingerprint: fingerprint,
+        remoteKind: "local_bare",
+        remoteAllowedByPolicy: false,
+        credentialStatus: credCheck.status,
+        diagnostic: credCheck.status.diagnostic ?? "交付安全凭据校验失败，禁止推送。",
+      };
+    }
     return {
       remoteName,
       rawTarget: realLocalPath,
@@ -533,19 +646,73 @@ export async function inspectGitRemote(
       remoteFingerprint: fingerprint,
       remoteKind: "local_bare",
       remoteAllowedByPolicy: true,
+      credentialStatus: credCheck.status,
       diagnostic: null,
     };
   }
 
-  const allowed = (policy.allowedRemoteFingerprints ?? []).includes(fingerprint);
+  const credCheck = validateDeliveryCredentialRef(policy.credential, policy.env);
+  const localProtoCheck = validateCredentialForRemoteUrl(policy.credential, rawUrl);
+  if (!localProtoCheck.ok) {
+    return {
+      remoteName,
+      rawTarget: realLocalPath,
+      remoteUrlDisplay: redactText(realLocalPath),
+      remoteFingerprint: fingerprint,
+      remoteKind: "local_bare",
+      remoteAllowedByPolicy: false,
+      credentialProtocolMismatch: true,
+      credentialStatus: { ...credCheck.status, diagnostic: localProtoCheck.reason },
+      diagnostic: localProtoCheck.reason,
+    };
+  }
+  const fpValidation = validateAllowedRemoteFingerprints(policy.allowedRemoteFingerprints);
+  if (!fpValidation.ok) {
+    return {
+      remoteName,
+      rawTarget: realLocalPath,
+      remoteUrlDisplay: redactText(realLocalPath),
+      remoteFingerprint: fingerprint,
+      remoteKind: "local_bare",
+      remoteAllowedByPolicy: false,
+      credentialStatus: credCheck.status,
+      diagnostic: fpValidation.error,
+    };
+  }
+  const allowed = fpValidation.fingerprints.includes(fingerprint);
+  if (!allowed) {
+    return {
+      remoteName,
+      rawTarget: realLocalPath,
+      remoteUrlDisplay: redactText(realLocalPath),
+      remoteFingerprint: fingerprint,
+      remoteKind: "local_bare",
+      remoteAllowedByPolicy: false,
+      credentialStatus: credCheck.status,
+      diagnostic: "该远端未在授权的 remoteFingerprint 白名单内。",
+    };
+  }
+  if (!credCheck.ok) {
+    return {
+      remoteName,
+      rawTarget: realLocalPath,
+      remoteUrlDisplay: redactText(realLocalPath),
+      remoteFingerprint: fingerprint,
+      remoteKind: "local_bare",
+      remoteAllowedByPolicy: false,
+      credentialStatus: credCheck.status,
+      diagnostic: credCheck.status.diagnostic ?? "远端安全凭据校验失败，禁止推送。",
+    };
+  }
   return {
     remoteName,
     rawTarget: realLocalPath,
     remoteUrlDisplay: redactText(realLocalPath),
     remoteFingerprint: fingerprint,
     remoteKind: "local_bare",
-    remoteAllowedByPolicy: allowed,
-    diagnostic: allowed ? null : "该远端未在授权的 remoteFingerprint 白名单内。",
+    remoteAllowedByPolicy: true,
+    credentialStatus: credCheck.status,
+    diagnostic: null,
   };
 }
 
@@ -740,19 +907,48 @@ async function localRefBlocker(
 export async function lsRemoteBranchHead(
   remoteTarget: string,
   targetRef: string,
-  options?: { readonly cwd?: string; readonly timeoutMs?: number; readonly allowFileProtocol?: boolean; readonly expectedFingerprint?: string },
+  options?: {
+    readonly cwd?: string;
+    readonly timeoutMs?: number;
+    readonly allowFileProtocol?: boolean;
+    readonly expectedFingerprint?: string;
+    readonly credential?: DeliveryCredentialRef;
+    readonly credentialEnv?: Readonly<Record<string, string | undefined>>;
+  },
 ): Promise<LsRemoteBranchResult> {
   const cwd = options?.cwd ?? os.tmpdir();
-  const res = await runSafeGit(cwd, ["ls-remote", "--heads", "--", remoteTarget, targetRef], {
-    timeoutMs: options?.timeoutMs ?? 15_000,
-    allowFileProtocol: options?.allowFileProtocol ?? true,
-  });
+  const isLocalRemote = classifyRemoteProtocol(remoteTarget) === "local";
+  let res: SafeGitResult;
+  let secrets: readonly string[] = [];
+  try {
+    res = await withGitCredentialEnv(
+      options?.credential,
+      options?.credentialEnv,
+      async (cred) => {
+        secrets = cred.secrets;
+        return await runSafeGit(cwd, ["ls-remote", "--heads", "--", remoteTarget, targetRef], {
+          timeoutMs: options?.timeoutMs ?? 15_000,
+          allowFileProtocol: isLocalRemote ? (options?.allowFileProtocol ?? true) : false,
+          hardenNetworkTransfer: true,
+          ...(Object.keys(cred.env).length > 0 ? { env: cred.env } : {}),
+        });
+      },
+      remoteTarget,
+    );
+  } catch (error: unknown) {
+    return {
+      reachable: false,
+      exists: false,
+      headSha: null,
+      error: redactText(error instanceof Error ? error.message : String(error), secrets),
+    };
+  }
   if (!res.ok) {
     return {
       reachable: false,
       exists: false,
       headSha: null,
-      error: redactText(res.stderr.trim() || (res.timedOut ? "查询远端分支超时。" : "无法连接远端查询分支状态。")),
+      error: redactText(res.stderr.trim() || (res.timedOut ? "查询远端分支超时。" : "无法连接远端查询分支状态。"), secrets),
     };
   }
   const blocker = await localRefBlocker(remoteTarget, targetRef, options?.timeoutMs ?? 15_000, options?.expectedFingerprint);
@@ -1400,15 +1596,24 @@ export async function pushCommitConditionalCreate(input: {
   readonly readTimeoutMs?: number;
   readonly pushTimeoutMs?: number;
   readonly expectedFingerprint: string;
+  readonly credential?: DeliveryCredentialRef;
+  readonly credentialEnv?: Readonly<Record<string, string | undefined>>;
   readonly beforeDispatch: () => Promise<void>;
   readonly assertCanPush: () => void;
   readonly testHooks?: GitDelivererTestHooks;
 }): Promise<ConditionalPushResult> {
+  const protoCheck = validateCredentialForRemoteUrl(input.credential, input.remoteTarget);
+  if (!protoCheck.ok) {
+    throw new GitDeliveryError(403, protoCheck.code, protoCheck.reason);
+  }
+  const isLocalRemote = protoCheck.protocol === "local";
   const preCheck = await lsRemoteBranchHead(input.remoteTarget, input.targetRef, {
     cwd: input.tempRepoDir,
     expectedFingerprint: input.expectedFingerprint,
     timeoutMs: input.readTimeoutMs ?? 15_000,
-    allowFileProtocol: true,
+    allowFileProtocol: isLocalRemote,
+    ...(input.credential !== undefined ? { credential: input.credential } : {}),
+    ...(input.credentialEnv !== undefined ? { credentialEnv: input.credentialEnv } : {}),
   });
   if (!preCheck.reachable) {
     return {
@@ -1441,24 +1646,38 @@ export async function pushCommitConditionalCreate(input: {
   await input.beforeDispatch();
   const blocker = await localRefBlocker(input.remoteTarget, input.targetRef, input.readTimeoutMs ?? 15_000, input.expectedFingerprint);
   if (blocker) throw new GitDeliveryError(409, "delivery_snapshot_changed", blocker);
-  input.assertCanPush();
-  const pushRes = await runSafeGit(
-    input.tempRepoDir,
-    [
-      "push",
-      "--atomic",
-      "--no-follow-tags",
-      ...(localEnv ? ['--receive-pack="$SF_RECEIVER"'] : []),
-      `--force-with-lease=${input.targetRef}:`,
-      "--",
-      input.remoteTarget,
-      `${input.commitSha}:${input.targetRef}`,
-    ],
-    {
-      ...(localEnv ? { env: localEnv } : {}),
-      timeoutMs: input.pushTimeoutMs ?? 30_000,
-      allowFileProtocol: true,
+  let pushSecrets: readonly string[] = [];
+  const pushRes = await withGitCredentialEnv(
+    input.credential,
+    input.credentialEnv,
+    async (cred) => {
+      pushSecrets = cred.secrets;
+      input.assertCanPush();
+      const mergedEnv: Record<string, string> = {
+        ...cred.env,
+        ...(localEnv ?? {}),
+      };
+      return await runSafeGit(
+        input.tempRepoDir,
+        [
+          "push",
+          "--atomic",
+          "--no-follow-tags",
+          ...(localEnv ? ['--receive-pack="$SF_RECEIVER"'] : []),
+          `--force-with-lease=${input.targetRef}:`,
+          "--",
+          input.remoteTarget,
+          `${input.commitSha}:${input.targetRef}`,
+        ],
+        {
+          ...(Object.keys(mergedEnv).length > 0 ? { env: mergedEnv } : {}),
+          timeoutMs: input.pushTimeoutMs ?? 30_000,
+          allowFileProtocol: isLocalRemote,
+          hardenNetworkTransfer: true,
+        },
+      );
     },
+    input.remoteTarget,
   );
   await input.testHooks?.afterPushBeforePostCheck?.({
     timedOut: pushRes.timedOut,
@@ -1471,7 +1690,9 @@ export async function pushCommitConditionalCreate(input: {
     cwd: input.tempRepoDir,
     expectedFingerprint: input.expectedFingerprint,
     timeoutMs: input.readTimeoutMs ?? 15_000,
-    allowFileProtocol: true,
+    allowFileProtocol: isLocalRemote,
+    ...(input.credential !== undefined ? { credential: input.credential } : {}),
+    ...(input.credentialEnv !== undefined ? { credentialEnv: input.credentialEnv } : {}),
   });
   if (postCheck.reachable && postCheck.exists && postCheck.headSha === input.commitSha) {
     return { outcome: "pushed", remoteHeadSha: postCheck.headSha };
@@ -1519,7 +1740,7 @@ export async function pushCommitConditionalCreate(input: {
       reason: `推送结果未确认，且远端分支 ${input.targetRef} 当前指向其他提交（${postCheck.headSha.slice(0, 12)}，原提交 ${input.commitSha.slice(0, 12)}）。已保留原提交并转入待核查，禁止重新生成提交。`,
     };
   }
-  const stderrSummary = redactText(pushRes.stderr.trim() || (pushRes.timedOut ? "git push 超时" : "git push 失败"));
+  const stderrSummary = redactText(pushRes.stderr.trim() || (pushRes.timedOut ? "git push 超时" : "git push 失败"), pushSecrets);
   return {
     outcome: "unknown",
     remoteHeadSha: postCheck.headSha,

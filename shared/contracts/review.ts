@@ -528,6 +528,7 @@ export interface ReviewCandidateAuthorizationResult {
   verificationPlanVersion: string | null;
   failureCode: string | null;
   reason: string;
+  profileEvidenceId?: string;
   matchedEvidenceIds: string[];
 }
 

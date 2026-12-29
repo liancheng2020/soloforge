@@ -112,6 +112,7 @@ export const EVIDENCE_TYPES = [
   "test_plan",
   "independent_cases",
   "verification_report",
+  "profile_verification_evidence",
   "review_report",
   "collab_report",
 ] as const;
@@ -636,6 +637,7 @@ export interface CandidateAuthorizationResult {
   readonly verificationPlanVersion: string | null;
   readonly failureCode: string | null;
   readonly reason: string;
+  readonly profileEvidenceId?: string;
   readonly matchedEvidenceIds: readonly string[];
 }
 

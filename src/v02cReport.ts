@@ -564,7 +564,10 @@ function isFailureObservation(value: unknown): boolean {
   );
 }
 
-export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleReport {
+export function isV02CFourRoleReport(
+  value: unknown,
+  options?: { readonly expectedCriteriaIds?: readonly string[] },
+): value is V02CFourRoleReport {
   if (!isRecord(value)) return false;
   const statuses = ["passed", "failed", "timed_out", "cancelled", "blocked", "waiting_decision"];
   if (
@@ -626,6 +629,21 @@ export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleRepor
     !nonEmptyString(value["orchestratorDecision"]) ||
     (value["sanitizedError"] !== null && typeof value["sanitizedError"] !== "string") ||
     !nonEmptyString(value["reportPath"])
+  ) {
+    return false;
+  }
+  const allCriteria = value["criteriaResults"] as readonly Record<string, unknown>[];
+  const allCriteriaIds = allCriteria.map((item) => item["id"] as string);
+  if (new Set(allCriteriaIds).size !== allCriteriaIds.length) {
+    return false;
+  }
+  const expectedCriteriaIds = options?.expectedCriteriaIds;
+  if (
+    expectedCriteriaIds !== undefined &&
+    expectedCriteriaIds.length > 0 &&
+    (allCriteria.length > 0 || value["deliveryEligible"] === true) &&
+    (allCriteria.length !== expectedCriteriaIds.length ||
+      allCriteria.some((item, index) => item["id"] !== expectedCriteriaIds[index]))
   ) {
     return false;
   }
@@ -788,10 +806,13 @@ export function isV02CFourRoleReport(value: unknown): value is V02CFourRoleRepor
       return false;
     }
     const criteria = value["criteriaResults"] as readonly Record<string, unknown>[];
-    const expected = ["AC-1", "AC-2", "AC-3", "AC-4"];
     if (
-      criteria.length !== expected.length ||
-      criteria.some((item, index) => item["id"] !== expected[index] || item["status"] !== "pass")
+      criteria.length === 0 ||
+      criteria.some(
+        (item, index) =>
+          item["status"] !== "pass" ||
+          (expectedCriteriaIds === undefined && item["id"] !== `AC-${index + 1}`),
+      )
     ) {
       return false;
     }

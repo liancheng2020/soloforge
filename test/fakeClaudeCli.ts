@@ -158,6 +158,14 @@ async function main(): Promise<void> {
   const requestedModel = getArgValue(argv, "--model") ?? "unknown-model";
   const targetFile = path.join(process.cwd(), "src", "tags.mjs");
 
+  if (mode === "v05d-greeting") {
+    await writeFile(path.join(process.cwd(), "src/greeting.mjs"),
+      "export function greet(name) { return 'Hello, ' + (name.trim() || 'world'); }\n");
+    console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false,
+      result: "Edited greeting.mjs", num_turns: 1, usage: { input_tokens: 80, output_tokens: 50 },
+      modelUsage: { [requestedModel]: { inputTokens: 80, outputTokens: 50 } } }));
+    return;
+  }
   if (mode === "v02-429") {
     console.log(JSON.stringify({ type: "result", subtype: "success", is_error: true,
       terminal_reason: "api_error", api_error_status: 429, api_error_type: "rate_limit_error", result: "Rate limited" }));

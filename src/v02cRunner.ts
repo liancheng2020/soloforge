@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parseCases, parseDesign, parseReview, participantHistory, prepareRoles, RoleFailure } from "./v02Roles.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { evaluateCrossModelIndependence } from "./crossModelIndependence.js";
@@ -81,6 +81,8 @@ import {
 import { V02C_SCENARIOS } from "./v02cTypes.js";
 import type {
   BudgetPolicyConfig,
+  SupervisedRepositoryRoleSnapshot,
+  SupervisedRepositoryRunInput,
   V02CCandidateTrace,
   V02CStageTelemetryOverride,
   V02CClock,
@@ -100,8 +102,11 @@ import {
   isCrossModelIndependenceReport,
   isIndependencePolicy,
   isRecord,
+  type AgentRole,
   type CrossModelIndependenceReport,
   type IndependencePolicy,
+  type NumberedAcceptanceCriterion,
+  type RoleParticipantSummary,
 } from "./types.js";
 import {
   applyDeliveredPatchToCleanWorkspace,
@@ -110,6 +115,15 @@ import {
   computeWorkspaceSnapshotDigest,
 } from "./workspaceDiff.js";
 import { parseIsolatedProjectConfig, type V03CIsolatedProjectConfig } from "./isolatedWorkspace.js";
+import { runSafeGit } from "./delivery/gitPrimitives.js";
+import {
+  PROFILE_VERIFIER_IGNORE_DIRS,
+  parseProjectProfileBinding,
+  runProjectProfileVerification,
+  validateProfileVerificationEvidenceContent,
+  type ProjectProfileRunInput,
+  type ProjectProfileTaskBinding,
+} from "./projectProfileVerifier.js";
 import { isolatedScenario } from "./scenarios/isolated.js";
 
 class V02CRunCancelled extends Error {}
@@ -425,6 +439,8 @@ type PreparedReport = {
   readonly report: V02BVerificationReport;
   readonly reportRelPath: string;
   readonly reportSha256: string;
+  readonly profileEvidenceRelPath?: string;
+  readonly profileEvidenceSha256?: string;
 };
 
 async function runVerificationForScenario(params: {
@@ -447,6 +463,9 @@ async function runVerificationForScenario(params: {
   readonly onUnconfirmedExit: (reason: string) => void;
   readonly tempWorkspaceParent?: string;
   readonly isolatedProjectConfig?: V03CIsolatedProjectConfig | null;
+  readonly projectProfileBinding?: ProjectProfileTaskBinding | null;
+  readonly projectProfileRun?: ProjectProfileRunInput | null;
+  readonly supervisedRun?: SupervisedRepositoryRunInput | null;
 }): Promise<PreparedReport> {
   const verifyId = makeId(`verify-v02c-r${String(params.node.round)}`, Date.now());
   const injected = params.transientFailureKind !== null;
@@ -512,6 +531,54 @@ async function runVerificationForScenario(params: {
     const text = `${JSON.stringify(report, null, 2)}\n`;
     await writeFile(path.join(params.evidenceDir, reportRelPath), text, "utf8");
     return { report, reportRelPath, reportSha256: sha256(text) };
+  }
+  if (params.projectProfileBinding !== undefined && params.projectProfileBinding !== null && !injected) {
+    const binding = params.projectProfileBinding;
+    const profileResult = await runProjectProfileVerification({
+      project: {
+        id: binding.projectId,
+        name: binding.projectName,
+        path: binding.rootPath,
+        commands: binding.commands,
+        allowedPaths: binding.allowedPaths,
+        forbiddenPaths: binding.forbiddenPaths,
+        hardLimits: {
+          protectedPaths: binding.protectedPaths,
+        },
+      },
+      baselineSha: params.baselineRef,
+      verifyId,
+      taskId: params.taskId,
+      requirementVersion: params.candidate.requirementVersion,
+      requirementDigest: params.requirementDigest,
+      candidate: params.candidate,
+      nodeId: params.node.nodeId,
+      attemptId: params.attempt.attemptId,
+      evidenceDir: params.evidenceDir,
+      testPlanRelPath: params.planArtifacts.planEvidence.filePath,
+      testPlanSha256: params.planArtifacts.planEvidence.contentSha256,
+      expectedPlanVersion: params.planArtifacts.plan.verificationPlanVersion,
+      expectedCriteriaIds: params.criteriaIds,
+      sourceMode: params.planArtifacts.plan.executionMode,
+      beforeCommand: () => assertSupervisedAuthorization(params.supervisedRun),
+      constraints: binding.constraints,
+      ...(params.tempWorkspaceParent !== undefined ? { tempWorkspaceParent: params.tempWorkspaceParent } : {}),
+      commandTimeoutMs: params.projectProfileRun?.commandTimeoutMs ?? params.supervisedRun?.commandTimeoutMs ?? params.timeoutMs,
+      casesTimeoutMs: params.projectProfileRun?.casesTimeoutMs ?? params.supervisedRun?.casesTimeoutMs ?? params.timeoutMs,
+      ...((params.projectProfileRun?.extraEnv ?? params.supervisedRun?.extraEnv) !== undefined
+        ? { extraEnv: (params.projectProfileRun?.extraEnv ?? params.supervisedRun?.extraEnv)! }
+        : {}),
+      signal: params.signal,
+      onUnconfirmedExit: params.onUnconfirmedExit,
+    });
+    if (profileResult.report.exitConfirmed) assertSupervisedAuthorization(params.supervisedRun);
+    return {
+      report: profileResult.report,
+      reportRelPath: profileResult.reportRelPath,
+      reportSha256: profileResult.reportSha256,
+      profileEvidenceRelPath: profileResult.profileEvidenceRelPath,
+      profileEvidenceSha256: profileResult.profileEvidenceSha256,
+    };
   }
   if (params.isolatedProjectConfig !== undefined && params.isolatedProjectConfig !== null && !injected) {
     return await isolatedScenario.verify({
@@ -585,6 +652,12 @@ export async function resumeV02CFourRoleTask(options: V02CRunOptions): Promise<V
   return runV02CInternal({ ...options, resumeOnly: true });
 }
 
+function assertSupervisedAuthorization(run: SupervisedRepositoryRunInput | null | undefined): void {
+  if (run && (!run.hostAuthorized || !run.isAuthorized())) {
+    throw new RoleFailure("supervised_delivery_authorization_revoked", "受控执行授权已撤销，停止后续调度。", false, true);
+  }
+}
+
 async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> {
   const clockProfile =
     options.clock === undefined
@@ -606,7 +679,27 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   const evidenceBaseDir = path.resolve(options.evidenceBaseDir ?? getDefaultEvidenceBaseDir());
   const stateDbPath = path.resolve(options.stateDbPath ?? getDefaultStateDbPath(evidenceBaseDir));
 
-  const mode = !options.external ? "mock" : options.external.testHooks ? "fake_cli" : "real_cli";
+  const supervisedRun = options.supervisedRun;
+  if (supervisedRun !== undefined) {
+    if (options.projectProfileRun !== undefined || options.external !== undefined) {
+      throw new Error("supervisedRun cannot be combined with projectProfileRun or external options.");
+    }
+    if (supervisedRun.hostAuthorized !== true) {
+      throw new Error("supervisedRun requires explicit trusted-host authorization.");
+    }
+    if (supervisedRun.sourceMode === "real_cli") {
+      if (supervisedRun.external === undefined || supervisedRun.external.testHooks !== undefined || supervisedRun.roleProvider !== undefined) {
+        throw new Error("supervisedRun real_cli requires real external profiles without fake_cli hooks or roleProvider.");
+      }
+    } else if (supervisedRun.roleProvider === undefined && supervisedRun.external?.testHooks === undefined) {
+      throw new Error("supervisedRun fake_cli requires either roleProvider or external.testHooks.");
+    }
+  }
+  const effectiveExternal = supervisedRun?.external ?? options.external;
+  const supervisedRoleProvider = supervisedRun?.sourceMode === "fake_cli" ? supervisedRun.roleProvider : undefined;
+  const activeProfileRoleProvider = options.projectProfileRun?.roleProvider ?? supervisedRoleProvider;
+
+  const mode = supervisedRun ? supervisedRun.sourceMode : !options.external ? "mock" : options.external.testHooks ? "fake_cli" : "real_cli";
   const source = { executionMode: mode, simulated: mode !== "real_cli" } as const;
   if (options.roleMaxLaunches !== undefined && parseStoredRoleLaunchLimits(options.roleMaxLaunches) === null) {
     throw new Error("roleMaxLaunches must specify only known roles with integer limits from 1 to 4.");
@@ -632,7 +725,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   const executorBudgetCapability = {
     hardCapEnforced: false,
     verified: false,
-    source: options.external ? "external_cli_adapters" : "offline_mock_runner",
+    source: supervisedRoleProvider ? "supervised_fake_cli_standin" : effectiveExternal ? "external_cli_adapters" : "offline_mock_runner",
     executorKind: mode,
     note: "Offline mock and external CLI adapters do not enforce a verified provider hard monetary cap.",
   } as const;
@@ -658,6 +751,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
   let effectiveScenario: V02CScenario = options.scenario ?? "normal";
   let effectiveFaults: V02CFaults = options.faults ?? {};
   let isolatedProjectConfig: V03CIsolatedProjectConfig | null = null;
+  let projectProfileBinding: ProjectProfileTaskBinding | null = null;
   if (options.external) effectiveIndependencePolicy = options.independencePolicy ?? "strict_cross_model";
   let runtime: Awaited<ReturnType<typeof prepareRoles>> | undefined;
   let taskPersisted = false;
@@ -779,7 +873,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         detail: orchestrator.getBaseOrchestrator().getTaskDetail(activeTaskId),
       };
     }
-    const participants = options.external && taskPersisted
+    const hasParticipants = Boolean(options.external || supervisedRun);
+    const participants = hasParticipants && taskPersisted
       ? participantHistory(store, activeTaskId, !params.deliveryEligible) : [];
     const usage: V02CUsageSummary = mode === "mock"
       ? ledger
@@ -814,7 +909,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       collabId,
       taskId: activeTaskId,
       ...source,
-      ...(options.external ? { participants } : {}),
+      ...(hasParticipants ? { participants } : {}),
       verifierIsAgent: false,
       scenario: effectiveScenario,
       stateDbPath,
@@ -926,7 +1021,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       paused: params.status === "waiting_decision",
       waitingForDecision: params.status === "waiting_decision",
       resumed,
-      report: params.writeReport || options.external ? report : null,
+      report: params.writeReport || options.external || supervisedRun ? report : null,
       detail: taskPersisted ? orchestrator.getBaseOrchestrator().getTaskDetail(activeTaskId) : null,
     };
   };
@@ -1014,21 +1109,41 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       }
       resolvedBudgetPolicy = budgetPolicyRes.policy;
     }
-    if (options.external) {
+    if (supervisedRun && !supervisedRun.isAuthorized()) {
+      return await finalizeReport({ status: "blocked", deliveryEligible: false,
+        failureCode: "supervised_delivery_authorization_revoked", stopReason: "受控执行授权已撤销",
+        orchestratorDecision: "Authorization revoked before preflight.", writeReport: false });
+    }
+    if (effectiveExternal) {
       const saved = existing?.configSnapshot["independencePolicy"];
       if (saved === "strict_cross_model" || saved === "independent_session") {
         if (options.independencePolicy && saved !== options.independencePolicy) throw new Error("Policy mismatch");
         effectiveIndependencePolicy = saved;
       }
-      if (existing && !options.resumeOnly) throw new Error("Use task resume to continue an external task.");
+      if (existing && !options.resumeOnly && supervisedRun === undefined) throw new Error("Use task resume to continue an external task.");
+      const externalWithProject =
+        supervisedRun !== undefined
+          ? {
+              ...effectiveExternal,
+              projectContext: {
+                rootPath: supervisedRun.binding.rootPath,
+                constraints: supervisedRun.binding.constraints,
+                baselineSha: supervisedRun.binding.baselineSha,
+                allowedPaths: supervisedRun.binding.allowedPaths,
+                forbiddenPaths: supervisedRun.binding.forbiddenPaths,
+                protectedPaths: supervisedRun.binding.protectedPaths,
+              },
+            }
+          : effectiveExternal;
       try {
-        runtime = await prepareRoles(options.external, effectiveIndependencePolicy, evidenceBaseDir, executionAbort.signal);
+        runtime = await prepareRoles(externalWithProject, effectiveIndependencePolicy, evidenceBaseDir, executionAbort.signal);
       } catch (err) {
         return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "preflight_failed",
           stopReason: sanitizeThrownError(err).message, orchestratorDecision: "External role preflight rejected.", writeReport: false });
       }
+      const expectedBaseline = supervisedRun !== undefined ? supervisedRun.binding.baselineSha : computeDeliveryRecordsBaselineRef();
       if (existing && (!isDeepStrictEqual(existing.configSnapshot["roles"], runtime.snapshot) ||
-          existing.baselineRef !== computeDeliveryRecordsBaselineRef() || existing.configSnapshot["simulated"] !== source.simulated))
+          existing.baselineRef !== expectedBaseline || existing.configSnapshot["simulated"] !== source.simulated))
         return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "config_snapshot_mismatch",
           stopReason: "Frozen role profile, executable, route or fixture changed.", orchestratorDecision: "Resume rejected.", writeReport: false });
     }
@@ -1084,6 +1199,38 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         isolatedProjectConfig = parseIsolatedProjectConfig(existing.configSnapshot);
         if (isolatedProjectConfig === null || existing.baselineRef !== isolatedProjectConfig.headSha) {
           return await resumeConfigConflict("Persisted isolated project practice binding is malformed or baselineRef mismatches headSha.");
+        }
+      }
+      if (existing.configSnapshot["supervisedHostAuth"] !== undefined) {
+        if (supervisedRun === undefined || supervisedRun.hostAuthorized !== true) {
+          return await resumeConfigConflict("Supervised delivery resume requires active trusted-host authorization and supervisedRun.");
+        }
+        if (
+          existing.configSnapshot["sourceMode"] !== supervisedRun.sourceMode ||
+          existing.configSnapshot["simulated"] !== (supervisedRun.sourceMode !== "real_cli")
+        ) {
+          return await resumeConfigConflict("Supervised delivery resume sourceMode does not match persisted task snapshot.");
+        }
+        projectProfileBinding = parseProjectProfileBinding(existing.configSnapshot);
+        const requestedProfile = parseProjectProfileBinding({ projectProfile: supervisedRun.binding });
+        const expectedRoles = runtime ? runtime.snapshot : supervisedRun.roles;
+        if (
+          projectProfileBinding === null ||
+          existing.baselineRef !== projectProfileBinding.baselineSha ||
+          JSON.stringify(requestedProfile) !== JSON.stringify(projectProfileBinding) ||
+          !isDeepStrictEqual(existing.configSnapshot["roles"], expectedRoles)
+        ) {
+          return await resumeConfigConflict("Cannot resume supervised delivery task with a missing, malformed, or changed project profile or role snapshot.");
+        }
+      } else if (existing.configSnapshot["projectProfile"] !== undefined) {
+        if (typeof options.projectProfileRun?.roleProvider.review !== "function") {
+          return await resumeConfigConflict("Project-profile resume requires the offline Reviewer.");
+        }
+        projectProfileBinding = parseProjectProfileBinding(existing.configSnapshot);
+        const requestedProfile = parseProjectProfileBinding({ projectProfile: options.projectProfileRun.binding });
+        if (projectProfileBinding === null || existing.baselineRef !== projectProfileBinding.baselineSha ||
+            JSON.stringify(requestedProfile) !== JSON.stringify(projectProfileBinding)) {
+          return await resumeConfigConflict("Cannot resume with a missing, malformed or changed project profile.");
         }
       }
       const shouldCheckEvidenceDir =
@@ -1195,15 +1342,116 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       effectiveFaults = persistedFaults;
       await mkdir(reportEvidenceBaseDir, { recursive: true });
     } else {
-      const fixed = validateV02BFixedRequirement(options.requirement ?? V02B_DEFAULT_RAW_REQUIREMENT);
-      if (!fixed.ok) {
-        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "preflight_failed", stopReason: fixed.reason, orchestratorDecision: "Blocked before task creation.", writeReport: false });
-      }
-      try {
-        rejectRealRepositoryPath(options.repoPath);
-      } catch (repoErr: unknown) {
-        const msg = sanitizeThrownError(repoErr).message;
-        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "real_repo_rejected", stopReason: msg, orchestratorDecision: "Blocked before task creation.", writeReport: false });
+      if (options.projectProfileRun !== undefined) {
+        if (typeof options.projectProfileRun.roleProvider.review !== "function") {
+          return await finalizeReport({
+            status: "blocked", deliveryEligible: false, failureCode: "preflight_failed",
+            stopReason: "Project-profile tasks require an explicit offline Reviewer.",
+            orchestratorDecision: "Blocked before task creation.", writeReport: false,
+          });
+        }
+        if (options.external !== undefined) {
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "preflight_failed",
+            stopReason: "projectProfileRun uses honest offline mock role stand-ins and cannot be combined with external real_cli options.",
+            orchestratorDecision: "Blocked before task creation.",
+            writeReport: false,
+          });
+        }
+        const validatedProfile = parseProjectProfileBinding({ projectProfile: options.projectProfileRun.binding });
+        if (validatedProfile === null) {
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "preflight_failed",
+            stopReason: "projectProfileRun binding is malformed or missing a 40-char frozen baselineSha.",
+            orchestratorDecision: "Blocked before task creation.",
+            writeReport: false,
+          });
+        }
+        const wb = options.projectProfileRun.workbenchBinding;
+        if (wb !== undefined) {
+          const wbInner = isRecord(wb["v03b1"]) ? wb["v03b1"] : wb;
+          const wbAuth = isRecord(wbInner["authorization"]) ? wbInner["authorization"] : null;
+          const wbExecMode = wbInner["executionMode"];
+          if (wbAuth?.["realDelivery"] === true || wbExecMode === "supervised_delivery") {
+            return await finalizeReport({
+              status: "blocked",
+              deliveryEligible: false,
+              failureCode: "preflight_failed",
+              stopReason: "Offline project-profile role stand-ins must never claim realDelivery=true or supervised_delivery.",
+              orchestratorDecision: "Blocked before task creation.",
+              writeReport: false,
+            });
+          }
+        }
+        if (typeof options.requirement !== "string" || options.requirement.trim().length === 0) {
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "preflight_failed",
+            stopReason: "projectProfileRun requires a non-empty requirement.",
+            orchestratorDecision: "Blocked before task creation.",
+            writeReport: false,
+          });
+        }
+        projectProfileBinding = validatedProfile;
+      } else if (supervisedRun !== undefined) {
+        if (supervisedRun.hostAuthorized !== true) {
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "preflight_failed",
+            stopReason: "supervisedRun requires active trusted-host authorization.",
+            orchestratorDecision: "Blocked before task creation.",
+            writeReport: false,
+          });
+        }
+        if (supervisedRoleProvider !== undefined && typeof supervisedRoleProvider.review !== "function") {
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "preflight_failed",
+            stopReason: "supervisedRun roleProvider requires an explicit Reviewer.",
+            orchestratorDecision: "Blocked before task creation.",
+            writeReport: false,
+          });
+        }
+        const validatedProfile = parseProjectProfileBinding({ projectProfile: supervisedRun.binding });
+        if (validatedProfile === null) {
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "preflight_failed",
+            stopReason: "supervisedRun binding is malformed or missing a 40-char frozen baselineSha.",
+            orchestratorDecision: "Blocked before task creation.",
+            writeReport: false,
+          });
+        }
+        if (typeof options.requirement !== "string" || options.requirement.trim().length === 0) {
+          return await finalizeReport({
+            status: "blocked",
+            deliveryEligible: false,
+            failureCode: "preflight_failed",
+            stopReason: "supervisedRun requires a non-empty requirement.",
+            orchestratorDecision: "Blocked before task creation.",
+            writeReport: false,
+          });
+        }
+        projectProfileBinding = validatedProfile;
+      } else {
+        const fixed = validateV02BFixedRequirement(options.requirement ?? V02B_DEFAULT_RAW_REQUIREMENT);
+        if (!fixed.ok) {
+          return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "preflight_failed", stopReason: fixed.reason, orchestratorDecision: "Blocked before task creation.", writeReport: false });
+        }
+        try {
+          rejectRealRepositoryPath(options.repoPath);
+        } catch (repoErr: unknown) {
+          const msg = sanitizeThrownError(repoErr).message;
+          return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "real_repo_rejected", stopReason: msg, orchestratorDecision: "Blocked before task creation.", writeReport: false });
+        }
       }
       const profileRes = resolveV02CScenarioProfile({
         scenario: effectiveScenario,
@@ -1214,8 +1462,8 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: "preflight_failed", stopReason: profileRes.reason, orchestratorDecision: "Invalid V02-C scenario/limit profile.", writeReport: true });
       }
       effectiveFaults = profileRes.faults;
-      const baselineRef = computeDeliveryRecordsBaselineRef();
-      const configSnapshot = buildV02CConfigSnapshot({
+      const baselineRef = projectProfileBinding !== null ? projectProfileBinding.baselineSha : computeDeliveryRecordsBaselineRef();
+      const baseConfigSnapshot = buildV02CConfigSnapshot({
         customTaskId: options.taskId !== undefined,
         workspaceKey: effectiveWorkspaceKey,
         evidenceDir: evidenceBaseDir,
@@ -1230,12 +1478,54 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceRoot: path.resolve(os.tmpdir()) } : {}),
         faults: effectiveFaults,
       });
+      const configSnapshot: Readonly<Record<string, unknown>> =
+        supervisedRun !== undefined && projectProfileBinding !== null
+          ? {
+              ...baseConfigSnapshot,
+              fixtureKind: "supervised_repository_workspace",
+              sourceMode: mode,
+              simulated: source.simulated,
+              roles: runtime ? runtime.snapshot : supervisedRun.roles,
+              projectProfile: projectProfileBinding,
+              supervisedHostAuth: supervisedRun.supervisedHostAuth,
+              ...(supervisedRun.workbenchBinding !== undefined
+                ? isRecord(supervisedRun.workbenchBinding["v03b1"])
+                  ? {
+                      v03b1: supervisedRun.workbenchBinding["v03b1"],
+                      ...(typeof supervisedRun.workbenchBinding["v03b1BindingDigest"] === "string"
+                        ? { v03b1BindingDigest: supervisedRun.workbenchBinding["v03b1BindingDigest"] }
+                        : {}),
+                    }
+                  : { workbench: supervisedRun.workbenchBinding }
+                : {}),
+            }
+          : projectProfileBinding !== null
+            ? {
+                ...baseConfigSnapshot,
+                fixtureKind: "project_profile_offline_drill",
+                sourceMode: "mock",
+                simulated: true,
+                projectProfile: projectProfileBinding,
+                ...(options.projectProfileRun?.workbenchBinding !== undefined
+                  ? isRecord(options.projectProfileRun.workbenchBinding["v03b1"])
+                    ? {
+                        v03b1: options.projectProfileRun.workbenchBinding["v03b1"],
+                        ...(typeof options.projectProfileRun.workbenchBinding["v03b1BindingDigest"] === "string"
+                          ? { v03b1BindingDigest: options.projectProfileRun.workbenchBinding["v03b1BindingDigest"] }
+                          : {}),
+                      }
+                    : { workbench: options.projectProfileRun.workbenchBinding }
+                  : {}),
+              }
+            : runtime
+              ? { ...baseConfigSnapshot, sourceMode: mode, simulated: source.simulated, roles: runtime.snapshot }
+              : baseConfigSnapshot;
       const created = orchestrator.createTask({
         taskId: activeTaskId,
         workspaceKey: effectiveWorkspaceKey,
         baselineRef,
         rawRequirement: options.requirement ?? V02B_DEFAULT_RAW_REQUIREMENT,
-        configSnapshot: runtime ? { ...configSnapshot, sourceMode: mode, simulated: source.simulated, roles: runtime.snapshot } : configSnapshot,
+        configSnapshot,
         evidenceDir: evidenceBaseDir,
         limits: profileRes.limits,
         ...(resolvedBudgetPolicy !== undefined ? { budgetPolicy: resolvedBudgetPolicy } : {}),
@@ -1782,6 +2072,13 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         }
       }
 
+      if (supervisedRun && !supervisedRun.isAuthorized()) {
+        const code = "supervised_delivery_authorization_revoked";
+        orchestrator.markStopped(activeTaskId, "blocked", "可信宿主已撤销执行授权，停止后续调度。", code);
+        return await finalizeReport({ status: "blocked", deliveryEligible: false, failureCode: code,
+          stopReason: code, orchestratorDecision: "Authorization revoked before next stage.", writeReport: true });
+      }
+
       const stageTelemetryOverride =
         readyNode.nodeType !== "verify"
           ? effectiveFaults.stageTelemetry?.[readyNode.nodeType]
@@ -1790,7 +2087,12 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
       const startRes = orchestrator.startAttempt({
         taskId: activeTaskId,
         nodeId: readyNode.nodeId,
-        executorKind: readyNode.role === "verifier" ? "programmatic_verifier" : options.external?.profiles[readyNode.role].tool.kind ?? "mock",
+        executorKind:
+          readyNode.role === "verifier"
+            ? "programmatic_verifier"
+            : effectiveExternal?.profiles[readyNode.role].tool.kind ??
+              supervisedRun?.roles[readyNode.role].toolKind ??
+              "mock",
         executionMode: readyNode.role === "verifier" ? "programmatic" : mode,
         workspaceLeaseToken,
         ...(stageTelemetryOverride?.requestedModel !== undefined ? { requestedModel: stageTelemetryOverride.requestedModel } : {}),
@@ -1841,6 +2143,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         if (!runtime || node.role === "verifier") throw new Error("Invalid external role dispatch.");
         if (executionAbort.signal.aborted) throw new RoleFailure("cancelled", "Cancelled before external role launch.", false, true);
         const beforeLaunch = (): number => {
+          assertSupervisedAuthorization(supervisedRun);
           assertBudgetIntegrity();
           const remaining = availableMs - (clock.now() - startedClockMs);
           if (remaining <= 0) throw new RoleFailure("stage_timeout", "Stage budget exhausted.");
@@ -1848,6 +2151,90 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           return remaining;
         };
         return runtime.execute(node.role, attempt.attemptId, store, beforeLaunch, payload, root);
+      };
+      const recordSupervisedFakeCliParticipant = (
+        role: AgentRole,
+        attemptId: string,
+      ): { readonly participant: RoleParticipantSummary; readonly telemetry: V02CAttemptTelemetry } | null => {
+        if (supervisedRoleProvider === undefined || supervisedRun === undefined) return null;
+        const roleSnap: SupervisedRepositoryRoleSnapshot = supervisedRun.roles[role];
+        const participant: RoleParticipantSummary = {
+          role,
+          runId: attemptId,
+          adapterName: roleSnap.toolKind,
+          cliVersion: "fake-cli-standin-0.5d",
+          executionMode: "fake_cli",
+          isAi: false,
+          connectionName: "supervised-fake-cli-standin",
+          connectionProvider: "offline_standin",
+          authType: "none",
+          billingMode: "unknown",
+          model: {
+            requestedModel: roleSnap.requestedModel,
+            returnedModel: null,
+            verifiedUpstreamModel: null,
+            expectedModelFamily: null,
+            verificationStatus: "simulated_unverified",
+            verificationReason: "Supervised temp-bare-repo execution used honest fake_cli role stand-in; no real CLI or paid model was invoked.",
+          },
+          retrySummary: null,
+          canonicalModelFamily: null,
+          usage: {
+            cliLaunchCount: 0,
+            conversationTurns: 1,
+            apiRequestCount: 0,
+            inputTokens: null,
+            outputTokens: null,
+            cacheReadInputTokens: null,
+            cacheCreationInputTokens: null,
+            totalTokens: null,
+            source: "simulated_fake_cli",
+          },
+          cost: {
+            totalUsd: null,
+            currency: "USD",
+            source: "simulated_fake_cli",
+            costBasis: "simulated",
+            billingMode: "unknown",
+            cliReportedUsd: null,
+            budgetCapUsd: null,
+            hardCapEnforced: false,
+          },
+          durationMs: 1,
+        };
+        store.updateAttempt({
+          attemptId,
+          cliVersion: participant.cliVersion,
+          requestedModel: participant.model.requestedModel,
+          returnedModel: null,
+          verifiedUpstreamModel: null,
+          modelVerificationStatus: "simulated_unverified",
+          billingMode: "unknown",
+          usageSource: "simulated_fake_cli",
+          cliLaunchCount: 0,
+          totalTokens: null,
+          costUsd: null,
+          artifactRefs: { participant: JSON.stringify(participant) },
+        });
+        const telemetry: V02CAttemptTelemetry = {
+          cliVersion: participant.cliVersion,
+          requestedModel: participant.model.requestedModel,
+          returnedModel: null,
+          verifiedUpstreamModel: null,
+          modelVerificationStatus: "simulated_unverified",
+          cliLaunchCount: 0,
+          modelApiRequests: 0,
+          inputTokens: null,
+          outputTokens: null,
+          cacheReadTokens: null,
+          cacheCreationTokens: null,
+          totalTokens: null,
+          usageSource: "simulated_fake_cli",
+          billingMode: "unknown",
+          costSource: "simulated",
+          costUsd: null,
+        };
+        return { participant, telemetry };
       };
 
       try {
@@ -1967,7 +2354,110 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const req = store.getRequirementVersion(activeTaskId, node.requirementVersion);
           if (!req) throw new Error("Requirement version missing for design.");
           const designIssueKey = `ambiguity:req-v${String(taskBefore.currentRequirementVersion)}:design`;
-          if (isolatedProjectConfig !== null) {
+          if (projectProfileBinding !== null) {
+            const preTimeoutProf = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
+            if (preTimeoutProf !== null) return preTimeoutProf;
+            let profDesign: {
+              readonly requirementSummary: string;
+              readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
+            };
+            let designerSessionId = makeId("sess-designer-prof", clock.now());
+            let designTelemetry = stageCommitTelemetry;
+            if (activeProfileRoleProvider !== undefined) {
+              assertSupervisedAuthorization(supervisedRun);
+              profDesign = await activeProfileRoleProvider.design({
+                taskId: activeTaskId,
+                requirementVersion: node.requirementVersion,
+                rawRequirement: req.rawRequirement,
+                binding: structuredClone(projectProfileBinding),
+              });
+              const fakeRec = recordSupervisedFakeCliParticipant("designer", attempt.attemptId);
+              if (fakeRec !== null) {
+                designerSessionId = fakeRec.participant.runId;
+                designTelemetry = fakeRec.telemetry;
+              }
+            } else if (runtime !== undefined) {
+              const designed = await runRole({
+                taskId: activeTaskId,
+                requirementVersion: node.requirementVersion,
+                rawRequirement: req.rawRequirement,
+                allowedPaths: projectProfileBinding.allowedPaths,
+                protectedPaths: projectProfileBinding.protectedPaths,
+              });
+              designerSessionId = designed.participant.runId;
+              const rawSummary = designed.data["summary"];
+              const rawCriteria = designed.data["criteria"];
+              if (typeof rawSummary !== "string" || rawSummary.trim().length === 0 || !Array.isArray(rawCriteria) || rawCriteria.length === 0) {
+                throw new RoleFailure("corrupted_output", "Supervised Designer returned invalid design JSON.");
+              }
+              profDesign = {
+                requirementSummary: rawSummary.trim(),
+                acceptanceCriteria: rawCriteria.map((item, idx) => {
+                  if (!isRecord(item) || typeof item["id"] !== "string" || typeof item["verificationMethod"] !== "string") {
+                    throw new RoleFailure("corrupted_output", `Invalid criterion at index ${String(idx)}.`);
+                  }
+                  return {
+                    id: item["id"].trim(),
+                    title: typeof item["title"] === "string" && item["title"].trim().length > 0 ? item["title"].trim() : item["id"].trim(),
+                    description: typeof item["description"] === "string" && item["description"].trim().length > 0 ? item["description"].trim() : item["verificationMethod"].trim(),
+                    verificationMethod: item["verificationMethod"].trim(),
+                  };
+                }),
+              };
+            } else {
+              throw new Error("Project-profile task requires projectProfileRun or supervisedRun to execute design.");
+            }
+            const designId = makeId("v02c-design", clock.now());
+            const dirAbs = path.join(reportEvidenceBaseDir, designId);
+            await mkdir(dirAbs, { recursive: true });
+            const reportRel = toRelativeEvidencePath(designId, "report.json");
+            const designReport: V02BDesignReport = {
+              schemaVersion: "v02b-design-report.1",
+              ...source,
+              role: "designer",
+              designerSessionId,
+              designId,
+              taskId: activeTaskId,
+              requirementVersion: node.requirementVersion,
+              createdAt: new Date(clock.now()).toISOString(),
+              status: "passed",
+              designReadiness: "ready",
+              baselineRef: taskBefore.baselineRef,
+              rawRequirement: req.rawRequirement,
+              requirementSummary: profDesign.requirementSummary,
+              acceptanceCriteria: profDesign.acceptanceCriteria,
+              allowedPaths: projectProfileBinding.allowedPaths,
+              protectedPaths: projectProfileBinding.protectedPaths,
+              isolationProof: { readOnly: true, modifiedBusinessCode: false },
+            };
+            const designJson = `${JSON.stringify(designReport, null, 2)}\n`;
+            await writeFile(path.join(dirAbs, "report.json"), designJson, "utf8");
+            const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
+            if (settled.timedOut) return settled.result;
+            assertNotCancelled("project-profile design completion commit");
+            orchestrator.commitDesign({
+              node,
+              attempt,
+              elapsedMs: settled.elapsedMs,
+              frozenRequirementSummary: profDesign.requirementSummary,
+              acceptanceCriteria: profDesign.acceptanceCriteria,
+              sourceDesignId: designId,
+              evidence: {
+                evidenceType: "design_report",
+                filePath: reportRel,
+                contentSha256: sha256(designJson),
+                requirementVersion: node.requirementVersion,
+                summary: {
+                  designId,
+                  criteriaCount: profDesign.acceptanceCriteria.length,
+                  requirementVersion: node.requirementVersion,
+                  projectId: projectProfileBinding.projectId,
+                },
+              },
+              resultSummary: `${supervisedRun !== undefined ? (mode === "real_cli" ? "Supervised CLI" : "Supervised fake_cli") : "Offline mock"} Designer froze project-profile requirement v${String(node.requirementVersion)} with ${String(profDesign.acceptanceCriteria.length)} acceptance criteria.`,
+              ...(designTelemetry !== undefined ? { telemetry: designTelemetry } : {}),
+            });
+          } else if (isolatedProjectConfig !== null) {
             const preTimeoutIso = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
             if (preTimeoutIso !== null) return preTimeoutIso;
             const isoDesign = await isolatedScenario.design({
@@ -2169,35 +2659,145 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const changeReason = supplementRequest?.reason ?? (revision > 1
             ? "Reviewer requested evidence for clearing via setFilter(null); preserve all four original cases and add an independent persistence-clearing counterexample."
             : "initial_independent_test_plan");
-          const tested = runtime ? await runRole({
+          const tested = runtime && projectProfileBinding === null ? await runRole({
             requirement: req.rawRequirement, criteria: req.acceptanceCriteria,
             prior: previous?.plan.scenarios ?? [], revision, changeReason,
           }) : null;
-          const testerSessionId = tested?.participant.runId ?? makeId("sess-tester-v02c", clock.now());
-          const sealed = isolatedProjectConfig !== null
-            ? await isolatedScenario.plan({
-                config: isolatedProjectConfig,
-                taskId: activeTaskId,
-                requirement: req,
-                decisions: store.listV02CDecisions(activeTaskId),
-                evidenceBaseDir: reportEvidenceBaseDir,
-                planDirName: makeId("testplan-v03c", clock.now()),
-                testerSessionId,
-                planRevision: revision,
-                ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
-                changeReason,
-                tempWorkspaceParent: effectiveTempWorkspaceParent ?? os.tmpdir(),
-                signal: executionAbort.signal,
-              })
-            : await generateSealedIndependentTestPlan({
-                taskId: activeTaskId, requirement: req, baselineRef: taskBefore.baselineRef, evidenceBaseDir: reportEvidenceBaseDir, planDirName: makeId("testplan-v02c", clock.now()), testerSessionId,
-                ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
-                planRevision: revision, changeReason, supplementalCases,
-                ...(runtime && tested ? {
-                  sourceMode: runtime.mode, scenarios: parseCases(tested.data, previous?.plan.scenarios ?? []),
-                  preservedCaseIds: previous?.plan.expectedCases.map(item => item.caseId) ?? [],
-                } : {}),
-              });
+          let testerSessionId = tested?.participant.runId ?? makeId("sess-tester-v02c", clock.now());
+          let testPlanTelemetry = stageCommitTelemetry;
+          const sealed = projectProfileBinding !== null
+            ? await (async () => {
+                if (req.requirementDigest === null || req.frozenRequirementSummary === null) {
+                  throw new Error("Frozen requirement digest/summary missing for project-profile test_plan.");
+                }
+                let profPlan: {
+                  readonly casesScriptSource: string;
+                  readonly expectedCases: readonly { readonly caseId: string; readonly criterionId: string; readonly title: string; readonly expectedBehavior: string }[];
+                  readonly changeReason?: string;
+                };
+                if (activeProfileRoleProvider !== undefined) {
+                  assertSupervisedAuthorization(supervisedRun);
+                  profPlan = await activeProfileRoleProvider.plan({
+                    taskId: activeTaskId,
+                    requirementVersion: node.requirementVersion,
+                    rawRequirement: req.rawRequirement,
+                    requirementSummary: req.frozenRequirementSummary,
+                    acceptanceCriteria: req.acceptanceCriteria,
+                    binding: structuredClone(projectProfileBinding),
+                    planRevision: revision,
+                    previousPlanVersion,
+                  });
+                  const fakeRec = recordSupervisedFakeCliParticipant("tester", attempt.attemptId);
+                  if (fakeRec !== null) {
+                    testerSessionId = fakeRec.participant.runId;
+                    testPlanTelemetry = fakeRec.telemetry;
+                  }
+                } else if (runtime !== undefined) {
+                  const planned = await runRole({
+                    taskId: activeTaskId,
+                    requirementVersion: node.requirementVersion,
+                    requirementSummary: req.frozenRequirementSummary,
+                    acceptanceCriteria: req.acceptanceCriteria,
+                    planRevision: revision,
+                    previousPlanVersion,
+                    changeReason,
+                  });
+                  testerSessionId = planned.participant.runId;
+                  const scriptSrc = planned.data["casesScriptSource"];
+                  const expectedRaw = planned.data["expectedCases"];
+                  if (typeof scriptSrc !== "string" || scriptSrc.trim().length === 0 || !Array.isArray(expectedRaw) || expectedRaw.length === 0) {
+                    throw new RoleFailure("corrupted_output", "Supervised Tester returned invalid test plan JSON.");
+                  }
+                  profPlan = {
+                    casesScriptSource: scriptSrc,
+                    expectedCases: expectedRaw.map((item, idx) => {
+                      if (
+                        !isRecord(item) ||
+                        typeof item["caseId"] !== "string" ||
+                        typeof item["criterionId"] !== "string" ||
+                        typeof item["title"] !== "string" ||
+                        typeof item["expectedBehavior"] !== "string"
+                      ) {
+                        throw new RoleFailure("corrupted_output", `Invalid expectedCase at index ${String(idx)}.`);
+                      }
+                      return {
+                        caseId: item["caseId"].trim(),
+                        criterionId: item["criterionId"].trim(),
+                        title: item["title"].trim(),
+                        expectedBehavior: item["expectedBehavior"].trim(),
+                      };
+                    }),
+                  };
+                } else {
+                  throw new Error("Project-profile task requires projectProfileRun or supervisedRun to execute test_plan.");
+                }
+                const planDirName = makeId("testplan-prof", clock.now());
+                const planDirAbs = path.join(reportEvidenceBaseDir, planDirName);
+                await mkdir(planDirAbs, { recursive: true });
+                const planRelPath = toRelativeEvidencePath(planDirName, "test-plan.json");
+                const casesRelPath = toRelativeEvidencePath(planDirName, "independent-cases.mjs");
+                await writeFile(path.join(planDirAbs, "independent-cases.mjs"), profPlan.casesScriptSource, "utf8");
+                const casesSha256 = sha256(profPlan.casesScriptSource);
+                const verificationPlanVersion = `vp-v${String(node.requirementVersion)}.${String(revision)}-${casesSha256.slice(0, 8)}`;
+                const plan: V02BSealedTestPlan = {
+                  schemaVersion: "v02b-test-plan.1",
+                  ...source,
+                  role: "tester",
+                  testerSessionId,
+                  createdAt: new Date(clock.now()).toISOString(),
+                  taskId: activeTaskId,
+                  requirementVersion: node.requirementVersion,
+                  requirementDigest: req.requirementDigest,
+                  baselineRef: taskBefore.baselineRef,
+                  verificationPlanVersion,
+                  allowedPaths: projectProfileBinding.allowedPaths,
+                  protectedPaths: projectProfileBinding.protectedPaths,
+                  casesScriptPath: casesRelPath,
+                  casesSha256,
+                  expectedCases: profPlan.expectedCases,
+                  planRevision: revision,
+                  previousPlanVersion,
+                  changeReason: profPlan.changeReason ?? changeReason,
+                  isolationProof: {
+                    readBusinessImplementation: false,
+                    modifiedBusinessCode: false,
+                    sharedDeveloperSession: false,
+                    inputSource: "frozen_requirement_and_baseline_only",
+                  },
+                };
+                const planJson = `${JSON.stringify(plan, null, 2)}\n`;
+                await writeFile(path.join(planDirAbs, "test-plan.json"), planJson, "utf8");
+                return {
+                  plan,
+                  planRelPath,
+                  planSha256: sha256(planJson),
+                  casesRelPath,
+                };
+              })()
+            : isolatedProjectConfig !== null
+              ? await isolatedScenario.plan({
+                  config: isolatedProjectConfig,
+                  taskId: activeTaskId,
+                  requirement: req,
+                  decisions: store.listV02CDecisions(activeTaskId),
+                  evidenceBaseDir: reportEvidenceBaseDir,
+                  planDirName: makeId("testplan-v03c", clock.now()),
+                  testerSessionId,
+                  planRevision: revision,
+                  ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
+                  changeReason,
+                  tempWorkspaceParent: effectiveTempWorkspaceParent ?? os.tmpdir(),
+                  signal: executionAbort.signal,
+                })
+              : await generateSealedIndependentTestPlan({
+                  taskId: activeTaskId, requirement: req, baselineRef: taskBefore.baselineRef, evidenceBaseDir: reportEvidenceBaseDir, planDirName: makeId("testplan-v02c", clock.now()), testerSessionId,
+                  ...(previousPlanVersion !== null ? { previousPlanVersion } : {}),
+                  planRevision: revision, changeReason, supplementalCases,
+                  ...(runtime && tested ? {
+                    sourceMode: runtime.mode, scenarios: parseCases(tested.data, previous?.plan.scenarios ?? []),
+                    preservedCaseIds: previous?.plan.expectedCases.map(item => item.caseId) ?? [],
+                  } : {}),
+                });
           const settled = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs });
           if (settled.timedOut) return settled.result;
           assertNotCancelled("test plan completion commit");
@@ -2205,7 +2805,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           orchestrator.commitTestPlan({
             node, attempt, elapsedMs: settled.elapsedMs, plan: sealed.plan, planRelPath: sealed.planRelPath, planSha256: sealed.planSha256, casesRelPath: sealed.casesRelPath, casesSha256: sealed.plan.casesSha256, revision, previousPlanVersion, changeReason, supplementalCandidateId: currentCandidate?.candidateId ?? null,
             resultSummary: revision > 1 ? `Tester sealed supplemental plan ${sealed.plan.verificationPlanVersion} (${String(sealed.plan.expectedCases.length)} cases); candidate unchanged.` : `Tester sealed independent plan ${sealed.plan.verificationPlanVersion} (${String(sealed.plan.expectedCases.length)} cases).`,
-            ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
+            ...(testPlanTelemetry !== undefined ? { telemetry: testPlanTelemetry } : {}),
           });
         } else if (node.nodeType === "develop") {
           const preTimeout = await timeoutIfPlannedExceeds({ node, attempt, startedClockMs, plannedMs, availableMs });
@@ -2265,11 +2865,163 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           }
           const handoff = orchestrator.resolveReworkHandoff(activeTaskId, node.requirementVersion, node.round);
           const devRunId = makeId(`dev-v02c-r${String(node.round)}`, clock.now());
-          const developerSessionId = runtime ? attempt.attemptId : makeId(`sess-dev-v02c-r${String(node.round)}`, clock.now());
+          const developerSessionId = (runtime || supervisedRoleProvider) ? attempt.attemptId : makeId(`sess-dev-v02c-r${String(node.round)}`, clock.now());
+          let developTelemetry = stageCommitTelemetry;
           const devDirAbs = path.join(reportEvidenceBaseDir, devRunId);
           await mkdir(devDirAbs, { recursive: true });
           let diffText = ""; let diffSha256 = ""; let snapshotSha256 = ""; let candidateDigest = ""; let changedFiles: readonly string[] = []; let unauthorizedPaths: readonly string[] = []; let symlinkViolations: readonly string[] = [];
-          if (isolatedProjectConfig !== null) {
+          if (projectProfileBinding !== null) {
+            if (activeProfileRoleProvider === undefined && runtime === undefined) {
+              throw new Error("Project-profile task requires projectProfileRun or supervisedRun to execute develop.");
+            }
+            const remainingForReplay =
+              plannedMs !== null
+                ? effectiveTimeoutMs
+                : Math.max(
+                    1,
+                    Math.min(
+                      effectiveTimeoutMs,
+                      availableMs - Math.max(0, clock.now() - startedClockMs),
+                    ),
+                  );
+            const tempParent = effectiveTempWorkspaceParent ?? os.tmpdir();
+            await mkdir(tempParent, { recursive: true });
+            const devRoot = await mkdtemp(path.join(tempParent, "sf-prof-dev-"));
+            const devRepoDir = path.join(devRoot, "dev-repo");
+            const replayRepoDir = path.join(devRoot, "replay-repo");
+            try {
+              const repoRealPath = await realpath(projectProfileBinding.rootPath);
+              const cloneDev = await runSafeGit(
+                devRoot,
+                ["clone", "--template=", "--no-hardlinks", "--no-checkout", "--", repoRealPath, devRepoDir],
+                { timeoutMs: remainingForReplay, allowFileProtocol: true },
+              );
+              if (!cloneDev.ok) {
+                throw new Error(`Failed to clone project-profile developer workspace: ${redactText(cloneDev.stderr.trim())}`);
+              }
+              const coDev = await runSafeGit(
+                devRepoDir,
+                ["checkout", "--detach", projectProfileBinding.baselineSha],
+                { timeoutMs: remainingForReplay },
+              );
+              if (!coDev.ok) {
+                throw new Error(`Failed to checkout baseline ${projectProfileBinding.baselineSha}: ${redactText(coDev.stderr.trim())}`);
+              }
+              const beforeSnap = await captureWorkspaceSnapshot(devRepoDir, {
+                ignoreDirs: PROFILE_VERIFIER_IGNORE_DIRS,
+              });
+              if (activeProfileRoleProvider !== undefined) {
+                assertSupervisedAuthorization(supervisedRun);
+                await activeProfileRoleProvider.develop({
+                  taskId: activeTaskId,
+                  requirementVersion: node.requirementVersion,
+                  round: node.round,
+                  rawRequirement: req.rawRequirement,
+                  requirementSummary: req.frozenRequirementSummary ?? "",
+                  acceptanceCriteria: req.acceptanceCriteria,
+                  binding: structuredClone(projectProfileBinding),
+                  workspaceDir: devRepoDir,
+                  handoff,
+                });
+                const fakeRec = recordSupervisedFakeCliParticipant("developer", attempt.attemptId);
+                if (fakeRec !== null) {
+                  developTelemetry = fakeRec.telemetry;
+                }
+              } else if (runtime !== undefined) {
+                await runRole(
+                  {
+                    taskId: activeTaskId,
+                    requirementVersion: node.requirementVersion,
+                    round: node.round,
+                    rawRequirement: req.rawRequirement,
+                    requirementSummary: req.frozenRequirementSummary ?? "",
+                    acceptanceCriteria: req.acceptanceCriteria,
+                    allowedPaths: projectProfileBinding.allowedPaths,
+                    protectedPaths: projectProfileBinding.protectedPaths,
+                    handoff,
+                  },
+                  devRepoDir,
+                );
+              }
+              const afterSnap = await captureWorkspaceSnapshot(devRepoDir, {
+                ignoreDirs: PROFILE_VERIFIER_IGNORE_DIRS,
+              });
+              const computed = computeWorkspaceDiff(
+                beforeSnap,
+                afterSnap,
+                projectProfileBinding.allowedPaths,
+                undefined,
+                {
+                  forbiddenPaths: projectProfileBinding.forbiddenPaths,
+                  protectedPaths: projectProfileBinding.protectedPaths,
+                },
+              );
+              diffText = computed.diffText;
+              diffSha256 = sha256(diffText);
+              changedFiles = computed.summary.changedFiles;
+              unauthorizedPaths = computed.summary.unauthorizedPaths;
+              symlinkViolations = computed.summary.symlinkViolations;
+
+              if (unauthorizedPaths.length === 0 && symlinkViolations.length === 0) {
+                const cloneReplay = await runSafeGit(
+                  devRoot,
+                  ["clone", "--template=", "--no-hardlinks", "--no-checkout", "--", repoRealPath, replayRepoDir],
+                  { timeoutMs: remainingForReplay, allowFileProtocol: true },
+                );
+                if (!cloneReplay.ok) {
+                  throw new Error(`Failed to clone project-profile clean replay workspace: ${redactText(cloneReplay.stderr.trim())}`);
+                }
+                const coReplay = await runSafeGit(
+                  replayRepoDir,
+                  ["checkout", "--detach", projectProfileBinding.baselineSha],
+                  { timeoutMs: remainingForReplay },
+                );
+                if (!coReplay.ok) {
+                  throw new Error(`Failed to checkout replay baseline ${projectProfileBinding.baselineSha}: ${redactText(coReplay.stderr.trim())}`);
+                }
+                const replay = await applyDeliveredPatchToCleanWorkspace({
+                  cleanRootDir: replayRepoDir,
+                  patchText: diffText,
+                  trustedAllowedPaths: projectProfileBinding.allowedPaths,
+                  forbiddenPaths: projectProfileBinding.forbiddenPaths,
+                  protectedPaths: projectProfileBinding.protectedPaths,
+                  timeoutMs: remainingForReplay,
+                });
+                if (!replay.ok) {
+                  const settledFailure = await settleStage({ node, attempt, startedClockMs, plannedMs, availableMs, boundaryCountsAsTimeout: true });
+                  if (settledFailure.timedOut) return settledFailure.result;
+                  const outcome = replay.exitConfirmed ? "failed" : "unconfirmed_exit";
+                  orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome, failureCode: replay.exitConfirmed ? "clean_replay_failed" : "exit_unconfirmed", errorSummary: replay.reason, resultSummary: replay.reason, exitConfirmed: replay.exitConfirmed, artifactSealed: false, elapsedMs: settledFailure.elapsedMs });
+                  if (replay.exitConfirmed) orchestrator.markStopped(activeTaskId, "failed", replay.reason, "clean_replay_failed");
+                  return await finalizeReport({ status: replay.exitConfirmed ? "failed" : "blocked", deliveryEligible: false, failureCode: replay.exitConfirmed ? "clean_replay_failed" : "exit_unconfirmed", stopReason: replay.reason, orchestratorDecision: `Project-profile developer clean replay failed during sealing: ${replay.reason}`, writeReport: true });
+                }
+                const replayedSnap = await captureWorkspaceSnapshot(replayRepoDir, {
+                  ignoreDirs: PROFILE_VERIFIER_IGNORE_DIRS,
+                });
+                snapshotSha256 = computeWorkspaceSnapshotDigest(replayedSnap);
+                candidateDigest = computeCandidateDigest({
+                  developerRunId: devRunId,
+                  allowedPaths: projectProfileBinding.allowedPaths,
+                  diffText,
+                  workspaceSnapshot: replayedSnap,
+                  ...(req.frozenRequirementSummary !== null ? { requirementSummary: req.frozenRequirementSummary } : {}),
+                  acceptanceCriteria: req.acceptanceCriteria,
+                });
+              } else {
+                snapshotSha256 = computeWorkspaceSnapshotDigest(afterSnap);
+                candidateDigest = computeCandidateDigest({
+                  developerRunId: devRunId,
+                  allowedPaths: projectProfileBinding.allowedPaths,
+                  diffText,
+                  workspaceSnapshot: afterSnap,
+                  ...(req.frozenRequirementSummary !== null ? { requirementSummary: req.frozenRequirementSummary } : {}),
+                  acceptanceCriteria: req.acceptanceCriteria,
+                });
+              }
+            } finally {
+              await rm(devRoot, { recursive: true, force: true }).catch(() => {});
+            }
+          } else if (isolatedProjectConfig !== null) {
             const remainingForReplay =
               plannedMs !== null
                 ? effectiveTimeoutMs
@@ -2425,7 +3177,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const candidateId = makeId(`cand-v02c-r${String(node.round)}`, clock.now());
           orchestrator.commitDevelop({
             node, attempt, elapsedMs: settled.elapsedMs, candidate: { candidateId, sourceRunId: devRunId, candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, diffSha256, snapshotSha256, changedFiles, diffPath: diffRelPath, reportPath: reportRelPath }, developerReportPath: reportRelPath, developerReportSha256: sha256(devReportJson), diffSha256, changedFiles, resultSummary: `Developer delivered round ${String(node.round)} candidate ${candidateId} (${devRunId}).`,
-            ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
+            ...(developTelemetry !== undefined ? { telemetry: developTelemetry } : {}),
           });
         } else if (node.nodeType === "verify") {
           const candidate = node.candidateId !== null ? store.getCandidate(node.candidateId) : null;
@@ -2448,11 +3200,17 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const remaining = Math.max(1, Math.min(effectiveTimeoutMs, remainingNow));
           const injectedCount = effectiveFaults.verifierTransientFailures ?? 0;
           const injected = attempt.attemptNo <= injectedCount;
+          const frozenProfile = parseProjectProfileBinding(taskBefore.configSnapshot);
+          if (projectProfileBinding !== null && (frozenProfile === null ||
+              JSON.stringify(frozenProfile) !== JSON.stringify(projectProfileBinding))) {
+            throw new Error("Project profile differs from the sealed task.");
+          }
           const prepared = await runVerificationForScenario({
             taskId: activeTaskId, candidate, evidenceDir: reportEvidenceBaseDir, node, attempt, planArtifacts, requirementDigest: req.requirementDigest, baselineRef: taskBefore.baselineRef, criteriaIds: req.acceptanceCriteria.map((item) => item.id.trim()), timeoutMs: remaining, signal: executionAbort.signal, transientFailureKind: injected ? (effectiveFaults.environmentFailureKind ?? "environment_error") : null,
             verifierCancellationFault: effectiveFaults.verifierCancellationFault ?? null,
             ...(effectiveTempWorkspaceParent !== undefined ? { tempWorkspaceParent: effectiveTempWorkspaceParent } : {}),
             ...(isolatedProjectConfig !== null ? { isolatedProjectConfig } : {}),
+            ...(projectProfileBinding !== null ? { projectProfileBinding: frozenProfile, projectProfileRun: options.projectProfileRun ?? null, supervisedRun: supervisedRun ?? null } : {}),
             onUnconfirmedExit: (reason) => {
               pendingUnconfirmedVerifierReason = reason;
               unconfirmedExitOccurred = true;
@@ -2488,7 +3246,18 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
             assertNotCancelled("verification completion commit");
           }
           const diffText = await readFile(path.join(reportEvidenceBaseDir, candidate.diffPath), "utf8");
-          const action = orchestrator.commitVerification({ node, attempt, elapsedMs: elapsedAfter.elapsedMs, candidate, report: prepared.report, reportRelPath: prepared.reportRelPath, reportSha256: prepared.reportSha256, diffText });
+          const action = orchestrator.commitVerification({
+            node,
+            attempt,
+            elapsedMs: elapsedAfter.elapsedMs,
+            candidate,
+            report: prepared.report,
+            reportRelPath: prepared.reportRelPath,
+            reportSha256: prepared.reportSha256,
+            diffText,
+            ...(prepared.profileEvidenceRelPath !== undefined ? { profileEvidenceRelPath: prepared.profileEvidenceRelPath } : {}),
+            ...(prepared.profileEvidenceSha256 !== undefined ? { profileEvidenceSha256: prepared.profileEvidenceSha256 } : {}),
+          });
           if (action.kind === "stopped") {
             const snap = store.getTask(activeTaskId);
             return await finalizeReport({
@@ -2535,22 +3304,23 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           };
           const verReport = JSON.parse(await readBound(verEv.filePath, verEv.contentSha256)) as V02BVerificationReport;
           const devReport = JSON.parse(await readBound(devEv.filePath, devEv.contentSha256)) as V02BDeveloperReport;
-          const devParticipant = runtime
+          const usesParticipants = Boolean(runtime || supervisedRoleProvider);
+          const devParticipant = usesParticipants
             ? participantHistory(store, activeTaskId).find(p => p.runId === candidate.attemptId && p.role === "developer")
             : buildMockParticipantSummary("developer", devReport.developerSessionId);
           if (!devParticipant || devParticipant.runId !== devReport.developerSessionId) throw new Error("Developer identity mismatch.");
           const boundCandidateDiff = await readBound(candidate.diffPath, candidate.diffSha256);
           const resolvedDecisions = effectiveResolvedDecisions(node.requirementVersion);
-          const reviewed = runtime ? await runRole({
+          const reviewed = runtime && projectProfileBinding === null ? await runRole({
             requirement: req.rawRequirement, criteria: req.acceptanceCriteria, summary: req.frozenRequirementSummary,
             diff: boundCandidateDiff,
             candidateDigest: candidate.candidateDigest, cases: verReport.cases,
             resolvedDecisions,
           }) : null;
           const judgement = reviewed ? parseReview(reviewed.data) : null;
-          const reviewerSessionId = reviewed?.participant.runId ?? makeId(`sess-reviewer-v02c-r${String(candidate.round)}`, clock.now());
-          const revParticipant = reviewed?.participant ?? buildMockParticipantSummary("reviewer", reviewerSessionId);
-          const independence = evaluateCrossModelIndependence(devParticipant, revParticipant, effectiveIndependencePolicy);
+          let reviewerSessionId = reviewed?.participant.runId ?? (supervisedRoleProvider ? attempt.attemptId : makeId(`sess-reviewer-v02c-r${String(candidate.round)}`, clock.now()));
+          let revParticipant = reviewed?.participant ?? buildMockParticipantSummary("reviewer", reviewerSessionId);
+          let reviewTelemetry = stageCommitTelemetry;
           const planRevision = planArtifacts.plan.planRevision ?? 1;
           const reviewIssueKey = `ambiguity:req-v${String(node.requirementVersion)}:review`;
           const triggerAmbiguity = (node.requirementVersion === 1) && (
@@ -2559,6 +3329,143 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const triggerSupplement = planRevision === 1 && (
             effectiveScenario === "supplement_defect" || effectiveScenario === "supplement_correct"
           );
+          let profileReviewOverride: {
+            readonly disposition: "approve" | "implementation_defect" | "insufficient_evidence";
+            readonly criteriaResults?: readonly {
+              readonly id: string;
+              readonly status: "pass" | "fail" | "insufficient_evidence";
+              readonly evidence: string;
+            }[];
+            readonly summary?: string;
+            readonly suggestedCommitMessage?: string;
+          } | null = null;
+          if (projectProfileBinding !== null) {
+            const profileEv = store
+              .listEvidences(activeTaskId)
+              .filter(
+                (ev) =>
+                  ev.valid &&
+                  ev.evidenceType === "profile_verification_evidence" &&
+                  ev.candidateId === candidate.candidateId &&
+                  ev.candidateDigest === candidate.candidateDigest &&
+                  ev.requirementVersion === node.requirementVersion &&
+                  ev.verificationPlanVersion === planArtifacts.plan.verificationPlanVersion,
+              )
+              .at(-1);
+            if (profileEv === undefined) {
+              throw new Error("Project-profile review requires sealed profile_verification_evidence.");
+            }
+            const parsedProfileRaw = JSON.parse(
+              await readFile(path.join(reportEvidenceBaseDir, profileEv.filePath), "utf8"),
+            ) as unknown;
+            const profileCheck = validateProfileVerificationEvidenceContent(parsedProfileRaw, {
+              commands: projectProfileBinding.commands,
+              taskId: activeTaskId,
+              projectId: projectProfileBinding.projectId,
+              baselineSha: taskBefore.baselineRef,
+              requirementVersion: node.requirementVersion,
+              verificationPlanVersion: planArtifacts.plan.verificationPlanVersion,
+              verifyId: verReport.verifyId,
+              candidateId: candidate.candidateId,
+              candidateDigest: candidate.candidateDigest,
+              diffSha256: candidate.diffSha256,
+              snapshotSha256: candidate.snapshotSha256,
+              expectedPassed: true,
+            });
+            if (!profileCheck.ok) {
+              const fakeRec = recordSupervisedFakeCliParticipant("reviewer", attempt.attemptId);
+              if (fakeRec !== null) {
+                reviewerSessionId = fakeRec.participant.runId;
+                revParticipant = fakeRec.participant;
+                reviewTelemetry = fakeRec.telemetry;
+              }
+              profileReviewOverride = {
+                disposition: "insufficient_evidence",
+                summary: `${supervisedRun !== undefined ? "Supervised" : "Offline mock"} Reviewer blocked candidate because profile verification evidence failed validation: ${profileCheck.reason}`,
+              };
+            } else if (activeProfileRoleProvider !== undefined) {
+              const reviewer = activeProfileRoleProvider.review;
+              if (typeof reviewer !== "function") throw new Error("Missing project-profile Reviewer.");
+              assertSupervisedAuthorization(supervisedRun);
+              const decision = await reviewer.call(activeProfileRoleProvider, structuredClone({
+                taskId: activeTaskId,
+                requirementVersion: node.requirementVersion,
+                round: candidate.round,
+                binding: projectProfileBinding,
+                acceptanceCriteria: req.acceptanceCriteria,
+                candidate,
+                diffText: boundCandidateDiff,
+                verificationReport: verReport,
+                profileEvidence: profileCheck.evidence,
+                hardChecks: orchestrator.getHardChecksForCandidate(activeTaskId, candidate.candidateId),
+              }));
+              if (!decision || !["approve", "implementation_defect", "insufficient_evidence"].includes(decision.disposition) ||
+                  (decision.criteriaResults !== undefined && !Array.isArray(decision.criteriaResults))) {
+                throw new Error("Missing or invalid project-profile review decision.");
+              }
+              const fakeRec = recordSupervisedFakeCliParticipant("reviewer", attempt.attemptId);
+              if (fakeRec !== null) {
+                reviewerSessionId = fakeRec.participant.runId;
+                revParticipant = fakeRec.participant;
+                reviewTelemetry = fakeRec.telemetry;
+              }
+              profileReviewOverride = decision;
+            } else if (runtime !== undefined) {
+              const reviewedProf = await runRole({
+                requirement: req.rawRequirement,
+                criteria: req.acceptanceCriteria,
+                summary: req.frozenRequirementSummary,
+                diff: boundCandidateDiff,
+                candidateDigest: candidate.candidateDigest,
+                cases: verReport.cases,
+                profileEvidence: profileCheck.evidence,
+                hardChecks: orchestrator.getHardChecksForCandidate(activeTaskId, candidate.candidateId),
+                resolvedDecisions,
+              });
+              reviewerSessionId = reviewedProf.participant.runId;
+              revParticipant = reviewedProf.participant;
+              const verdict = reviewedProf.data["verdict"];
+              if (verdict !== "approve" && verdict !== "implementation_defect" && verdict !== "insufficient_evidence") {
+                throw new RoleFailure("corrupted_output", "Supervised Reviewer returned invalid verdict.");
+              }
+              const rawCriteria = reviewedProf.data["criteria"];
+              const rawSummary = reviewedProf.data["summary"];
+              profileReviewOverride = {
+                disposition: verdict,
+                ...(typeof rawSummary === "string" && rawSummary.trim().length > 0 ? { summary: rawSummary.trim() } : {}),
+                ...(Array.isArray(rawCriteria)
+                  ? {
+                      criteriaResults: rawCriteria.map((item, idx) => {
+                        if (
+                          !isRecord(item) ||
+                          typeof item["id"] !== "string" ||
+                          (item["status"] !== "pass" && item["status"] !== "fail" && item["status"] !== "insufficient_evidence") ||
+                          typeof item["evidence"] !== "string"
+                        ) {
+                          throw new RoleFailure("corrupted_output", `Invalid review criterion at index ${String(idx)}.`);
+                        }
+                        return { id: item["id"].trim(), status: item["status"], evidence: item["evidence"].trim() };
+                      }),
+                    }
+                  : {}),
+              };
+            } else {
+              throw new Error("Missing project-profile Reviewer.");
+            }
+          }
+          if (supervisedRun) {
+            assertSupervisedAuthorization(supervisedRun);
+            const expected = new Set(req.acceptanceCriteria.map(item => item.id));
+            const results = profileReviewOverride?.criteriaResults;
+            if (!results || !expected.size || results.length !== expected.size ||
+                !results.every(item => item && expected.delete(item.id) &&
+                  (item.status === "pass" || item.status === "fail" || item.status === "insufficient_evidence") &&
+                  typeof item.evidence === "string" && item.evidence.trim().length > 0) ||
+                expected.size !== 0) {
+              throw new RoleFailure("corrupted_output", "受控审查缺少完整、唯一且带证据的逐项判定。");
+            }
+          }
+          const independence = evaluateCrossModelIndependence(devParticipant, revParticipant, effectiveIndependencePolicy);
           const isoReviewAudit = isolatedProjectConfig !== null
             ? isolatedScenario.review({
                 config: isolatedProjectConfig,
@@ -2585,25 +3492,36 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               ? "independence_blocked"
               : triggerSupplement
                 ? "insufficient_evidence"
-                : isoReviewAudit !== null
-                  ? isoReviewAudit.disposition
-                  : judgement?.verdict ?? "approve";
-          const verCases = new Map(verReport.cases.map((item) => [item.criterionId, item]));
-          const criteriaResults = isoReviewAudit !== null
-            ? (disposition === "requirement_ambiguous"
-                ? isoReviewAudit.criteriaResults.map((item) =>
-                    item.id === "AC-3"
-                      ? { id: item.id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves clear-filter boundary ambiguous; local human adjudication required." }
-                      : item,
-                  )
-                : isoReviewAudit.criteriaResults)
-            : judgement?.results ?? req.acceptanceCriteria.map((ac) => {
-                const id = ac.id.trim(); const vc = verCases.get(id);
-                if (disposition === "insufficient_evidence" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Reviewer requires supplemental evidence for setFilter(null) clearing and persisted-state isolation." };
-                if (disposition === "requirement_ambiguous" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves legacy cached-state precedence ambiguous; local human adjudication required." };
-                if (vc === undefined || !verReport.passed || !vc.passed) return { id, status: "insufficient_evidence" as const, evidence: `No passing programmatic evidence for ${id}.` };
-                return { id, status: "pass" as const, evidence: `Verified diff ${candidate.diffPath} and programmatic case ${vc.caseId} under plan ${planArtifacts.plan.verificationPlanVersion}: ${vc.actual}` };
-              });
+                : profileReviewOverride !== null
+                  ? profileReviewOverride.disposition
+                  : projectProfileBinding !== null
+                    ? "insufficient_evidence"
+                    : isoReviewAudit?.disposition ?? judgement?.verdict ?? "approve";
+          const casesByCriterion = new Map<string, (typeof verReport.cases)[number][]>();
+          for (const item of verReport.cases) {
+            const bucket = casesByCriterion.get(item.criterionId) ?? [];
+            bucket.push(item);
+            casesByCriterion.set(item.criterionId, bucket);
+          }
+          const criteriaResults = profileReviewOverride?.criteriaResults !== undefined
+            ? profileReviewOverride.criteriaResults
+            : isoReviewAudit !== null
+              ? (disposition === "requirement_ambiguous"
+                  ? isoReviewAudit.criteriaResults.map((item) =>
+                      item.id === "AC-3"
+                        ? { id: item.id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves clear-filter boundary ambiguous; local human adjudication required." }
+                        : item,
+                    )
+                  : isoReviewAudit.criteriaResults)
+              : judgement?.results ?? req.acceptanceCriteria.map((ac) => {
+                  const id = ac.id.trim();
+                  const vcs = casesByCriterion.get(id) ?? [];
+                  if (disposition === "insufficient_evidence" && id === "AC-3" && projectProfileBinding === null) return { id, status: "insufficient_evidence" as const, evidence: "Reviewer requires supplemental evidence for setFilter(null) clearing and persisted-state isolation." };
+                  if (disposition === "requirement_ambiguous" && id === "AC-3") return { id, status: "insufficient_evidence" as const, evidence: "Frozen requirement leaves legacy cached-state precedence ambiguous; local human adjudication required." };
+                  if (vcs.length === 0 || !verReport.passed || vcs.some((vc) => !vc.passed)) return { id, status: "insufficient_evidence" as const, evidence: `No passing programmatic evidence for ${id}.` };
+                  const caseIds = vcs.map((vc) => vc.caseId).join(", ");
+                  return { id, status: "pass" as const, evidence: `Verified diff ${candidate.diffPath} and programmatic case(s) ${caseIds} under plan ${planArtifacts.plan.verificationPlanVersion}: ${vcs[0]!.actual}` };
+                });
           const deliveryEligible = disposition === "approve" && independence.passed && verReport.passed && criteriaResults.every((item) => item.status === "pass");
           const reviewStatus = disposition === "approve" && deliveryEligible ? "passed" : "blocked";
           const reviewVerdict = disposition === "approve" ? "approve" : disposition === "implementation_defect" ? "request_changes" : "blocked";
@@ -2611,15 +3529,22 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
           const appliedDecisionSuffix = resolvedDecisions.length > 0
             ? ` Applied resolved decisions: ${resolvedDecisions.map((d) => `${d.decisionId}=${d.chosenOption}`).join(", ")}.`
             : "";
-          const reviewSummary = isoReviewAudit !== null && independence.passed && disposition !== "requirement_ambiguous"
-            ? isoReviewAudit.summary
-            : judgement && independence.passed && disposition !== "requirement_ambiguous" ? judgement.summary : disposition === "approve" ? `Fresh-session Reviewer (${reviewerSessionId}) approved candidate ${candidate.candidateId} under plan ${planArtifacts.plan.verificationPlanVersion} (${effectiveIndependencePolicy}).${appliedDecisionSuffix}` : disposition === "insufficient_evidence" ? `Reviewer (${reviewerSessionId}) requests supplemental evidence for AC-3; candidate remains unchanged for Tester follow-up.` : disposition === "requirement_ambiguous" ? `Reviewer (${reviewerSessionId}) found AC-3 requirement ambiguity requiring local human adjudication.` : disposition === "independence_blocked" ? `Independent review blocked by policy ${effectiveIndependencePolicy}: ${independence.reason}` : reviewFailureCode ?? "Reviewer requested changes.";
+          const reviewSummary = profileReviewOverride?.summary !== undefined && independence.passed && disposition !== "requirement_ambiguous"
+            ? profileReviewOverride.summary
+            : isoReviewAudit !== null && independence.passed && disposition !== "requirement_ambiguous"
+              ? isoReviewAudit.summary
+              : judgement && independence.passed && disposition !== "requirement_ambiguous" ? judgement.summary : disposition === "approve" ? `Fresh-session Reviewer (${reviewerSessionId}) approved candidate ${candidate.candidateId} under plan ${planArtifacts.plan.verificationPlanVersion} (${effectiveIndependencePolicy}).${appliedDecisionSuffix}` : disposition === "insufficient_evidence" ? `Reviewer (${reviewerSessionId}) requests supplemental evidence for AC-3; candidate remains unchanged for Tester follow-up.` : disposition === "requirement_ambiguous" ? `Reviewer (${reviewerSessionId}) found AC-3 requirement ambiguity requiring local human adjudication.` : disposition === "independence_blocked" ? `Independent review blocked by policy ${effectiveIndependencePolicy}: ${independence.reason}` : reviewFailureCode ?? "Reviewer requested changes.";
           const reviewId = makeId(`review-v02c-r${String(candidate.round)}`, clock.now());
           const rel = toRelativeEvidencePath(reviewId, "report.json");
           const dir = path.join(reportEvidenceBaseDir, reviewId);
           await mkdir(dir, { recursive: true });
+          const suggestedCommitMsg =
+            disposition === "approve" && deliveryEligible
+              ? (profileReviewOverride?.suggestedCommitMessage ??
+                  (isolatedProjectConfig !== null ? isolatedScenario.suggestCommit(req.rawRequirement) : undefined))
+              : undefined;
           const reviewReport: V02BReviewReport = {
-            schemaVersion: "v02b-review-report.1", ...source, role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, ...(isolatedProjectConfig !== null && disposition === "approve" && deliveryEligible ? { suggestedCommitMessage: isolatedScenario.suggestCommit(req.rawRequirement) } : {}), isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
+            schemaVersion: "v02b-review-report.1", ...source, role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, ...(suggestedCommitMsg !== undefined ? { suggestedCommitMessage: suggestedCommitMsg } : {}), isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
           };
           const reviewJson = `${JSON.stringify(reviewReport, null, 2)}\n`;
           await writeFile(path.join(dir, "report.json"), reviewJson, "utf8");
@@ -2660,7 +3585,7 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
               },
               beforeDecisionPauseCommit: () => options.testHooks?.beforeDecisionPauseCommit?.(stageHookInfo),
             } : {}),
-            ...(stageCommitTelemetry !== undefined ? { telemetry: stageCommitTelemetry } : {}),
+            ...(reviewTelemetry !== undefined ? { telemetry: reviewTelemetry } : {}),
           });
           if (action.kind === "approved") {
             await options.testHooks?.afterStageCommitted?.(stageHookInfo);

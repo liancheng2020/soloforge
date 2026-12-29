@@ -8,6 +8,11 @@ import type {
   UsageTokenTotals,
   V02CLimits,
 } from "./budget.js";
+import type {
+  DeliveryCredentialStatusView,
+  DeliveryHostAuthorizationView,
+  DeliveryPolicyMode,
+} from "./delivery.js";
 import type { AgentRole, IndependencePolicy, RoleConfigPatch, RoleResolution } from "./configuration.js";
 
 export interface TaskProjectBinding {
@@ -29,9 +34,9 @@ export interface TaskProjectBinding {
   allowedPaths: string[];
   forbiddenPaths: string[];
   hardLimits: {
-    allowOutboundRepoContent: false;
+    allowOutboundRepoContent: boolean;
     allowDependencyInstall: false;
-    allowRepositoryScriptExecution: false;
+    allowRepositoryScriptExecution: boolean;
     protectedPaths: string[];
   };
   repositoryIdentity: unknown;
@@ -42,8 +47,8 @@ export interface TaskBudgets {
   roleMaxLaunches: Record<AgentRole, number>;
   guardrail?: BudgetGuardrailSummary;
   accounting: {
-    cliLaunches: { value: number; source: string; note: string };
-    modelApiRequests: { value: number; source: string; note: string };
+    cliLaunches: { value: number | null; source: string; note: string };
+    modelApiRequests: { value: number | null; source: string; note: string };
     tokenUsage: { value: null; source: string; note: string };
     cost: { totalUsd: null; currency: "USD"; source: string; note: string };
     programmaticVerifications: { source: string; note: string };
@@ -58,19 +63,45 @@ export type TaskExecutionMode =
   | typeof V03C_ISOLATED_PROJECT_MODE
   | typeof V05A_SUPERVISED_DELIVERY_MODE;
 
+export interface TaskExecutionRemoteCheck {
+  remoteName: string;
+  remoteUrlDisplay: string | null;
+  remoteFingerprint: string | null;
+  remoteAllowedByPolicy: boolean;
+  diagnostic: string | null;
+}
+
 export interface TaskExecutionDisclosure {
   mode: TaskExecutionMode;
   label: string;
-  fixtureKind: "fictional_delivery_records" | "isolated_project_workspace";
+  fixtureKind: "fictional_delivery_records" | "isolated_project_workspace" | "supervised_repository_workspace";
   fixtureRequirement: string;
   touchesRegisteredRepository: false;
-  startsRealCli: false;
-  callsRealModel: false;
-  realDeliveryAuthorized: false;
-  repositoryScriptExecutionAuthorized?: false;
+  startsRealCli: boolean;
+  callsRealModel: boolean;
+  realDeliveryAuthorized: boolean;
+  hostAuthorization?: DeliveryHostAuthorizationView;
+  remoteCheck?: TaskExecutionRemoteCheck;
+  credentialStatus?: DeliveryCredentialStatusView;
+  repositoryScriptExecutionAuthorized?: boolean;
   localVerificationToolchain?: string;
   unverifiedItems?: string[];
   description: string;
+}
+
+export interface WorkbenchCapabilitiesView {
+  schemaVersion: "v05d.workbench-capabilities.1";
+  supervisedDelivery: {
+    enabled: boolean;
+    revoked: boolean;
+    authorizedBy: string | null;
+    authorizedAt: string | null;
+    revocationReason: string | null;
+    allowedProjectIds: string[];
+    deliveryPolicyMode: DeliveryPolicyMode;
+    allowedRemoteFingerprintCount: number;
+    credential: DeliveryCredentialStatusView;
+  };
 }
 
 export interface TaskPreview {
@@ -93,7 +124,7 @@ export interface TaskBinding {
   constraints: string | null;
   executionMode: TaskExecutionMode;
   fixture: {
-    kind: "fictional_delivery_records" | "isolated_project_workspace" | "supervised_repository_workspace";
+    kind: "fictional_delivery_records" | "isolated_project_workspace" | "supervised_repository_workspace" | "project_profile_offline_drill";
     rawRequirement: string;
     baselineRef: string;
     acceptanceCriteria: { id: string; description: string; verificationMethod?: string }[];
@@ -116,7 +147,7 @@ export interface TaskBinding {
     isolatedProjectPractice?: true;
     realExecution: boolean;
     registeredRepositoryModification: false;
-    repositoryScriptExecution?: false;
+    repositoryScriptExecution?: boolean;
     realDelivery: boolean;
   };
 }

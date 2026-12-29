@@ -5,6 +5,8 @@ import type { ReviewDeliverySummary } from "../reviewTypes";
 const props = defineProps<{
   summary: ReviewDeliverySummary;
   recordCorrupted: boolean;
+  supervised?: boolean;
+  completed?: boolean;
 }>();
 
 const copyStatus = ref<"idle" | "copied" | "failed">("idle");
@@ -63,7 +65,12 @@ async function copyCommitMessage(): Promise<void> {
 <template>
   <div class="delivery-root" data-testid="review-delivery-summary">
     <section class="eligibility-grid" aria-label="交付资格区分">
-      <div class="elig-card" :class="summary.fixtureDeliveryEligible ? 'ok' : 'bad'">
+      <div v-if="supervised" class="elig-card">
+        <span>受控项目候选</span>
+        <strong>{{ recordCorrupted ? '交付记录待核查' : completed ? '已完成交付' : summary.fixtureDeliveryEligible ? '候选已通过验证' : '候选尚未通过验证' }}</strong>
+        <p v-if="!recordCorrupted">{{ summary.authorizationBasis }}</p>
+      </div>
+      <div v-else class="elig-card" :class="summary.fixtureDeliveryEligible ? 'ok' : 'bad'">
         <span>fixtureDeliveryEligible · 本地待推送预览资格</span>
         <strong>{{ summary.fixtureDeliveryEligible ? (summary.targetBranch ? '✓ 满足（隔离项目本地待推送预览）' : '✓ 满足（仅限离线 Mock 样例）') : '✕ 不满足' }}</strong>
         <p v-if="!recordCorrupted">{{ summary.authorizationBasis }}</p>
@@ -73,11 +80,18 @@ async function copyCommitMessage(): Promise<void> {
         <strong>⊘ false（交付记录校验失败，待人工核查）</strong>
         <p>已保留历史记录。核查完成前禁止重复提交或推送。</p>
       </div>
+      <div v-else-if="supervised && completed" class="elig-card locked">
+        <span>历史交付回执</span>
+        <strong>本次交付已结束</strong>
+        <p>请核对提交与分支，当前宿主权限见下方交付面板。</p>
+      </div>
       <div v-else class="elig-card" :class="summary.realDeliveryAuthorized ? 'ok' : 'locked'">
         <span>realDeliveryAuthorized · 真实仓库交付授权</span>
-        <strong v-if="summary.realDeliveryAuthorized">✓ true（程序门禁已通过，须在下方交付器人工确认后提交并推送）</strong>
+        <strong v-if="supervised">{{ summary.realDeliveryAuthorized ? '当前授权有效' : '当前授权未就绪' }}</strong>
+        <strong v-else-if="summary.realDeliveryAuthorized">✓ true（程序门禁已通过，须在下方交付器人工确认后提交并推送）</strong>
         <strong v-else>⊘ false（仅到本地待推送预览，固定禁止真实推送）</strong>
-        <p v-if="summary.realDeliveryAuthorized">打开交付面板仅做只读核对，不产生任何提交或推送；仅在用户明确勾选并点击“提交并推送”后才由独立交付器执行。</p>
+        <p v-if="supervised">核对候选、目标和权限后，由人工确认推送。</p>
+        <p v-else-if="summary.realDeliveryAuthorized">打开交付面板仅做只读核对，不产生任何提交或推送；仅在用户明确勾选并点击“提交并推送”后才由独立交付器执行。</p>
         <p v-else>当前仅提供本地待推送预览与中文提交建议复制，不执行 git add / commit / push，也不修改任何已登记真实仓库。</p>
       </div>
     </section>
@@ -179,7 +193,8 @@ async function copyCommitMessage(): Promise<void> {
     <section class="two-panel">
       <div class="summary-card">
         <h4>未满足条件（{{ summary.unmetConditions.length }}）</h4>
-        <p v-if="summary.unmetConditions.length === 0" class="ok-note">✓ {{ summary.targetBranch ? '当前候选已满足隔离项目演练的本地待推送预览条件（仍不代表真实仓库交付或推送授权）。' : '当前候选已满足离线 Mock 演练的本地交付检查条件（仍不代表真实仓库交付授权）。' }}</p>
+        <p v-if="supervised && !summary.unmetConditions.length" class="ok-note">候选验证完成。交付状态以交付器记录为准。</p>
+        <p v-else-if="summary.unmetConditions.length === 0" class="ok-note">✓ {{ summary.targetBranch ? '当前候选已满足隔离项目演练的本地待推送预览条件（仍不代表真实仓库交付或推送授权）。' : '当前候选已满足离线 Mock 演练的本地交付检查条件（仍不代表真实仓库交付授权）。' }}</p>
         <ul v-else class="bullet-list bad">
           <li v-for="(item, idx) in summary.unmetConditions" :key="idx">✕ {{ item }}</li>
         </ul>

@@ -2,6 +2,22 @@ import type { TaskExecutionMode } from "./task.js";
 
 export type DeliveryPolicyMode = "disabled" | "local_bare_test_remote" | "authorized_remote";
 
+export type DeliveryCredentialMode = "none" | "https_token_env" | "ssh_key_env";
+
+export interface DeliveryCredentialStatusView {
+  mode: DeliveryCredentialMode;
+  configured: boolean;
+  envVarName: string | null;
+  diagnostic: string | null;
+}
+
+export interface DeliveryHostAuthorizationView {
+  authorized: boolean;
+  revoked: boolean;
+  authorizedBy: string | null;
+  reason: string | null;
+}
+
 export type GitDeliveryStatus =
   | "intent"
   | "committed"
@@ -56,6 +72,9 @@ export interface DeliveryPreviewView {
   executionMode: TaskExecutionMode;
   policyMode: DeliveryPolicyMode;
   realDeliveryAuthorized: boolean;
+  localProfileDrill?: true;
+  hostAuthorization?: DeliveryHostAuthorizationView;
+  credentialStatus?: DeliveryCredentialStatusView;
   canDeliver: boolean;
   sideEffectsPerformed: false;
   blockers: DeliveryBlocker[];

@@ -204,7 +204,24 @@ function extractPathTokensFromClause(clause: string): readonly string[] {
 const BEHAVIORAL_CONSTRAINT_PATTERN =
   /(?:不修改登记仓库|不改动登记仓库|只操作临时虚构副本|只操作临时副本|只操作隔离副本|执行(?:目标仓库|仓库|项目)?脚本|package\.json\s*脚本|真实(?:或|\/|、)?付费模型|真实模型|付费模型|外部模型|真实发送|真实推送|真实渠道|远端写入|git\s*(?:commit|push)|外联|网络请求|自动提交|自动推送|消息发送行为|发送行为|重发|\bscripts?\b|\bpaid\s+models?\b|\bexternal\s+models?\b|\breal\s+delivery\b|\bregistered\s+repo)/i;
 
-export function parseIsolatedTaskConstraints(constraints: string | null | undefined): ParsedTaskConstraints {
+// Supervised tasks may run commands or publish a branch. A path mentioned
+// inside a command prohibition must never stand in for the whole restriction.
+function isCompletePathProhibition(clause: string, tokens: readonly string[]): boolean {
+  const match = /^(?:(?:禁止|不得|不要|不可|不能|不准|不允许|不|勿)\s*(?:修改|改动|改|新增|增加|改变|触碰|动|编辑|更改|删除)|(?:do not|don't|must not|never|forbid|no)\s+(?:modify|edit|change|touch|add|delete|edits? to|changes? to)\b)\s*(.+)$/i.exec(clause)
+    ?? /^(.+?)\s*(?:保持不变|保持原样|不得改动|不可修改|不变|勿动|不动|\bunchanged)$/i.exec(clause);
+  if (!match?.[1]) return false;
+  const items = match[1].split(/(?:、|以及|与|和|及|或|\band\b|\bor\b|\s)+/i).filter(Boolean);
+  return items.length > 0 && items.every(item => {
+    const path = sanitizeConstraintPathToken(item);
+    if (path !== null) return tokens.includes(path);
+    return /^(?:测试文件|测试目录|测试代码|依赖|外部依赖|新依赖|第三方依赖|依赖包|后端代码|服务端代码|后端逻辑|发送逻辑|消息发送逻辑|后端|服务端|目标仓库配置|tsconfig|构建配置)$/.test(item);
+  });
+}
+
+export function parseIsolatedTaskConstraints(
+  constraints: string | null | undefined,
+  options: { readonly strictPathClauses?: boolean } = {},
+): ParsedTaskConstraints {
   const raw = typeof constraints === "string" && constraints.trim().length > 0 ? constraints.trim() : null;
   if (raw === null) {
     return {
@@ -264,6 +281,10 @@ export function parseIsolatedTaskConstraints(constraints: string | null | undefi
       continue;
     }
     if (isAllowOnly) {
+      if (options.strictPathClauses && clause.search(allowOnlyPattern) !== 0) {
+        addUnique(ambiguous, clause);
+        continue;
+      }
       // A single list is a union. Separate restrictions must ALL hold.
       // Reject unconsumed prose instead of treating every mentioned file as writable.
       const targets = clause.replace(allowOnlyPattern, "").trim()
@@ -279,6 +300,11 @@ export function parseIsolatedTaskConstraints(constraints: string | null | undefi
       continue;
     }
     if (isForbid) {
+      if (options.strictPathClauses && !isBehavioral && clause !== "不修改禁止路径" &&
+          !isCompletePathProhibition(clause, tokens)) {
+        addUnique(ambiguous, clause);
+        continue;
+      }
       let matchedRule = false;
       for (const token of tokens) {
         addUnique(extraForbidden, token);
@@ -409,13 +435,42 @@ export function resolveTaskPathPolicy(
   task: { readonly configSnapshot: Readonly<Record<string, unknown>> } | null | undefined,
 ): TaskPathPolicy {
   const rawPractice = task?.configSnapshot["v03cPractice"];
+  const rawProfile = task?.configSnapshot["projectProfile"];
   const rawBinding = task?.configSnapshot["v03b1"];
   const rawConstraints =
     isRecord(rawPractice) && typeof rawPractice["constraints"] === "string"
       ? rawPractice["constraints"]
-      : isRecord(rawBinding) && typeof rawBinding["constraints"] === "string"
-        ? rawBinding["constraints"]
-        : null;
+      : isRecord(rawProfile) && typeof rawProfile["constraints"] === "string"
+        ? rawProfile["constraints"]
+        : isRecord(rawBinding) && typeof rawBinding["constraints"] === "string"
+          ? rawBinding["constraints"]
+          : null;
+  if (isRecord(rawProfile) && rawProfile["schemaVersion"] === "v05c-project-profile-binding.1") {
+    const allowed = asStringArray(rawProfile["allowedPaths"]);
+    const protectedPaths = asStringArray(rawProfile["protectedPaths"]);
+    const forbidden = Array.isArray(rawProfile["forbiddenPaths"])
+      && rawProfile["forbiddenPaths"].every((item) => typeof item === "string")
+      ? (rawProfile["forbiddenPaths"] as readonly string[])
+      : [];
+    if (allowed !== null && allowed.length > 0 && protectedPaths !== null) {
+      const applied = applyConstraintsToPathPolicy(
+        { allowedPaths: allowed, forbiddenPaths: forbidden, protectedPaths },
+        rawConstraints,
+      );
+      return {
+        isIsolatedProject: true,
+        allowedPaths: allowed,
+        forbiddenPaths: forbidden,
+        protectedPaths,
+        effectiveAllowedPaths: applied.effectiveAllowedPaths,
+        effectiveForbiddenPaths: applied.effectiveForbiddenPaths,
+        hasAllowlistConstraint: applied.hasAllowlistConstraint,
+        constraintError: applied.constraintError,
+        parsedConstraints: applied.parsedConstraints,
+        constraints: applied.parsedConstraints.raw,
+      };
+    }
+  }
   if (isRecord(rawPractice) && rawPractice["executionMode"] === "isolated_project_practice") {
     const allowed = asStringArray(rawPractice["allowedPaths"]);
     const protectedPaths = asStringArray(rawPractice["protectedPaths"]);

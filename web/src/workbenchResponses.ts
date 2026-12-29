@@ -8,7 +8,9 @@ import type {
   ReviewDecisionNotificationSummary,
 } from "../../shared/contracts/review.js";
 import type {
+  DeliveryCredentialStatusView,
   DeliveryExecuteResponse,
+  DeliveryHostAuthorizationView,
   DeliveryPreviewView,
   DeliveryReconcileResponse,
   DeliveryRecordView,
@@ -89,9 +91,9 @@ const limits = shape({
 const roles = (check: Check) => shape({ designer: check, developer: check, tester: check, reviewer: check });
 const budgets = { limits, roleMaxLaunches: roles(count) };
 const source = { source: nonempty, note: text };
-const offlineCount = shape({ ...source, value: v => v === 0 });
+const previewCount = shape({ ...source, value: v => v === 0 || v === null });
 const accounting = fieldsOf<Task.TaskBudgets["accounting"]>({
-  cliLaunches: offlineCount, modelApiRequests: offlineCount, tokenUsage: shape({ ...source, value: v => v === null }),
+  cliLaunches: previewCount, modelApiRequests: previewCount, tokenUsage: shape({ ...source, value: v => v === null }),
   cost: shape({ ...source, totalUsd: v => v === null, currency: v => v === "USD" }), programmaticVerifications: shape(source),
 });
 const role = shape({ toolKind: text, requestedModel: text, allowedTools: strings, maxLaunches: count });
@@ -121,24 +123,61 @@ const taskProject = fieldsOf<Task.TaskProjectBinding>({
   detachedHead: flag, dirty: flag, changedFileCount: count, stagedCount: count, unstagedCount: count, untrackedCount: count,
   repositoryIdentity: record, changedFiles: strings, allowedPaths: strings, forbiddenPaths: strings,
   commands: shape({ typecheck: nullable(text), test: nullable(text), build: nullable(text) }),
-  hardLimits: shape({ allowOutboundRepoContent: disabled, allowDependencyInstall: disabled,
-    allowRepositoryScriptExecution: disabled, protectedPaths: strings }),
+  hardLimits: shape({ allowOutboundRepoContent: flag, allowDependencyInstall: disabled,
+    allowRepositoryScriptExecution: flag, protectedPaths: strings }),
+});
+const deliveryCredentialMode: Check = v => v === "none" || v === "https_token_env" || v === "ssh_key_env";
+const deliveryHostAuth = fieldsOf<DeliveryHostAuthorizationView>({
+  authorized: flag,
+  revoked: flag,
+  authorizedBy: nullable(text),
+  reason: nullable(text),
+});
+const deliveryCredentialStatus = fieldsOf<DeliveryCredentialStatusView>({
+  mode: deliveryCredentialMode,
+  envVarName: nullable(text),
+  configured: flag,
+  diagnostic: nullable(text),
+});
+const executionRemoteCheck = fieldsOf<Task.TaskExecutionRemoteCheck>({
+  remoteName: text,
+  remoteUrlDisplay: nullable(text),
+  remoteFingerprint: nullable(text),
+  remoteAllowedByPolicy: flag,
+  diagnostic: nullable(text),
 });
 const fixtureKind: Check = v => v === "fictional_delivery_records" || v === "isolated_project_workspace";
-const persistedFixtureKind: Check = v => fixtureKind(v) || v === "supervised_repository_workspace";
-const preview = fieldsOf<Task.TaskPreview>({
+const previewFixtureKind: Check = v => fixtureKind(v) || v === "supervised_repository_workspace";
+const persistedFixtureKind: Check = v => previewFixtureKind(v) || v === "project_profile_offline_drill";
+const previewShape = fieldsOf<Task.TaskPreview>({
   schemaVersion: v => v === "v03b1.task-preview.1", previewDigest: digest,
   project: taskProject, configuration: resolution,
   budgets: fieldsOf<Task.TaskBudgets>({ ...budgets, guardrail: optional(budgetGuardrail), accounting }),
   request: shape({ title: text, requirement: text, constraints: nullable(text) }),
-  execution: fieldsOf<Task.TaskExecutionDisclosure>({ mode, fixtureKind, label: text, fixtureRequirement: text,
-    description: text, callsRealModel: disabled, startsRealCli: disabled, realDeliveryAuthorized: disabled,
-    touchesRegisteredRepository: disabled, repositoryScriptExecutionAuthorized: disabled,
-    localVerificationToolchain: text, unverifiedItems: strings }),
+  execution: fieldsOf<Task.TaskExecutionDisclosure>({ mode: persistedMode, fixtureKind: previewFixtureKind, label: text, fixtureRequirement: text,
+    description: text, callsRealModel: flag, startsRealCli: flag, realDeliveryAuthorized: flag,
+    touchesRegisteredRepository: disabled, hostAuthorization: optional(deliveryHostAuth),
+    remoteCheck: optional(executionRemoteCheck), credentialStatus: optional(deliveryCredentialStatus),
+    repositoryScriptExecutionAuthorized: optional(flag),
+    localVerificationToolchain: optional(text), unverifiedItems: optional(strings) }),
   checks: shape({ canCreate: flag, blockers: strings, warnings: strings }),
 });
+const preview: Check = value => {
+  if (!previewShape(value)) return false;
+  const p = value as Task.TaskPreview;
+  if (p.execution.mode !== "supervised_delivery") {
+    if (p.project.hardLimits.allowOutboundRepoContent || p.project.hardLimits.allowRepositoryScriptExecution ||
+        p.execution.callsRealModel || p.execution.startsRealCli || p.execution.realDeliveryAuthorized ||
+        p.execution.repositoryScriptExecutionAuthorized ||
+        p.budgets.accounting.cliLaunches.value !== 0 || p.budgets.accounting.modelApiRequests.value !== 0 ||
+        !fixtureKind(p.execution.fixtureKind)) return false;
+  } else if (p.execution.fixtureKind !== "supervised_repository_workspace") {
+    return false;
+  }
+  return true;
+};
 const criteria = array(shape({ id: nonempty, description: text }));
-const frozenBinding = fieldsOf<Task.TaskBinding>({
+const frozenBindingShape = fieldsOf<Task.TaskBinding>({
   schemaVersion: v => v === "v03b1.offline-task-binding.1", taskId: id, title: nonempty, requirement: nonempty,
   requirementDigest: digest, constraints: nullable(text), executionMode: persistedMode, project: taskProject, budgets: shape(budgets),
   fixture: shape({ kind: persistedFixtureKind, rawRequirement: text, baselineRef: text, acceptanceCriteria: criteria }),
@@ -147,8 +186,15 @@ const frozenBinding = fieldsOf<Task.TaskBinding>({
   }),
   idempotency: shape({ keyHash: digest, requestDigest: digest }),
   authorization: shape({ offlineFixtureExecution: flag, realDelivery: flag, realExecution: flag,
-    registeredRepositoryModification: disabled, repositoryScriptExecution: v => v === undefined || disabled(v) }),
+    registeredRepositoryModification: disabled, repositoryScriptExecution: v => v === undefined || flag(v) }),
 });
+const frozenBinding: Check = v => {
+  if (!frozenBindingShape(v)) return false;
+  const b = v as Task.TaskBinding;
+  if (b.executionMode !== "supervised_delivery" && (b.authorization.repositoryScriptExecution === true ||
+      b.project.hardLimits.allowOutboundRepoContent || b.project.hardLimits.allowRepositoryScriptExecution)) return false;
+  return true;
+};
 const node = shape({ nodeId: id, nodeType: text, round: count, status: text });
 const progress = shape({ totalNodes: count, completedNodes: count, currentNode: nullable(node) });
 const diagnostic = nullable(shape({ code: text, message: text }));
@@ -225,7 +271,7 @@ const candidate = fieldsOf<ReviewCandidateDetail>({
     programmaticVerification: shape({ ...gate, planVersion: nullable(text) }),
     hardChecks: shape({ ...gate, failedIds: strings }), reviewerJudgment: shape({ ...gate, verdict: nullable(text) }),
     orchestratorAuthorization: shape({ authorized: flag, taskId: id, candidateId: id, candidateDigest: text,
-      requirementVersion: count, verificationPlanVersion: nullable(text), matchedEvidenceIds: strings,
+      requirementVersion: count, verificationPlanVersion: nullable(text), matchedEvidenceIds: strings, profileEvidenceId: optional(id),
       failureCode: nullable(text), reason: text }),
   }),
   reworkTransition: nullable(shape({ failedCriteria: strings, handoffEvidenceRefs: strings,
@@ -644,7 +690,16 @@ function consistentDelivery(bundle: TaskReviewBundle): boolean {
   const matched = new Set(auth.matchedEvidenceIds);
   const verification = final.verifications.find(v => v.isCurrentPlan && v.verificationPlanVersion === plan && matched.has(v.evidenceId));
   const approval = final.reviews.find(r => r.isCurrentPlan && r.verificationPlanVersion === plan && matched.has(r.evidenceId));
-  if (auth.matchedEvidenceIds.length !== 2 || !verification || !approval || verification.evidenceId === approval.evidenceId ||
+  const profileRequired = task.binding?.fixture.kind === "project_profile_offline_drill";
+  const profileAllowed = profileRequired || task.executionMode === "supervised_delivery";
+  const hasProfileEvidence = auth.profileEvidenceId !== undefined;
+  if ((profileRequired && !hasProfileEvidence) || (hasProfileEvidence && !profileAllowed)) return false;
+  const expectedCount = hasProfileEvidence ? 3 : 2;
+  if (matched.size !== expectedCount || auth.matchedEvidenceIds.length !== expectedCount ||
+      !verification || !approval || verification.evidenceId === approval.evidenceId ||
+      (hasProfileEvidence ? !auth.profileEvidenceId || !matched.has(auth.profileEvidenceId) ||
+        auth.profileEvidenceId === verification.evidenceId || auth.profileEvidenceId === approval.evidenceId
+        : auth.profileEvidenceId !== undefined) ||
       !verification.integrityValid || !verification.passed || !verification.cleanReplayVerified ||
       !approval.integrityValid || !approval.freshSessionVerified || approval.verdict !== "approve") return false;
   return verified.executed && verified.passed === true && verified.status === "passed" && verified.planVersion === plan &&
@@ -684,6 +739,10 @@ function matchesTask(value: unknown, taskId?: string): boolean {
   const bound = value["binding"];
   if (value["bindingIntegrity"] !== "valid") return bound === null && !config["valid"];
   if (!record(bound) || bound["taskId"] !== value["taskId"] || bound["executionMode"] !== value["executionMode"]) return false;
+  const fixture = bound["fixture"];
+  if (record(fixture) && fixture["kind"] === "project_profile_offline_drill" &&
+      (value["executionMode"] !== "offline_mock_fixture" ||
+        !shape({ offlineFixtureExecution: v => v === true })(bound["authorization"]))) return false;
   if (!isSupervised) {
     const auth = bound["authorization"];
     if (!record(auth) || auth["realDelivery"] !== false || auth["realExecution"] !== false) return false;
@@ -710,10 +769,11 @@ const deliveryRecord = fieldsOf<DeliveryRecordView>({
   remoteCheckAt: nullable(text), retryToken: nullable(text), failureCode: nullable(text), failureMessage: nullable(text),
   canRetrySameCommit: flag, createdAt: text, updatedAt: text, pushedAt: nullable(text),
 });
-const deliveryPreview = fieldsOf<DeliveryPreviewView>({
+const deliveryPreviewShape = fieldsOf<DeliveryPreviewView>({
   schemaVersion: v => v === "v05a.delivery-preview.1", taskId: id, taskStatus: text,
   executionMode: persistedMode, policyMode: deliveryPolicyMode, realDeliveryAuthorized: flag,
-  canDeliver: flag, sideEffectsPerformed: disabled, blockers: array(deliveryBlocker),
+  localProfileDrill: optional(v => v === true), hostAuthorization: optional(deliveryHostAuth),
+  credentialStatus: optional(deliveryCredentialStatus), canDeliver: flag, sideEffectsPerformed: disabled, blockers: array(deliveryBlocker),
   repository: shape({
     projectId: nullable(text), projectName: nullable(text), rootPath: nullable(text), remoteName: text,
     remoteUrlDisplay: nullable(text), remoteFingerprint: nullable(text), remoteKind: deliveryRemoteKind,
@@ -747,6 +807,21 @@ const deliveryPreview = fieldsOf<DeliveryPreviewView>({
   snapshotDigest: digest, activeDelivery: nullable(deliveryRecord),
   latestDelivery: nullable(deliveryRecord), history: array(deliveryRecord),
 });
+const deliveryPreview: Check = value => {
+  if (!deliveryPreviewShape(value)) return false;
+  const p = value as DeliveryPreviewView;
+  if (p.executionMode === "supervised_delivery") return p.localProfileDrill === undefined;
+  if (p.realDeliveryAuthorized) return false;
+  if (!p.localProfileDrill) return !p.canDeliver;
+  if (p.executionMode !== "offline_mock_fixture" || p.policyMode !== "local_bare_test_remote" ||
+      p.repository.remoteKind !== "local_bare" || !p.repository.remoteAllowedByPolicy ||
+      !digest(p.repository.remoteFingerprint)) return false;
+  return !p.canDeliver || (p.taskStatus === "ready_for_delivery" && !p.blockers.length &&
+    p.candidate.authorizationPassed && p.candidate.candidateTreeVerified &&
+    p.candidate.matchedEvidenceIds.length === 3 && new Set(p.candidate.matchedEvidenceIds).size === 3 &&
+    p.target.remoteBranchState === "absent" && p.target.branchValid && p.commit.messageValid);
+};
+
 const deliveryExecuteResponse = fieldsOf<DeliveryExecuteResponse>({
   idempotentReplay: flag, delivery: deliveryRecord, preview: deliveryPreview,
 });
@@ -771,8 +846,7 @@ function validTasks(parts: string[], url: URL, method: string, body: Record<stri
   if (section === "delivery") {
     if ((!ref && method === "GET") || (ref === "preview" && method === "POST")) {
       const d = body["delivery"];
-      return record(d) && d["taskId"] === taskId && deliveryPreview(d) &&
-        (d["executionMode"] === "supervised_delivery" || (d["realDeliveryAuthorized"] === false && d["canDeliver"] === false));
+      return record(d) && d["taskId"] === taskId && deliveryPreview(d);
     }
     if ((ref === "execute" || ref === "retry-push") && method === "POST") {
       return deliveryExecuteResponse(body) && record(body["delivery"]) && body["delivery"]["taskId"] === taskId;
@@ -913,11 +987,29 @@ const feishuServerPolicy = fieldsOf<FeishuServerPolicyView>({
   note: text,
 });
 
+const workbenchCapabilities = fieldsOf<Task.WorkbenchCapabilitiesView>({
+  schemaVersion: v => v === "v05d.workbench-capabilities.1",
+  supervisedDelivery: shape({
+    enabled: flag,
+    revoked: flag,
+    authorizedBy: nullable(text),
+    authorizedAt: nullable(text),
+    revocationReason: nullable(text),
+    allowedProjectIds: strings,
+    deliveryPolicyMode,
+    allowedRemoteFingerprintCount: count,
+    credential: deliveryCredentialStatus,
+  }),
+});
+
 export function validWorkbenchResponse(path: string, method: string, body: unknown): boolean {
   if (!record(body)) return false;
   const url = new URL(path, "http://localhost");
   const parts = url.pathname.split("/").map(decodeURIComponent);
   const [, , group, key, action, subAction] = parts;
+  if (group === "workbench" && key === "capabilities" && method === "GET") {
+    return workbenchCapabilities(body["capabilities"]);
+  }
   if (group === "tasks") return validTasks(parts, url, method, body);
   if (group === "session") return body["status"] === "ready" && body["loopbackOnly"] === true;
   if (method === "DELETE") return body["removed"] === true && (group !== "projects" || nullable(id)(body["currentProjectId"]));

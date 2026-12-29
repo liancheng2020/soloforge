@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { ApiRequestError, apiRequest } from "../workbenchApi";
 import type { ConfigurationBundle } from "../configurationTypes";
-import type { TaskListItem, TaskListPage, TaskView } from "../taskTypes";
+import type { TaskListItem, TaskListPage, TaskView, WorkbenchCapabilitiesView } from "../taskTypes";
 import { loadPendingSubmissions, removePendingSubmission } from "../taskSubmissions";
 import TaskCreatePanel from "./TaskCreatePanel.vue";
 import TaskDetailPanel from "./TaskDetailPanel.vue";
@@ -13,6 +13,7 @@ const props = defineProps<{
 }>();
 
 const bundle = ref<ConfigurationBundle | null>(null);
+const capabilities = ref<WorkbenchCapabilitiesView | null>(null);
 const tasks = ref<TaskListItem[]>([]);
 const selectedTask = ref<TaskView | null>(null);
 const cursors = ref<(string | null)[]>([null]);
@@ -212,11 +213,15 @@ function onTaskConflictChange(payload: { taskId: string; conflicted: boolean }):
     conflictedTaskIds.value = next;
   }
 }
+async function loadCapabilities(): Promise<void> {
+  const data = await apiRequest<{ capabilities: WorkbenchCapabilitiesView }>("/api/workbench/capabilities");
+  if (!disposed) capabilities.value = data.capabilities;
+}
 async function refreshAll(): Promise<void> {
   error.value = null;
   refreshing.value = true;
   try {
-    await Promise.all([loadTasks(true), loadConfiguration()]);
+    await Promise.all([loadTasks(true), loadConfiguration(), loadCapabilities().catch(() => undefined)]);
   } catch (e) {
     fail(e, "刷新任务失败。");
   } finally {
@@ -230,7 +235,8 @@ async function openCreate(): Promise<void> {
   notice.value = null;
   showCreate.value = true;
   try {
-    await loadConfiguration();
+    await Promise.all([loadConfiguration(), loadCapabilities().catch(() => { capabilities.value = null; }),
+      selectedTask.value?.executionMode === "supervised_delivery" ? loadTasks(true) : undefined]);
   } catch (e) {
     fail(e, "读取角色配置失败。");
   }
@@ -252,7 +258,13 @@ function onCreated(task: TaskView): void {
   lookupInput.value = task.taskId;
   showCreate.value = false;
   error.value = null;
-  notice.value = `离线 Mock 任务 ${task.taskId} 已创建并开始执行；可通过任务 ID 继续查看持久化状态。`;
+  const modeTitle =
+    task.executionMode === "supervised_delivery"
+      ? "受控交付任务"
+      : task.executionMode === "isolated_project_practice"
+        ? "隔离项目演练任务"
+        : "离线 Mock 任务";
+  notice.value = `${modeTitle} ${task.taskId} 已创建并开始执行；可通过任务 ID 继续查看持久化状态。`;
   replaceUrlTask(task.taskId);
   schedulePoll();
   void loadConfiguration().catch(() => { /* The task binding remains authoritative. */ });
@@ -286,7 +298,7 @@ async function submitLookup(): Promise<void> {
 onMounted(async () => {
   loading.value = true;
   try {
-    await Promise.all([loadTasks(), loadConfiguration()]);
+    await Promise.all([loadTasks(), loadConfiguration(), loadCapabilities().catch(() => undefined)]);
     if (disposed) return;
     const recovered = await recoverPendingSubmissions();
     if (disposed) return;
@@ -325,6 +337,13 @@ function historicalConclusionInvalid(task: TaskListItem): boolean {
   return detail?.taskId === task.taskId && (detail.status === "ready_for_delivery" || detail.status === "completed") &&
     !detail.result.fixtureDeliveryEligible && detail.result.diagnostic !== null;
 }
+function executionLabel(mode: TaskListItem["executionMode"]): string {
+  if (mode === "isolated_project_practice") return "隔离项目演练";
+  if (mode === "offline_mock_fixture") return "离线 Mock 演练";
+  if (mode === "supervised_delivery") return "受控交付";
+  return "执行模式未知";
+}
+
 function taskStatusLabel(task: TaskListItem): string {
   if (task.result.verification === "invalid") return "记录异常 · 只读";
   if (historicalConclusionInvalid(task)) return "当前结论无效";
@@ -348,15 +367,15 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
 <template>
   <section class="task-workbench" aria-labelledby="task-workbench-title">
     <div class="task-head">
-      <div><p class="eyebrow">离线任务</p><h2 id="task-workbench-title">Web 任务创建与追踪</h2><p>支持默认 <code>offline_mock_fixture</code> 固定样例演练与显式 <code>isolated_project_practice</code> 隔离项目演练；所有状态与产物通过现有 V02-C 编排器、SQLite 和证据目录持久化。</p></div>
-      <div class="head-actions"><button type="button" :disabled="refreshing" @click="refreshAll">{{ refreshing ? '刷新中…' : '刷新任务' }}</button><button type="button" class="primary" :disabled="projects.length === 0 || showCreate" @click="openCreate">＋ 新建离线任务</button></div>
+      <div><p class="eyebrow">任务管理</p><h2 id="task-workbench-title">Web 任务创建与追踪</h2><p>支持默认 <code>offline_mock_fixture</code> 固定样例演练与显式 <code>isolated_project_practice</code> 隔离项目演练。宿主可按项目开启受控交付。所有状态与产物通过现有 V02-C 编排器、SQLite 和证据目录持久化。</p></div>
+      <div class="head-actions"><button type="button" :disabled="refreshing" @click="refreshAll">{{ refreshing ? '刷新中…' : '刷新任务' }}</button><button type="button" class="primary" :disabled="projects.length === 0 || showCreate" @click="openCreate">{{ capabilities?.supervisedDelivery.enabled ? "＋ 新建任务" : "＋ 新建离线任务" }}</button></div>
     </div>
 
     <div v-if="error" class="inline-banner error" role="alert"><strong>操作未完成</strong><span>{{ error }}</span><button type="button" aria-label="关闭任务错误" @click="error = null">×</button></div>
     <div v-if="notice" class="inline-banner ok" role="status"><strong>任务已创建</strong><span>{{ notice }}</span><button type="button" aria-label="关闭任务提示" @click="notice = null">×</button></div>
 
     <section v-if="showCreate && bundle" class="create-wrap">
-      <TaskCreatePanel :key="createPanelKey" :projects="projects" :initial-project-id="currentProjectId" :bundle="bundle" @created="onCreated" @cancel="closeCreate" />
+      <TaskCreatePanel :key="createPanelKey" :projects="projects" :initial-project-id="currentProjectId" :bundle="bundle" :capabilities="capabilities" @created="onCreated" @cancel="closeCreate" />
     </section>
 
     <section v-if="loading" class="panel state">正在读取任务与配置快照…</section>
@@ -367,7 +386,7 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
         <span>本地服务运行时关闭页面不取消已受理任务，重开可继续追踪；服务重启会先核查租约、配置、预算与证据，刷新和只读查询不自动续跑。</span>
       </div>
 
-      <div v-if="tasks.length === 0 && !selectedTask && !showCreate" class="panel empty task-empty"><div class="empty-icon">▷</div><h3>尚未创建离线任务</h3><p>选择已登记项目、填写任务意图、确认四角色配置和预算后，可以启动一条真正经过 V02-C 编排器的离线 Mock 演练。</p><button type="button" class="primary" :disabled="projects.length === 0" @click="openCreate">新建第一个离线任务</button></div>
+      <div v-if="tasks.length === 0 && !selectedTask && !showCreate" class="panel empty task-empty"><div class="empty-icon">▷</div><h3>尚未创建任务</h3><p>选择已登记项目、填写任务意图、确认四角色配置和预算后，可以启动一条真正经过 V02-C 编排器的离线 Mock 演练。</p><button type="button" class="primary" :disabled="projects.length === 0" @click="openCreate">新建第一个离线任务</button></div>
 
       <div v-else-if="tasks.length > 0 || selectedTask" class="task-layout">
         <aside class="task-list" aria-label="任务列表">
@@ -382,7 +401,7 @@ function dateText(iso: string): string { return new Date(iso).toLocaleString("zh
             <code>{{ task.taskId }}</code>
             <span v-if="task.result.verification === 'invalid'" class="task-item-meta">{{ task.result.diagnostic?.message }}</span>
             <template v-else>
-              <span class="task-item-meta">{{ task.projectName }} · {{ task.executionMode === 'isolated_project_practice' ? '隔离项目演练' : '固定样例' }}</span>
+              <span class="task-item-meta">{{ task.projectName }} · {{ executionLabel(task.executionMode) }}</span>
               <span class="task-item-meta">{{ nodeText(task) }} · {{ task.progress.completedNodes }}/{{ task.progress.totalNodes }}</span>
             </template>
             <small v-if="task.updatedAt">{{ dateText(task.updatedAt) }}</small>

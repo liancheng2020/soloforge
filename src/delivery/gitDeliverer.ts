@@ -17,8 +17,13 @@ import type {
 } from "../../shared/contracts/delivery.js";
 import type { TaskReviewBundle as WorkbenchTaskReviewBundle } from "../workbenchReviewService.js";
 import { resolveTaskPathPolicy } from "../pathPolicy.js";
+import {
+  parseProjectProfileBinding,
+  validateProfileVerificationEvidenceContent,
+} from "../projectProfileVerifier.js";
 import { resolveEvidencePath } from "../redaction.js";
 import type { SqliteStateStore } from "../stateStore.js";
+import type { CandidateRecord, TaskRecord } from "../stateTypes.js";
 import { V02COrchestrator } from "../v02cOrchestrator.js";
 import {
   assertDeliveryLeaseHeld,
@@ -59,6 +64,15 @@ import {
   type InspectedRepository,
 } from "./gitPrimitives.js";
 import {
+  evaluateSupervisedHostAuthorization,
+  hasMatchingFakeCliScope,
+  supervisedGrantVersion,
+  supervisedTaskPolicyError,
+  requiresSupervisedGrant,
+  validateDeliveryCredentialRef,
+  type SupervisedHostAuthEvaluation,
+} from "./deliveryAuth.js";
+import {
   GitDeliveryError,
   toDeliveryRecordView,
   type DeliveryExecutionLease,
@@ -70,6 +84,7 @@ export interface ProjectLookupRecord {
   readonly id: string;
   readonly name: string;
   readonly rootPath: string;
+  readonly configVersion?: number;
 }
 
 export interface GitDelivererDeps {
@@ -94,7 +109,12 @@ interface EvaluatedDeliveryContext {
   readonly forbiddenPaths: readonly string[];
   readonly protectedPaths: readonly string[];
   readonly isOfflineDrill: boolean;
+  readonly isFakeCliSupervised: boolean;
   readonly bindingAllowsRealDelivery: boolean;
+  readonly hostAuth: SupervisedHostAuthEvaluation | null;
+  readonly grant: string | null;
+  readonly contentDigest: string;
+  readonly localDrillAuthorized: boolean;
   readonly approvalKey: string | null;
 }
 
@@ -188,6 +208,31 @@ export class GitDeliverer {
     string,
     { readonly promise: Promise<DeliveryExecuteResponse>; readonly requestDigest: string }
   >();
+
+  private readonly sessionId = randomUUID();
+
+  // The durable content digest must survive restart for reconciliation. Only
+  // the human approval and retry token are scoped to a live grant.
+  private grantKey(task: TaskRecord, projectId: string | null): string | null {
+    if (!requiresSupervisedGrant(task.configSnapshot)) return null;
+    const host = this.policy.hostAuthorization;
+    return sha256Hex(JSON.stringify([this.sessionId,
+      host && projectId ? supervisedGrantVersion(host, projectId) : null,
+      this.policy.mode, this.policy.allowedBareRemoteRoot, this.policy.allowedRemoteFingerprints,
+      this.policy.credential]));
+  }
+
+  private assertGrant(record: GitDeliveryRecord, grant: string | null): void {
+    const task = this.stateStore.getTask(record.taskId);
+    if (!task) throw new GitDeliveryError(404, "task_not_found", "任务不存在。");
+    if (grant === null && !requiresSupervisedGrant(task.configSnapshot)) return;
+    const auth = this.evaluateHostAuthForTask(task, record.projectId);
+    if (!auth?.authorized || grant !== this.grantKey(task, record.projectId) ||
+        task.currentRequirementVersion !== record.requirementVersion || task.baselineRef !== record.baselineSha) {
+      throw new GitDeliveryError(403, "supervised_delivery_authorization_revoked",
+        auth?.reason ?? "项目或宿主授权已变化，请重新核对并确认交付。");
+    }
+  }
 
   constructor(deps: GitDelivererDeps) {
     this.stateStore = deps.stateStore;
@@ -374,18 +419,43 @@ export class GitDeliverer {
     });
     const preview = evaluated.preview;
 
-    if (evaluated.isOfflineDrill) {
+    if (evaluated.isOfflineDrill && !evaluated.localDrillAuthorized) {
       throw new GitDeliveryError(
         403,
         "offline_drill_delivery_forbidden",
         "离线演练模式（offline_mock_fixture / isolated_project_practice）严禁获得真实 Git 交付权限。",
       );
     }
-    if (!evaluated.bindingAllowsRealDelivery) {
+    if (evaluated.hostAuth !== null && !evaluated.hostAuth.authorized && !evaluated.localDrillAuthorized) {
+      throw new GitDeliveryError(
+        403,
+        evaluated.hostAuth.code ?? "supervised_delivery_authorization_revoked",
+        evaluated.hostAuth.reason ?? "可信宿主未授权或已撤销受控真实交付权限，禁止提交或推送。",
+      );
+    }
+    if (!evaluated.bindingAllowsRealDelivery && !evaluated.localDrillAuthorized) {
       throw new GitDeliveryError(
         403,
         "delivery_not_authorized",
         "当前任务未获得真实交付授权，禁止提交或推送。",
+      );
+    }
+    const fakeCliPolicy = this.evaluateFakeCliRemotePolicy(evaluated.isFakeCliSupervised, evaluated.remote);
+    if (!fakeCliPolicy.allowed) {
+      throw new GitDeliveryError(403, fakeCliPolicy.code, fakeCliPolicy.reason);
+    }
+    if (evaluated.remote?.plaintextCredentialDetected) {
+      throw new GitDeliveryError(
+        403,
+        "delivery_plaintext_credential_forbidden",
+        evaluated.remote.diagnostic ?? "远端 URL 包含明文凭据，严禁执行提交或推送。",
+      );
+    }
+    if (evaluated.remote?.credentialProtocolMismatch) {
+      throw new GitDeliveryError(
+        403,
+        "delivery_credential_protocol_mismatch",
+        evaluated.remote.diagnostic ?? "交付凭据模式与远端协议不匹配，严禁执行提交或推送。",
       );
     }
     const existingActive = getActiveGitDelivery(this.stateStore, taskId);
@@ -402,7 +472,7 @@ export class GitDeliverer {
     if (preview.blockers.some((blocker) => blocker.code === "delivery_record_corrupted")) {
       throw new GitDeliveryError(409, "delivery_record_corrupted", "交付记录完整性异常，请人工核查。");
     }
-    if (!preview.realDeliveryAuthorized) {
+    if (!preview.realDeliveryAuthorized && !evaluated.localDrillAuthorized) {
       const failCode = preview.candidate.authorizationFailureCode;
       if (failCode === "candidate_digest_mismatch" || failCode === "evidence_digest_mismatch") {
         throw new GitDeliveryError(
@@ -549,7 +619,7 @@ export class GitDeliverer {
       targetRef: preview.target.targetRef,
       commitMessage: preview.commit.commitMessage,
       commitMessageSha256: preview.commit.commitMessageSha256,
-      snapshotDigest: preview.snapshotDigest,
+      snapshotDigest: evaluated.contentDigest,
       idempotencyKeyHash,
       requestDigest,
       approvalKey: evaluated.approvalKey,
@@ -599,6 +669,7 @@ export class GitDeliverer {
       let verifiedRepoRealPath = evaluated.repo!.repoRealPath;
       try {
         const verified = await this.verifyMidDeliveryInvariants(intentRecord);
+        this.assertGrant(intentRecord, evaluated.grant);
         verifiedRepoRealPath = verified.repoRealPath;
       } catch (error: unknown) {
         const err =
@@ -679,12 +750,90 @@ export class GitDeliverer {
       try {
         await this.policy.testHooks?.afterCommitPersisted?.(committedRecord);
         return await this.executePushPhase(committedRecord, tempDir, {
+          grant: evaluated.grant,
           lease,
         });
       } finally {
         await rm(tempDir, { recursive: true, force: true });
       }
     });
+  }
+
+  private evaluateHostAuthForTask(
+    task: TaskRecord,
+    projectId: string | null,
+  ): SupervisedHostAuthEvaluation | null {
+    const requiresHostAuth = requiresSupervisedGrant(task.configSnapshot);
+    if (!requiresHostAuth && this.policy.hostAuthorization === undefined) {
+      return null;
+    }
+    const scopeMatches = hasMatchingFakeCliScope(task.configSnapshot, this.policy);
+    const policyError = supervisedTaskPolicyError(this.policy.hostAuthorization, projectId, task.configSnapshot,
+      projectId ? this.getProject(projectId)?.configVersion : undefined);
+    if (requiresHostAuth && (policyError || this.policy.hostAuthorization === undefined || !scopeMatches)) {
+      const reason = policyError ?? (scopeMatches ? "服务重启后可信宿主未授予受控真实交付授权，原授权已失效，禁止继续交付。"
+        : "受限临时裸库范围未配置或发生变化，禁止继续交付。");
+      return {
+        authorized: false,
+        enabled: false,
+        revoked: true,
+        code: "supervised_delivery_authorization_revoked",
+        reason,
+        authorizedBy: null,
+        authorizedAt: null,
+        allowedProjectIds: [],
+        view: { authorized: false, revoked: true, authorizedBy: null, reason },
+      };
+    }
+    return evaluateSupervisedHostAuthorization(this.policy.hostAuthorization, projectId);
+  }
+
+  private permitsLocalDrill(task: TaskRecord, projectId: string, remote: InspectedRemote): boolean {
+    if (this.policy.mode !== "local_bare_test_remote" || remote.remoteKind !== "local_bare" ||
+        !remote.remoteAllowedByPolicy || !remote.remoteFingerprint ||
+        this.policy.localProfileDrills?.get(task.taskId) !== remote.remoteFingerprint) return false;
+    const profile = parseProjectProfileBinding(task.configSnapshot);
+    return profile !== null && profile.projectId === projectId && profile.baselineSha === task.baselineRef &&
+      task.configSnapshot["fixtureKind"] === "project_profile_offline_drill" &&
+      task.configSnapshot["sourceMode"] === "mock" && task.configSnapshot["simulated"] === true;
+  }
+
+  private isFakeCliTask(task: TaskRecord): boolean {
+    return task.configSnapshot["sourceMode"] === "fake_cli";
+  }
+
+  private evaluateFakeCliRemotePolicy(
+    isFakeCli: boolean,
+    remote: InspectedRemote | null,
+  ): { readonly allowed: true } | { readonly allowed: false; readonly code: string; readonly reason: string } {
+    if (!isFakeCli) return { allowed: true };
+    if (remote?.remoteKind === "network") {
+      return {
+        allowed: false,
+        code: "fake_cli_network_delivery_forbidden",
+        reason: "使用离线替身/fake_cli 执行的受控任务严禁推送到网络远端，仅允许推送到 local_bare_test_remote 受限临时裸仓库。",
+      };
+    }
+    const mode = this.getPolicyMode();
+    const rawRoot =
+      typeof this.policy.allowedBareRemoteRoot === "string" ? this.policy.allowedBareRemoteRoot.trim() : "";
+    if (mode !== "local_bare_test_remote" || rawRoot.length === 0) {
+      return {
+        allowed: false,
+        code: "fake_cli_local_bare_policy_required",
+        reason: "使用离线替身/fake_cli 执行的受控任务仅允许在 local_bare_test_remote 策略且明确配置受限临时裸库根目录（allowedBareRemoteRoot）下交付。",
+      };
+    }
+    if (remote !== null && (remote.remoteKind !== "local_bare" || !remote.remoteAllowedByPolicy)) {
+      return {
+        allowed: false,
+        code: "fake_cli_local_bare_policy_required",
+        reason:
+          remote.diagnostic ??
+          "使用离线替身/fake_cli 执行的受控任务仅允许推送到受限临时根目录内的本地裸仓库。",
+      };
+    }
+    return { allowed: true };
   }
 
   private async verifyMidDeliveryInvariants(
@@ -702,6 +851,17 @@ export class GitDeliverer {
     const task = this.stateStore.getTask(record.taskId);
     if (task === null) {
       throw new GitDeliveryError(404, "task_not_found", `未找到任务：${record.taskId}`);
+    }
+    if (task.configSnapshot["fixtureKind"] !== "project_profile_offline_drill") {
+      const hostAuth = this.evaluateHostAuthForTask(task, record.projectId);
+      if (hostAuth !== null && !hostAuth.authorized) {
+        throw new GitDeliveryError(
+          403,
+          hostAuth.code ?? "supervised_delivery_authorization_revoked",
+          hostAuth.reason ?? "交付过程中可信宿主已撤销受控交付授权，已立即中止推送。",
+          { deliveryId: record.deliveryId },
+        );
+      }
     }
     if (task.currentRequirementVersion !== record.requirementVersion) {
       changedFields.push("requirement_version");
@@ -731,6 +891,30 @@ export class GitDeliverer {
       }
       const remote = await inspectGitRemote(repo.repoRealPath, record.remoteName, this.policy);
       liveRemoteFingerprint = remote.remoteFingerprint;
+      if (task.configSnapshot["fixtureKind"] === "project_profile_offline_drill" &&
+          !this.permitsLocalDrill(task, record.projectId, remote)) {
+        changedFields.push("local_drill_policy");
+      }
+      const fakeCliPolicy = this.evaluateFakeCliRemotePolicy(this.isFakeCliTask(task), remote);
+      if (!fakeCliPolicy.allowed) {
+        throw new GitDeliveryError(403, fakeCliPolicy.code, fakeCliPolicy.reason, { deliveryId: record.deliveryId });
+      }
+      if (remote.plaintextCredentialDetected) {
+        throw new GitDeliveryError(
+          403,
+          "delivery_plaintext_credential_forbidden",
+          remote.diagnostic ?? "远端 URL 包含明文凭据，已立即中止推送。",
+          { deliveryId: record.deliveryId },
+        );
+      }
+      if (remote.credentialProtocolMismatch) {
+        throw new GitDeliveryError(
+          403,
+          "delivery_credential_protocol_mismatch",
+          remote.diagnostic ?? "交付凭据模式与远端协议不匹配，已立即中止推送。",
+          { deliveryId: record.deliveryId },
+        );
+      }
       if (
         remote.rawTarget === null ||
         !remote.remoteAllowedByPolicy ||
@@ -810,6 +994,16 @@ export class GitDeliverer {
           changedFields.push("candidate_diff");
         }
       }
+
+      const profileTreeCheck = await this.verifyProjectProfileEvidenceForCandidate({
+        task,
+        candidate,
+        expectedBaselineSha: record.baselineSha,
+        expectedCandidateTreeSha: record.candidateTreeSha,
+      });
+      if (!profileTreeCheck.ok) {
+        changedFields.push("profile_verification_evidence");
+      }
     }
 
     if (
@@ -878,6 +1072,7 @@ export class GitDeliverer {
     tempRepoDir: string,
     options: {
       readonly retryToken?: string;
+      readonly grant: string | null;
       readonly lease: DeliveryExecutionLease;
     },
   ): Promise<DeliveryExecuteResponse> {
@@ -897,7 +1092,10 @@ export class GitDeliverer {
 
     // ls-remote and its hooks may outlive the lease or the approved snapshot.
     // Revalidate after the remote read, then fence synchronously at process launch.
-    const assertCanPush = () => assertDeliveryLeaseHeld(this.stateStore, lease, pushingRecord);
+    const assertCanPush = () => {
+      this.assertGrant(pushingRecord, options.grant);
+      assertDeliveryLeaseHeld(this.stateStore, lease, pushingRecord);
+    };
     let dispatchStarted = false;
     let pushResult: Awaited<ReturnType<typeof pushCommitConditionalCreate>>;
     try {
@@ -918,6 +1116,8 @@ export class GitDeliverer {
           assertCanPush();
           dispatchStarted = true;
         },
+        ...(this.policy.credential !== undefined ? { credential: this.policy.credential } : {}),
+        ...(this.policy.env !== undefined ? { credentialEnv: this.policy.env } : {}),
         ...(this.policy.readTimeoutMs !== undefined ? { readTimeoutMs: this.policy.readTimeoutMs } : {}),
         ...(this.policy.pushTimeoutMs !== undefined ? { pushTimeoutMs: this.policy.pushTimeoutMs } : {}),
         ...(this.policy.testHooks !== undefined ? { testHooks: this.policy.testHooks } : {}),
@@ -1125,6 +1325,8 @@ export class GitDeliverer {
       };
     }
 
+    const grant = this.grantKey(task, active.projectId);
+    this.assertGrant(active, grant);
     const project = this.getProject(active.projectId);
     if (project === null || !existsSync(project.rootPath)) {
       const updated = markDeliveryNeedsInspection(
@@ -1143,6 +1345,39 @@ export class GitDeliverer {
       };
     }
     const remote = await inspectGitRemote(project.rootPath, active.remoteName, this.policy);
+    const fakeCliPolicy = this.evaluateFakeCliRemotePolicy(this.isFakeCliTask(task), remote);
+    if (!fakeCliPolicy.allowed) {
+      markDeliveryNeedsInspection(
+        this.stateStore,
+        active.deliveryId,
+        fakeCliPolicy.code,
+        fakeCliPolicy.reason,
+        { remoteHeadSha: null, remoteCheckAt: null, retryToken: null, eventType: "delivery_reconciled", expectedLeaseEpoch: reconcileEpoch },
+      );
+      throw new GitDeliveryError(403, fakeCliPolicy.code, fakeCliPolicy.reason, { deliveryId: active.deliveryId });
+    }
+    if (remote.plaintextCredentialDetected) {
+      const reason = remote.diagnostic ?? "远端 URL 包含明文凭据，禁止核查或访问该远端。";
+      markDeliveryNeedsInspection(
+        this.stateStore,
+        active.deliveryId,
+        "delivery_plaintext_credential_forbidden",
+        reason,
+        { remoteHeadSha: null, remoteCheckAt: null, retryToken: null, eventType: "delivery_reconciled", expectedLeaseEpoch: reconcileEpoch },
+      );
+      throw new GitDeliveryError(403, "delivery_plaintext_credential_forbidden", reason, { deliveryId: active.deliveryId });
+    }
+    if (remote.credentialProtocolMismatch) {
+      const reason = remote.diagnostic ?? "交付凭据模式与远端协议不匹配，禁止核查或访问该远端。";
+      markDeliveryNeedsInspection(
+        this.stateStore,
+        active.deliveryId,
+        "delivery_credential_protocol_mismatch",
+        reason,
+        { remoteHeadSha: null, remoteCheckAt: null, retryToken: null, eventType: "delivery_reconciled", expectedLeaseEpoch: reconcileEpoch },
+      );
+      throw new GitDeliveryError(403, "delivery_credential_protocol_mismatch", reason, { deliveryId: active.deliveryId });
+    }
     if (remote.rawTarget === null || !remote.remoteAllowedByPolicy || remote.remoteFingerprint !== active.remoteFingerprint) {
       const reason =
         remote.remoteFingerprint !== active.remoteFingerprint
@@ -1171,7 +1406,9 @@ export class GitDeliverer {
     const ls = await lsRemoteBranchHead(remote.rawTarget, active.targetRef, {
       expectedFingerprint: active.remoteFingerprint,
       timeoutMs: this.policy.readTimeoutMs ?? 15_000,
-      allowFileProtocol: true,
+      allowFileProtocol: remote.remoteKind === "local_bare",
+      ...(this.policy.credential !== undefined ? { credential: this.policy.credential } : {}),
+      ...(this.policy.env !== undefined ? { credentialEnv: this.policy.env } : {}),
     });
     const now = new Date().toISOString();
     if (!ls.reachable) {
@@ -1246,7 +1483,8 @@ export class GitDeliverer {
       const fingerprint = await this.bundleFingerprint(active);
       const tempDir = await this.restoreApprovedCommit(active, project.rootPath);
       await rm(tempDir, { recursive: true, force: true });
-      retryToken = `rtok-${randomUUID()}.${fingerprint}`;
+      this.assertGrant(active, grant);
+      retryToken = "rtok-" + randomUUID() + "." + (grant ? grant + "." : "") + fingerprint;
       await this.checkRetryBundle(active, retryToken);
     } catch (error: unknown) {
       if (!(error instanceof GitDeliveryError)) throw error;
@@ -1319,6 +1557,12 @@ export class GitDeliverer {
   }
 
   private async checkRetryBundle(record: GitDeliveryRecord, token: string): Promise<void> {
+    const task = this.stateStore.getTask(record.taskId);
+    if (!task) throw new GitDeliveryError(404, "task_not_found", "任务不存在。");
+    const grant = this.grantKey(task, record.projectId);
+    if (grant && token.split(".")[1] !== grant) {
+      throw new GitDeliveryError(409, "delivery_retry_token_mismatch", "重推令牌所属授权已失效，请重新核查远端。");
+    }
     const fingerprint = await this.bundleFingerprint(record);
     if (!token.endsWith("." + fingerprint)) {
       throw new GitDeliveryError(409, "delivery_bundle_invalid", "提交包已变化或旧令牌未绑定提交包，请重新核查。", {
@@ -1396,6 +1640,29 @@ export class GitDeliverer {
 
     if (this.inFlightTasks.has(taskId)) {
       throw new GitDeliveryError(409, "delivery_in_progress", "该任务已有正在执行的交付操作，请勿并发重推。");
+    }
+
+    const taskForRetry = this.stateStore.getTask(taskId);
+    let grant: string | null = null;
+    if (taskForRetry !== null && taskForRetry.configSnapshot["fixtureKind"] !== "project_profile_offline_drill") {
+      const retryActive = getActiveGitDelivery(this.stateStore, taskId);
+      const retryHostAuth = this.evaluateHostAuthForTask(taskForRetry, retryActive?.projectId ?? null);
+      if (retryHostAuth !== null && !retryHostAuth.authorized) {
+        throw new GitDeliveryError(
+          403,
+          retryHostAuth.code ?? "supervised_delivery_authorization_revoked",
+          retryHostAuth.reason ?? "可信宿主已撤销受控真实交付授权，禁止重推。",
+        );
+      }
+      grant = this.grantKey(taskForRetry, retryActive?.projectId ?? null);
+      if (grant && retryActive?.retryToken === request.expectedRetryToken &&
+          request.expectedRetryToken.split(".")[1] !== grant) {
+        throw new GitDeliveryError(409, "delivery_retry_token_mismatch", "旧授权的令牌已失效，请重新核查远端。");
+      }
+      const fakeCliModeCheck = this.evaluateFakeCliRemotePolicy(this.isFakeCliTask(taskForRetry), null);
+      if (!fakeCliModeCheck.allowed) {
+        throw new GitDeliveryError(403, fakeCliModeCheck.code, fakeCliModeCheck.reason);
+      }
     }
 
     const claim = claimDeliveryForRetryPushAtomically(this.stateStore, {
@@ -1547,6 +1814,7 @@ export class GitDeliverer {
       try {
         return await this.executePushPhase(claimedRecord, tempDir, {
           retryToken: request.expectedRetryToken,
+          grant,
           lease,
         });
       } finally {
@@ -1567,6 +1835,102 @@ export class GitDeliverer {
         this.inFlightRetryKeyPromises.delete(inFlightRetryKey);
       }
     }
+  }
+
+  private async verifyProjectProfileEvidenceForCandidate(params: {
+    readonly task: TaskRecord;
+    readonly candidate: CandidateRecord;
+    readonly expectedBaselineSha: string;
+    readonly expectedCandidateTreeSha: string;
+  }): Promise<{ readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string }> {
+    const profileBinding = parseProjectProfileBinding(params.task.configSnapshot);
+    if (profileBinding === null) {
+      return params.task.configSnapshot["projectProfile"] === undefined
+        ? { ok: true }
+        : { ok: false, code: "delivery_profile_evidence_invalid", message: "任务冻结项目档案无效。" };
+    }
+    if (profileBinding.baselineSha !== params.expectedBaselineSha) {
+      return {
+        ok: false,
+        code: "delivery_profile_evidence_invalid",
+        message: `项目画像冻结基线 (${profileBinding.baselineSha}) 与仓库基线 (${params.expectedBaselineSha}) 不一致，禁止交付。`,
+      };
+    }
+    const profileEv = this.stateStore
+      .listEvidences(params.task.taskId)
+      .filter(
+        (ev) =>
+          ev.valid &&
+          ev.evidenceType === "profile_verification_evidence" &&
+          ev.candidateId === params.candidate.candidateId &&
+          ev.candidateDigest === params.candidate.candidateDigest &&
+          ev.requirementVersion === params.task.currentRequirementVersion,
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.evidenceId.localeCompare(b.evidenceId))
+      .at(-1);
+    if (profileEv === undefined) {
+      return {
+        ok: false,
+        code: "delivery_profile_evidence_missing",
+        message: "缺少当前候选的项目画像验证证据（profile_verification_evidence），禁止交付。",
+      };
+    }
+    let rawText: string;
+    try {
+      const absPath = resolveEvidencePath(params.task.evidenceDir, profileEv.filePath);
+      const bytes = await readFile(absPath);
+      if (sha256Buffer(bytes) !== profileEv.contentSha256) {
+        return {
+          ok: false,
+          code: "delivery_profile_evidence_invalid",
+          message: "项目画像验证证据文件摘要与登记记录不一致，禁止交付。",
+        };
+      }
+      rawText = bytes.toString("utf8");
+    } catch {
+      return {
+        ok: false,
+        code: "delivery_profile_evidence_missing",
+        message: "项目画像验证证据文件缺失或不可读，禁止交付。",
+      };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      return {
+        ok: false,
+        code: "delivery_profile_evidence_invalid",
+        message: "项目画像验证证据 JSON 已损坏，禁止交付。",
+      };
+    }
+    const checkedWithoutTree = validateProfileVerificationEvidenceContent(parsed, {
+      commands: profileBinding.commands,
+      taskId: params.task.taskId,
+      projectId: profileBinding.projectId,
+      baselineSha: params.expectedBaselineSha,
+      requirementVersion: params.task.currentRequirementVersion,
+      candidateId: params.candidate.candidateId,
+      candidateDigest: params.candidate.candidateDigest,
+      diffSha256: params.candidate.diffSha256,
+      snapshotSha256: params.candidate.snapshotSha256,
+      expectedPassed: true,
+    });
+    if (!checkedWithoutTree.ok) {
+      return {
+        ok: false,
+        code: "delivery_profile_evidence_invalid",
+        message: `项目画像验证证据校验失败：${checkedWithoutTree.reason}`,
+      };
+    }
+    if (checkedWithoutTree.evidence.verifiedCandidateTreeSha !== params.expectedCandidateTreeSha) {
+      return {
+        ok: false,
+        code: "delivery_candidate_tree_mismatch",
+        message: `项目画像验证证据记录的 verifiedCandidateTreeSha (${String(checkedWithoutTree.evidence.verifiedCandidateTreeSha)}) 与待交付候选树 (${params.expectedCandidateTreeSha}) 不一致，禁止交付。`,
+      };
+    }
+    return { ok: true };
   }
 
   private async evaluateContext(
@@ -1597,6 +1961,8 @@ export class GitDeliverer {
 
     const sourceMode = task.configSnapshot["sourceMode"];
     const configSimulated = task.configSnapshot["simulated"];
+    const isRealCliSupervised = sourceMode === "real_cli" && configSimulated === false;
+    const isFakeCliSupervised = sourceMode === "fake_cli" && configSimulated === true;
     const bindingAllowsRealDelivery =
       !isOfflineDrill &&
       review.task.bindingIntegrity === "valid" &&
@@ -1604,20 +1970,7 @@ export class GitDeliverer {
       binding.authorization.realDelivery === true &&
       binding.authorization.realExecution === true &&
       binding.authorization.offlineFixtureExecution === false &&
-      sourceMode === "real_cli" &&
-      configSimulated === false;
-
-    if (isOfflineDrill) {
-      addBlocker(
-        "offline_drill_delivery_forbidden",
-        "离线演练任务（offline_mock_fixture / isolated_project_practice）严禁执行真实 Git 提交与推送。",
-      );
-    } else if (!bindingAllowsRealDelivery) {
-      addBlocker(
-        "delivery_not_authorized",
-        "任务绑定未授权真实交付（需有效非离线绑定且 sourceMode=real_cli），禁止交付。",
-      );
-    }
+      (isRealCliSupervised || isFakeCliSupervised);
 
     const defaultBranch = buildDefaultDeliveryBranch(task.taskId, review.task.title);
     const requestedBranch = request?.targetBranch ?? activeRecord?.targetBranch ?? pushedRecord?.targetBranch ?? defaultBranch;
@@ -1638,6 +1991,9 @@ export class GitDeliverer {
     const repoRoot = liveProject?.rootPath ?? binding?.project.rootPath ?? null;
     const projectName = liveProject?.name ?? binding?.project.name ?? null;
     const remoteName = (request?.remoteName ?? activeRecord?.remoteName ?? pushedRecord?.remoteName ?? this.policy.defaultRemoteName ?? "origin").trim() || "origin";
+    const hostAuth = !isOfflineDrill ? this.evaluateHostAuthForTask(task, projectId) : null;
+    const hostAuthAllowsDelivery = hostAuth === null ? true : hostAuth.authorized;
+    const grant = this.grantKey(task, projectId);
 
     let repo: InspectedRepository | null = null;
     let remote: InspectedRemote | null = null;
@@ -1659,11 +2015,54 @@ export class GitDeliverer {
         );
       }
       remote = await inspectGitRemote(repo.repoRealPath, remoteName, this.policy);
-      if (remote.remoteKind === "none") {
+      if (remote.plaintextCredentialDetected) {
+        addBlocker(
+          "delivery_plaintext_credential_forbidden",
+          remote.diagnostic ?? "远端 URL 包含明文凭据，严禁执行提交或推送。",
+        );
+      } else if (remote.credentialProtocolMismatch) {
+        addBlocker(
+          "delivery_credential_protocol_mismatch",
+          remote.diagnostic ?? "交付凭据模式与远端协议不匹配，严禁访问或推送。",
+        );
+      } else if (remote.remoteKind === "none") {
         addBlocker("delivery_remote_missing", remote.diagnostic ?? `仓库未配置远端 ${remoteName}。`);
       } else if (!remote.remoteAllowedByPolicy) {
         addBlocker("delivery_policy_blocked", remote.diagnostic ?? "当前交付策略禁止向该远端执行推送。");
       }
+    }
+    const fakeCliPolicy = this.evaluateFakeCliRemotePolicy(isFakeCliSupervised || sourceMode === "fake_cli", remote);
+    if (!fakeCliPolicy.allowed) {
+      addBlocker(fakeCliPolicy.code, fakeCliPolicy.reason);
+    }
+    const sourceAllowsRemoteKind = fakeCliPolicy.allowed;
+
+    // Real delivery remains forbidden. Only the host may pin a profile task to a temporary bare target.
+    const localDrillAuthorized = isOfflineDrill && review.task.bindingIntegrity === "valid" &&
+      review.task.configuration.valid &&
+      binding?.fixture.kind === "project_profile_offline_drill" &&
+      binding.authorization.offlineFixtureExecution && !binding.authorization.realExecution &&
+      !binding.authorization.realDelivery && liveProject !== null && remote !== null &&
+      liveProject.rootPath === binding.project.rootPath &&
+      this.permitsLocalDrill(task, binding.project.id, remote);
+    if (localDrillAuthorized && task.status === "ready_for_delivery" && !review.deliverySummary.fixtureDeliveryEligible) {
+      addBlocker("delivery_drill_review_invalid", "离线验收或审阅证据不完整，禁止交付至临时裸库。");
+    }
+    if (isOfflineDrill && !localDrillAuthorized) {
+      addBlocker(
+        "offline_drill_delivery_forbidden",
+        "离线演练任务（offline_mock_fixture / isolated_project_practice）严禁执行真实 Git 提交与推送。",
+      );
+    } else if (hostAuth !== null && !hostAuth.authorized && !localDrillAuthorized) {
+      addBlocker(
+        hostAuth.code ?? "supervised_delivery_authorization_revoked",
+        hostAuth.reason ?? "可信宿主未授权或已撤销受控真实交付权限，禁止交付。",
+      );
+    } else if (!bindingAllowsRealDelivery && !localDrillAuthorized) {
+      addBlocker(
+        "delivery_not_authorized",
+        "任务绑定未授权真实交付（需有效非离线受控绑定），禁止交付。",
+      );
     }
 
     // Check remote branch state ONLY for local bare repos or policy-allowed remotes (never hit network when disallowed).
@@ -1671,11 +2070,21 @@ export class GitDeliverer {
     let remoteBranchSha: string | null = null;
     let remoteBranchDiagnostic: string | null = null;
     if (remote !== null && remote.rawTarget !== null && branchValidation.valid) {
-      if (remote.remoteKind === "local_bare" || remote.remoteAllowedByPolicy) {
+      if (
+        (remote.remoteKind === "local_bare" && sourceAllowsRemoteKind && !remote.credentialProtocolMismatch) ||
+        (!isOfflineDrill &&
+          hostAuthAllowsDelivery &&
+          sourceAllowsRemoteKind &&
+          remote.remoteAllowedByPolicy &&
+          !remote.plaintextCredentialDetected &&
+          !remote.credentialProtocolMismatch)
+      ) {
         const ls = await lsRemoteBranchHead(remote.rawTarget, branchValidation.targetRef, {
           ...(remote.remoteFingerprint ? { expectedFingerprint: remote.remoteFingerprint } : {}),
           timeoutMs: this.policy.readTimeoutMs ?? 15_000,
-          allowFileProtocol: true,
+          allowFileProtocol: remote.remoteKind === "local_bare",
+          ...(this.policy.credential !== undefined ? { credential: this.policy.credential } : {}),
+          ...(this.policy.env !== undefined ? { credentialEnv: this.policy.env } : {}),
         });
         if (!ls.reachable) {
           remoteBranchState = "unknown";
@@ -1776,9 +2185,10 @@ export class GitDeliverer {
       }
       if (!view.canRetrySameCommit) return view;
       const sameTarget = remote?.remoteAllowedByPolicy === true &&
+        !remote.plaintextCredentialDetected &&
         remote.remoteFingerprint === record.remoteFingerprint && remoteName === record.remoteName &&
         branchValidation.targetRef === record.targetRef;
-      if (sameTarget && bindingAllowsRealDelivery && remoteBranchState === "absent" &&
+      if (sameTarget && ((bindingAllowsRealDelivery && hostAuthAllowsDelivery && sourceAllowsRemoteKind) || localDrillAuthorized) && remoteBranchState === "absent" &&
           repo?.currentHeadSha === record.baselineSha && task.status === "needs_inspection" && view.retryToken) {
         try {
           await this.checkRetryBundle(record, view.retryToken);
@@ -1868,12 +2278,44 @@ export class GitDeliverer {
       candidateTreeError = "当前任务尚无候选快照。";
     }
 
+    if (
+      candidateTreeVerified &&
+      candidateTreeSha !== null &&
+      finalCandidate !== null &&
+      repo?.baselineSha !== null &&
+      repo?.baselineSha !== undefined &&
+      pushedRecord === null
+    ) {
+      const profileTreeCheck = await this.verifyProjectProfileEvidenceForCandidate({
+        task,
+        candidate: finalCandidate,
+        expectedBaselineSha: repo.baselineSha,
+        expectedCandidateTreeSha: candidateTreeSha,
+      });
+      if (!profileTreeCheck.ok) {
+        candidateTreeVerified = false;
+        candidateTreeError = profileTreeCheck.message;
+        addBlocker(profileTreeCheck.code, profileTreeCheck.message);
+      }
+    }
+
     if (!candidateTreeVerified && pushedRecord === null) {
       addBlocker("delivery_candidate_tree_invalid", candidateTreeError ?? "候选树未通过只读重放校验。");
     }
 
-    const realDeliveryAuthorized = !damaged && bindingAllowsRealDelivery && (authorizationPassed || pushedRecord !== null);
-    const snapshotDigest = computeSnapshotDigest({
+    const realDeliveryAuthorized =
+      !damaged &&
+      bindingAllowsRealDelivery &&
+      hostAuthAllowsDelivery &&
+      sourceAllowsRemoteKind &&
+      !remote?.plaintextCredentialDetected &&
+      (authorizationPassed || pushedRecord !== null);
+    const credentialStatus =
+      remote?.credentialStatus ??
+      (this.policy.credential !== undefined
+        ? validateDeliveryCredentialRef(this.policy.credential, this.policy.env).status
+        : undefined);
+    const contentDigest = computeSnapshotDigest({
       taskId: task.taskId,
       requirementVersion: task.currentRequirementVersion,
       requirementDigest: currentReq?.requirementDigest ?? null,
@@ -1912,7 +2354,7 @@ export class GitDeliverer {
         : null;
 
     const canDeliver =
-      realDeliveryAuthorized &&
+      (realDeliveryAuthorized || localDrillAuthorized) &&
       task.status === "ready_for_delivery" &&
       authorizationPassed &&
       candidateTreeVerified &&
@@ -1929,6 +2371,9 @@ export class GitDeliverer {
       executionMode: review.task.executionMode,
       policyMode,
       realDeliveryAuthorized,
+      ...(localDrillAuthorized ? { localProfileDrill: true as const } : {}),
+      ...(hostAuth !== null ? { hostAuthorization: hostAuth.view } : {}),
+      ...(credentialStatus !== undefined ? { credentialStatus } : {}),
       canDeliver,
       sideEffectsPerformed: false,
       blockers,
@@ -2006,7 +2451,7 @@ export class GitDeliverer {
         messageValid: messageValidation.valid,
         messageValidationError: messageValidation.error,
       },
-      snapshotDigest,
+      snapshotDigest: grant ? sha256Hex(contentDigest + "." + grant) : contentDigest,
       activeDelivery: damaged ?? activeView,
       latestDelivery: history[0] ?? null,
       history,
@@ -2022,7 +2467,12 @@ export class GitDeliverer {
       forbiddenPaths: pathPolicy.forbiddenPaths,
       protectedPaths: pathPolicy.protectedPaths,
       isOfflineDrill,
+      isFakeCliSupervised,
       bindingAllowsRealDelivery,
+      hostAuth,
+      grant,
+      contentDigest,
+      localDrillAuthorized,
       approvalKey,
     };
   }

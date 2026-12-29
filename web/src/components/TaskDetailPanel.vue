@@ -337,6 +337,10 @@ const effectiveTask = computed<TaskView>(() => {
     };
   }
 
+  // A completed receipt cannot confer eligibility for another delivery.
+  if (pt.status === "completed" && pt.executionMode === "supervised_delivery" &&
+      bundle.evidenceIntegrity.criticalInvalidCount === 0) return bundle.task;
+
   if (
     !pt.result.fixtureDeliveryEligible ||
     !bundle.task.result.fixtureDeliveryEligible ||
@@ -362,6 +366,12 @@ const effectiveTask = computed<TaskView>(() => {
   return bundle.task;
 });
 
+const supervised = computed(() => effectiveTask.value.executionMode === "supervised_delivery");
+const executionLabel = computed(() => effectiveTask.value.result.simulated
+  ? "模拟 CLI · 仅限临时裸库" : "真实 CLI · 受控项目交付");
+const completedDelivery = computed(() => supervised.value && effectiveTask.value.status === "completed");
+const grantActive = computed(() => !completedDelivery.value && !deliveryDamaged.value && effectiveTask.value.result.realDeliveryAuthorized &&
+  effectiveTask.value.result.integrityValid && !reviewPendingVerification.value && !reviewError.value);
 const historicalSuccess = computed(() => effectiveTask.value.status === "ready_for_delivery" || effectiveTask.value.status === "completed");
 const historicalConclusionInvalid = computed(
   () => historicalSuccess.value && !effectiveTask.value.result.fixtureDeliveryEligible && effectiveTask.value.result.diagnostic !== null,
@@ -370,9 +380,18 @@ const statusMessage = computed(() => {
   if (reviewPendingVerification.value && props.task.result.fixtureDeliveryEligible) {
     return "正在加载并核验任务审阅证据，完成核验前不展示肯定性交付授权。";
   }
+  if (supervised.value && historicalSuccess.value) {
+    if (deliveryDamaged.value || !effectiveTask.value.result.integrityValid) return "交付证据待核查，禁止重复推送。";
+    if (effectiveTask.value.status === "completed") return "交付已完成，请在交付面板核对目标分支和提交记录。";
+    return grantActive.value ? "候选已通过验证和独立审查，等待人工确认交付。"
+      : effectiveTask.value.result.diagnostic?.message ?? "当前交付授权未就绪。";
+  }
   if (effectiveTask.value.result.fixtureStatus === "passed" && effectiveTask.value.result.fixtureDeliveryEligible) {
     if (effectiveTask.value.executionMode === "isolated_project_practice") {
       return "隔离项目演练已完成。离线角色替身生成了候选补丁，SoloForge 已在受控副本上重放补丁并实测页面。未执行目标仓库脚本，未调用真实模型，未授权真实交付。";
+    }
+    if (effectiveTask.value.binding?.fixture.kind === "project_profile_offline_drill") {
+      return "项目档案演练通过。已在隔离副本执行档案命令和独立用例，未授权真实交付。";
     }
     return "离线 Mock 固定样例已按 V02-C 编排完成并封存报告；此项只表示离线演练结果，不代表真实项目执行成功或正式交付授权。";
   }
@@ -385,6 +404,7 @@ const statusMessage = computed(() => {
 });
 const statusClass = computed(() => {
   if (reviewPendingVerification.value && props.task.result.fixtureDeliveryEligible) return "pending";
+  if (completedDelivery.value && effectiveTask.value.result.integrityValid && !deliveryDamaged.value) return "ok";
   if (effectiveTask.value.result.fixtureDeliveryEligible) return "ok";
   if (historicalConclusionInvalid.value) return "bad";
   if (effectiveTask.value.status === "failed" || effectiveTask.value.status === "blocked" || effectiveTask.value.status === "needs_inspection") return "bad";
@@ -393,6 +413,9 @@ const statusClass = computed(() => {
 });
 const statusTitle = computed(() => {
   if (reviewPendingVerification.value && props.task.result.fixtureDeliveryEligible) return "正在核验审阅状态";
+  if (supervised.value && effectiveTask.value.status === "ready_for_delivery") {
+    return grantActive.value ? "待确认交付" : "待核查交付授权";
+  }
   return historicalConclusionInvalid.value ? `历史状态 · ${statusLabel(effectiveTask.value.status)} · 当前结论无效` : statusLabel(effectiveTask.value.status);
 });
 const progressPercent = computed(() => {
@@ -816,13 +839,18 @@ onBeforeUnmount(() => {
       </div>
       <div class="head-badges">
         <span class="status-chip" :class="statusClass">{{ statusTitle }}</span>
-        <span
+        <span v-if="supervised" class="status-chip">{{ executionLabel }}</span>
+        <span v-else
           class="status-chip"
           :class="effectiveTask.result.fixtureDeliveryEligible ? 'ok' : (reviewPendingVerification && props.task.result.fixtureDeliveryEligible ? 'pending' : 'bad')"
         >
           {{ effectiveTask.result.fixtureDeliveryEligible ? '✓ 离线可交付' : (reviewPendingVerification && props.task.result.fixtureDeliveryEligible ? '○ 待审阅核验' : '✕ 离线不可交付') }}
         </span>
         <span v-if="deliveryDamaged" class="status-chip bad">真实交付待核查 · 未授权</span>
+        <span v-else-if="completedDelivery" class="status-chip">历史交付记录 · 只读</span>
+        <span v-else-if="supervised" class="status-chip" :class="grantActive ? 'ok' : 'locked'">
+          {{ grantActive ? '交付授权有效' : '交付授权未就绪' }}
+        </span>
         <span
           v-else
           class="status-chip"
@@ -836,7 +864,12 @@ onBeforeUnmount(() => {
     <div class="offline-banner">
       <template v-if="effectiveTask.executionMode === 'supervised_delivery'">
         <strong>受控交付模式 · supervised_delivery（仅独立交付器持有推送权限）</strong>
-        <span>仅在“交付摘要与提交建议”页签中由人工核对并明确确认“提交并推送”后，才在隔离副本基于已验证候选树生成提交并创建远端新分支，绝不修改用户原工作区、暂存区和当前分支。</span>
+        <span v-if="completedDelivery">本任务已结束，可在交付面板核对回执，不允许重复推送。</span>
+        <span v-else>仅在“交付摘要与提交建议”页签中由人工核对并明确确认“提交并推送”后，才在隔离副本基于已验证候选树生成提交并创建远端新分支，绝不修改用户原工作区、暂存区和当前分支。</span>
+      </template>
+      <template v-else-if="effectiveTask.binding?.fixture.kind === 'project_profile_offline_drill'">
+        <strong>项目档案离线演练</strong>
+        <span>离线角色在隔离副本验证候选。此处仅供核对，测试宿主仅可交付至指定的临时裸库，真实交付权限关闭。</span>
       </template>
       <template v-else-if="effectiveTask.executionMode === 'isolated_project_practice'">
         <strong>隔离项目演练 · isolated_project_practice（离线角色替身 + 受控本地验证）</strong>
@@ -884,22 +917,28 @@ onBeforeUnmount(() => {
       <div data-testid="summary-usage-card">
         <span>CLI / API / 费用</span>
         <strong>CLI {{ usageCliText(effectiveTask.usage) }} · API {{ usageApiText(effectiveTask.usage) }} · {{ usageCostStripText(effectiveTask.usage) }}</strong>
-        <small>{{ effectiveTask.usage?.costCompleteness === 'partial' ? '仅部分已知小计，缺失值不记为零' : effectiveTask.usage?.costCompleteness === 'complete' ? '已按可核验用量结算' : '离线 Mock 不产生真实模型费用，缺失值不记为零' }}</small>
+        <small>{{ supervised && !effectiveTask.result.simulated && effectiveTask.usage?.costCompleteness !== 'complete' ? '费用以已核验用量为准，未知部分不计为零' : effectiveTask.usage?.costCompleteness === 'partial' ? '仅部分已知小计，缺失值不记为零' : effectiveTask.usage?.costCompleteness === 'complete' ? '已按可核验用量结算' : '离线 Mock 不产生真实模型费用，缺失值不记为零' }}</small>
       </div>
     </div>
 
     <div class="result-box" :class="statusClass">
       <div>
         <span>当前结论与阻塞概览</span>
-        <strong>{{ effectiveTask.result.fixtureStatus === 'passed' && effectiveTask.result.fixtureDeliveryEligible ? (effectiveTask.executionMode === 'isolated_project_practice' ? '隔离项目本地待推送预览就绪' : '离线 Mock 演练通过') : historicalConclusionInvalid ? '当前结论无效' : statusLabel(effectiveTask.status) }}</strong>
+        <strong>{{ supervised ? statusTitle : effectiveTask.result.fixtureStatus === 'passed' && effectiveTask.result.fixtureDeliveryEligible ? (effectiveTask.executionMode === 'isolated_project_practice' ? '隔离项目本地待推送预览就绪' : '离线 Mock 演练通过') : historicalConclusionInvalid ? '当前结论无效' : statusLabel(effectiveTask.status) }}</strong>
       </div>
       <p>{{ statusMessage }}</p>
       <ul v-if="freshReview && freshReview.header.activeBlockers.length > 0 && !effectiveTask.result.fixtureDeliveryEligible" class="top-blockers">
         <li v-for="(blocker, idx) in freshReview.header.activeBlockers.slice(0, 3)" :key="idx">[阻塞] {{ blocker }}</li>
       </ul>
       <dl v-if="effectiveTask.bindingIntegrity === 'valid'">
-        <dt>真实交付授权</dt><dd>否（离线模式固定为 false）</dd>
-        <dt>离线演练资格</dt><dd>{{ effectiveTask.result.fixtureDeliveryEligible ? '✓ 满足（fixtureDeliveryEligible = true）' : '✕ 不满足（fixtureDeliveryEligible = false）' }}</dd>
+        <template v-if="supervised">
+          <dt>执行来源</dt><dd>{{ executionLabel }}</dd>
+          <dt>交付授权</dt><dd data-testid="supervised-grant">{{ completedDelivery ? '已结束，不可重复推送' : grantActive ? '有效' : '未就绪' }}</dd>
+        </template>
+        <template v-else>
+          <dt>真实交付授权</dt><dd>否（离线模式固定为 false）</dd>
+          <dt>离线演练资格</dt><dd>{{ effectiveTask.result.fixtureDeliveryEligible ? '✓ 满足（fixtureDeliveryEligible = true）' : '✕ 不满足（fixtureDeliveryEligible = false）' }}</dd>
+        </template>
         <dt>冻结角色快照</dt>
         <dd v-if="effectiveTask.configuration.resolution" class="role-inline-list">
           <span v-for="role in ROLE_ORDER" :key="role" class="role-mini-chip">
@@ -1016,10 +1055,12 @@ onBeforeUnmount(() => {
       aria-labelledby="review-tab-delivery"
       class="tab-panel"
     >
-      <TaskDeliverySummarySection v-if="freshReview" :summary="freshReview.deliverySummary" :record-corrupted="deliveryDamaged" />
+      <TaskDeliverySummarySection v-if="freshReview" :summary="freshReview.deliverySummary" :record-corrupted="deliveryDamaged" :supervised="supervised" :completed="effectiveTask.status === 'completed'" />
       <TaskDeliveryPanel
         :task-id="effectiveTask.taskId"
+        :profile-drill="effectiveTask.binding?.fixture.kind === 'project_profile_offline_drill'"
         :task-status="effectiveTask.status"
+        :refresh-nonce="props.refreshNonce ?? 0"
         :state-version="effectiveTask.stateVersion"
         @record-integrity="onRecordIntegrity"
         @updated="onDeliveryUpdated"
@@ -1041,19 +1082,19 @@ onBeforeUnmount(() => {
             <dt>登记项目</dt><dd>{{ effectiveTask.binding.project.name }} <code>{{ effectiveTask.binding.project.path }}</code></dd>
             <dt>项目版本</dt><dd>v{{ effectiveTask.binding.project.configVersion }}</dd>
             <dt>分支 / 基线</dt><dd><code>{{ effectiveTask.binding.project.branch ?? 'detached' }}</code> @ <code>{{ shortSha(effectiveTask.binding.project.headSha) }}</code></dd>
-            <dt>登记工作区</dt><dd>{{ effectiveTask.binding.project.dirty ? `脏（${String(effectiveTask.binding.project.changedFileCount)} 项）` : '干净' }} · 离线演练不会修改</dd>
+            <dt>登记工作区</dt><dd>{{ effectiveTask.binding.project.dirty ? `脏（${String(effectiveTask.binding.project.changedFileCount)} 项）` : '干净' }} · 不修改登记工作区</dd>
             <dt>允许修改范围</dt><dd><code>{{ effectiveTask.binding.project.allowedPaths.join(' · ') || '未设置' }}</code></dd>
             <dt>禁止路径</dt><dd><code>{{ effectiveTask.binding.project.forbiddenPaths.join(' · ') || '仅硬性保护范围' }}</code></dd>
-            <dt>硬性禁止</dt><dd>外发内容 · 自动安装依赖 · 执行仓库脚本</dd>
+            <dt>冻结权限</dt><dd>{{ effectiveTask.binding.project.hardLimits.allowOutboundRepoContent ? '允许向获准模型外发内容' : '禁止外发内容' }} · 禁止自动安装依赖 · {{ effectiveTask.binding.project.hardLimits.allowRepositoryScriptExecution ? '允许在隔离副本执行项目验证脚本' : '禁止执行仓库脚本' }}</dd>
           </dl>
           <dl class="facts">
-            <dt>实际执行模式</dt><dd><strong>{{ effectiveTask.executionMode }}</strong> · {{ effectiveTask.executionMode === 'isolated_project_practice' ? '隔离项目演练（受控临时副本 + 本地验证）' : '固定 deliveryFilter 样例' }}</dd>
+            <dt>实际执行模式</dt><dd><strong>{{ effectiveTask.executionMode }}</strong> · {{ supervised ? executionLabel : effectiveTask.executionMode === 'isolated_project_practice' ? '隔离项目演练（受控临时副本 + 本地验证）' : effectiveTask.binding?.fixture.kind === 'project_profile_offline_drill' ? '项目档案离线演练' : '固定 deliveryFilter 样例' }}</dd>
             <dt>自然语言需求</dt><dd class="multiline">{{ effectiveTask.binding.requirement }}</dd>
             <dt>补充约束</dt><dd class="multiline">{{ effectiveTask.binding.constraints ?? '未填写' }}</dd>
-            <dt>{{ effectiveTask.executionMode === 'isolated_project_practice' ? '实际执行需求' : '固定样例需求' }}</dt><dd class="multiline">{{ effectiveTask.binding.fixture.rawRequirement }}</dd>
+            <dt>{{ effectiveTask.binding.fixture.kind !== 'fictional_delivery_records' ? '实际执行需求' : '固定样例需求' }}</dt><dd class="multiline">{{ effectiveTask.binding.fixture.rawRequirement }}</dd>
             <dt>配置快照</dt><dd><code>{{ effectiveTask.binding.configuration.snapshotId }}</code><br /><code>{{ effectiveTask.binding.configuration.snapshotHash }}</code></dd>
             <dt>预览摘要</dt><dd><code>{{ effectiveTask.binding.configuration.previewDigest }}</code></dd>
-            <dt>独立性策略</dt><dd><code>{{ effectiveTask.binding.configuration.independencePolicy }}</code>（离线 Mock 不构成真实会话证据）</dd>
+            <dt>独立性策略</dt><dd><code>{{ effectiveTask.binding.configuration.independencePolicy }}</code>（实际核验以执行记录为准）</dd>
             <dt>创建 / 更新</dt><dd>{{ dateText(effectiveTask.createdAt) }}<br />{{ dateText(effectiveTask.updatedAt) }}</dd>
           </dl>
         </div>

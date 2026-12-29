@@ -399,6 +399,28 @@ export interface V02CClock {
   advance?(ms: number): void;
 }
 
+export interface SupervisedRepositoryRoleSnapshot {
+  readonly toolKind: "codex_cli" | "claude_code_cli";
+  readonly executionMode: "fake_cli" | "real_cli";
+  readonly requestedModel: string;
+  readonly fingerprint: string;
+}
+
+export interface SupervisedRepositoryRunInput {
+  readonly sourceMode: "fake_cli" | "real_cli";
+  readonly hostAuthorized: boolean;
+  readonly isAuthorized: () => boolean;
+  readonly binding: import("./projectProfileVerifier.js").ProjectProfileTaskBinding;
+  readonly roles: Readonly<Record<import("./types.js").AgentRole, SupervisedRepositoryRoleSnapshot>>;
+  readonly roleProvider?: import("./projectProfileVerifier.js").ProjectProfileOfflineRoleProvider;
+  readonly external?: import("./v02Roles.js").ExternalOptions;
+  readonly workbenchBinding?: Readonly<Record<string, unknown>>;
+  readonly supervisedHostAuth: Readonly<Record<string, unknown>>;
+  readonly commandTimeoutMs?: number;
+  readonly casesTimeoutMs?: number;
+  readonly extraEnv?: Readonly<Record<string, string>>;
+}
+
 export interface V02CRunOptions {
   readonly external?: import("./v02Roles.js").ExternalOptions;
   readonly taskId?: string;
@@ -425,6 +447,8 @@ export interface V02CRunOptions {
   readonly signal?: AbortSignal;
   readonly preAcquiredWorkspaceLeaseToken?: string;
   readonly feishuDispatchPolicy?: import("./notifications/types.js").FeishuNotificationDispatchPolicy;
+  readonly projectProfileRun?: import("./projectProfileVerifier.js").ProjectProfileRunInput;
+  readonly supervisedRun?: SupervisedRepositoryRunInput;
   readonly testHooks?: V02CRunTestHooks;
 }
 

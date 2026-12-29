@@ -363,13 +363,13 @@ onMounted(loadProjects);
     <div v-if="notice" class="banner success" role="status"><span>{{ notice }}</span><button aria-label="关闭提示" @click="notice = null">×</button></div>
 
     <main v-if="tab === 'home'" class="page">
-      <div class="page-head"><div><p class="eyebrow">工作台概览</p><h1>项目与任务</h1><p class="sub">选择已登记项目、冻结四角色配置并启动可追踪的离线 Mock 演练；真实仓库执行和正式交付授权仍保持关闭。</p></div></div>
+      <div class="page-head"><div><p class="eyebrow">工作台概览</p><h1>项目与任务</h1><p class="sub">选择已登记项目，核对四角色配置和任务权限。受控交付默认关闭，须由宿主按项目授权。</p></div></div>
       <section v-if="loading" class="panel state">正在读取项目档案…</section>
       <section v-else-if="!current" class="empty panel"><div class="empty-icon">＋</div><h2>还没有登记本地项目</h2><p>登记可信 Git 仓库后，SoloForge 会只读识别分支、环境与建议检查命令。不会运行仓库脚本或安装依赖。</p><button class="primary" :disabled="busy" @click="openCreate">登记第一个项目</button></section>
       <template v-else>
         <section class="summary-grid">
           <article class="panel hero"><div class="panel-title"><span>当前项目</span><span class="badge">档案 v{{ current.configVersion }}</span></div><h2>{{ current.name }}</h2><code class="path">{{ current.path }}</code><div class="meta-row"><span>基线 <code>{{ shortSha(current.git.headSha) }}</code></span><span>分支 <code>{{ current.git.branch ?? 'detached HEAD' }}</code></span><span class="dot" :class="current.git.dirty ? 'warn' : 'ok'"></span>{{ current.git.dirty ? `${current.git.changedFileCount} 个未提交变更` : '工作区干净' }}</div><button @click="manageCurrent">管理项目档案</button></article>
-          <article class="panel"><div class="panel-title"><span>接入状态</span><span class="badge ok">已登记</span></div><dl class="facts"><dt>技术栈</dt><dd>{{ current.environment.techStack.join(' · ') || '未知' }}</dd><dt>包管理器</dt><dd><code>{{ current.environment.packageManager }}</code></dd><dt>执行边界</dt><dd>仅档案登记，真实执行未授权</dd></dl></article>
+          <article class="panel"><div class="panel-title"><span>接入状态</span><span class="badge ok">已登记</span></div><dl class="facts"><dt>技术栈</dt><dd>{{ current.environment.techStack.join(' · ') || '未知' }}</dd><dt>包管理器</dt><dd><code>{{ current.environment.packageManager }}</code></dd><dt>执行边界</dt><dd>登记不授予执行权限，请在任务预览核对项目授权</dd></dl></article>
           <article class="panel"><div class="panel-title"><span>验证命令建议</span><span class="badge">待确认</span></div><ul class="command-list"><li><span>类型检查</span><code>{{ current.commands.typecheck ?? current.suggestedCommands.typecheck ?? '未配置' }}</code></li><li><span>测试</span><code>{{ current.commands.test ?? current.suggestedCommands.test ?? '未配置' }}</code></li><li><span>构建</span><code>{{ current.commands.build ?? current.suggestedCommands.build ?? '未配置' }}</code></li></ul></article>
         </section>
       </template>
@@ -406,6 +406,6 @@ onMounted(loadProjects);
     </main>
 
     <main v-else class="page"><RoleSettings /></main>
-    <footer><span>SoloForge v0.1.0 · V03-B1 离线任务创建与追踪</span><span>仅监听 127.0.0.1 · 同源会话保护 · 不调用真实模型或修改登记仓库</span></footer>
+    <footer><span>SoloForge v0.1.0 · 任务创建与追踪</span><span>仅监听 127.0.0.1 · 同源会话保护 · 不修改登记仓库原工作区</span></footer>
   </div>
 </template>

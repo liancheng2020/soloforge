@@ -129,8 +129,15 @@ Usage:
     [--authorize-real-feishu --feishu-auth-project <id> --feishu-auth-binding <fb-...>
      --feishu-auth-version <n> --feishu-auth-chat <oc_...> --feishu-auth-recipient-type open_id|user_id
      --feishu-auth-recipient <id> [--feishu-auth-digest <sha256>] [--feishu-auth-by <operator>] [--feishu-auth-at <iso>]]
+    [--delivery-mode disabled|local_bare_test_remote|authorized_remote]
+    [--delivery-bare-root <temporary subdirectory>] [--delivery-remote <name>] [--delivery-remote-fingerprint <sha256>]
+    [--delivery-https-token-env <ENV_VAR> [--delivery-https-username <user>]]
+    [--delivery-ssh-key-env <ENV_VAR> [--delivery-ssh-known-hosts <ENV_VAR>]]
+    [--authorize-supervised-delivery --allow-real-execution --supervised-project <id>
+     --allow-project-scripts <id> --allow-project-outbound <id>
+     --designer-config <file> --tester-config <file> --developer-config <file> --reviewer-config <file> [--supervised-auth-by <operator>] [--supervised-auth-at <iso>]]
 
-Security: listens on 127.0.0.1 only, issues an HttpOnly same-site session cookie, requires exact Origin on writes, never launches a registered repository's scripts, and keeps external Feishu delivery disabled by default.`;
+Security: listens on 127.0.0.1 only, issues an HttpOnly same-site session cookie, requires exact Origin on writes, never launches a registered repository's scripts directly in-place, keeps external Feishu delivery and supervised Git delivery disabled by default, and rejects plaintext credentials.`;
 
 interface ParsedFlags {
   readonly configPath?: string;

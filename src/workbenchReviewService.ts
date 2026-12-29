@@ -870,6 +870,7 @@ function summarizeEvent(event: OrchestrationEventRecord): string {
 }
 
 function buildDeterministicCommitSuggestion(params: {
+  readonly isProfileDrill: boolean;
   readonly executionMode: WorkbenchTaskExecutionMode | null;
   readonly title: string;
   readonly requirement: string | null;
@@ -912,10 +913,12 @@ function buildDeterministicCommitSuggestion(params: {
     ? changedFiles.slice(0, 5).join(", ") + (changedCount > 5 ? ` 等 ${String(changedCount)} 个文件` : "")
     : "尚无封存改动文件";
   let verificationScope = "任务绑定不可用，无法确认执行模式";
-  if (params.executionMode === "isolated_project_practice") {
+  if (params.executionMode === "supervised_delivery") {
+    verificationScope = "受控项目交付（隔离副本验证，推送须单独确认）";
+  } else if (params.executionMode === "isolated_project_practice") {
     verificationScope = "隔离项目演练（离线角色替身，验证范围限受控副本，未执行目标仓库脚本，未授权真实交付）";
   } else if (params.executionMode === "offline_mock_fixture") {
-    verificationScope = "离线 Mock 固定样例演练（非真实仓库交付）";
+    verificationScope = params.isProfileDrill ? "项目档案离线演练（隔离副本，未授权真实交付）" : "离线 Mock 固定样例演练（非真实仓库交付）";
   }
   const detailLines = [
     subjectLine,
@@ -1045,6 +1048,7 @@ export class WorkbenchReviewService {
           integrityValid: false,
           fixtureStatus: null,
           fixtureDeliveryEligible: false,
+          realDeliveryAuthorized: false,
           diagnostic: {
             code: failure?.code ?? (designReportError !== null
               ? "design_report_validation_failed"
@@ -1559,6 +1563,9 @@ export class WorkbenchReviewService {
       }
 
       let authResult = orchestrator.verifyCandidateAuthorization(taskId, candidate.candidateId);
+      if (task.status === "completed" && taskView.executionMode === "supervised_delivery" && !authResult.authorized) {
+        authResult = { ...authResult, reason: taskView.result.diagnostic?.message ?? "任务已结束，不再授予重复交付权限。" };
+      }
       if (authResult.authorized) {
         if (!diffIntegrityValid) {
           authResult = {
@@ -1940,7 +1947,8 @@ export class WorkbenchReviewService {
           : "服务重启后不会自动续跑；当前存在未解决的恢复阻断，仅支持只读查看。",
       );
     }
-    if (task.status !== "ready_for_delivery" && pendingDecisions.length === 0) {
+    const completedDelivery = taskView.executionMode === "supervised_delivery" && task.status === "completed";
+    if (task.status !== "ready_for_delivery" && !completedDelivery && pendingDecisions.length === 0) {
       activeBlockers.push(`当前任务状态为 ${task.status}${task.failureCode !== null ? `（${task.failureCode}）` : ""}：${redactText(task.statusReason ?? "尚未达到本地可交付状态。")}`);
     }
     if (finalCandidateDetail !== null) {
@@ -1980,6 +1988,7 @@ export class WorkbenchReviewService {
           integrityValid: false,
           fixtureStatus: null,
           fixtureDeliveryEligible: false,
+          realDeliveryAuthorized: false,
           diagnostic: {
             code: finalCandidateDetail?.threeWayGate.orchestratorAuthorization.failureCode ?? "candidate_authorization_revoked",
             message: finalCandidateDetail?.threeWayGate.orchestratorAuthorization.reason ?? "最终候选未通过授权复核。",
@@ -1988,17 +1997,26 @@ export class WorkbenchReviewService {
       };
     }
 
+    const isProfileDrill = taskView.binding?.fixture.kind === "project_profile_offline_drill";
     const isIsolatedPractice = taskView.executionMode === "isolated_project_practice";
     const isSupervisedDelivery = taskView.executionMode === "supervised_delivery";
+    const isSupervisedFakeCli = isSupervisedDelivery && task.configSnapshot["sourceMode"] === "fake_cli";
     const remainingRisks: string[] = isSupervisedDelivery
-      ? []
+      ? isSupervisedFakeCli
+        ? [
+            "受控交付任务使用可信宿主配置的 fake_cli 离线角色替身（simulated=true），未调用付费模型；仅允许交付到本地临时裸仓库。",
+            "Token 与实际模型费用保持 unknown；独立性仅停留在会话与配置层级，不代表严格跨模型真实核验。",
+          ]
+        : []
       : isIsolatedPractice
         ? [
             "当前任务为隔离项目端到端演练（isolated_project_practice），在受控临时副本上由离线角色替身与受控本地 Vite + Playwright 工具链实测，未修改原登记仓库，未执行目标仓库脚本，realDeliveryAuthorized 固定为 false。",
             "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
           ]
         : [
-            "当前任务为离线 Mock 固定样例演练（offline_mock_fixture），未在真实登记仓库执行，realDeliveryAuthorized 固定为 false。",
+            isProfileDrill
+              ? "项目档案演练使用离线角色和隔离副本。交付仅限测试进程指定的临时裸库，真实交付权限关闭。"
+              : "当前任务为离线 Mock 固定样例演练（offline_mock_fixture），未在真实登记仓库执行，realDeliveryAuthorized 固定为 false。",
             "Token 与实际模型费用保持 unknown；独立性仅停留在离线配置/会话层级，不代表严格跨模型真实核验。",
           ];
     if (historicalInvalidCount > 0) {
@@ -2013,7 +2031,7 @@ export class WorkbenchReviewService {
         remainingRisks.push("返工后尚未完成全量重测与重新审阅。");
       }
     }
-    const unmetConditions = fixtureDeliveryEligible
+    const unmetConditions = fixtureDeliveryEligible || (completedDelivery && taskView.result.integrityValid && !activeBlockers.length)
       ? []
       : (activeBlockers.length > 0 ? [...new Set(activeBlockers)] : ["当前任务尚未满足本地离线交付条件。"]);
 
@@ -2102,6 +2120,7 @@ export class WorkbenchReviewService {
         : null;
 
     const commitSuggestion = buildDeterministicCommitSuggestion({
+      isProfileDrill,
       executionMode: taskView.binding?.executionMode ?? null,
       title: taskView.binding?.title ?? taskView.title,
       requirement: taskView.binding?.requirement ?? currentReq?.rawRequirement ?? null,
@@ -2143,13 +2162,14 @@ export class WorkbenchReviewService {
         defaultCandidateId: defaultCandidateDetail?.candidateId ?? null,
         v02cScenario: persistedV02cScenario,
         executionProvenance: {
-          simulated: !isSupervisedDelivery,
+          simulated: !isSupervisedDelivery || isSupervisedFakeCli,
           workbenchMode: taskView.executionMode,
           v02cSourceMode,
           verifierIsAgent: false,
           roleActorLabel:
             v02cSourceMode === "real_cli"
               ? "真实外部 CLI 角色"
+              : isSupervisedFakeCli ? "模拟 CLI 角色（仅临时裸库）"
               : isIsolatedPractice
                 ? "离线角色替身（隔离项目演练，非真实模型）"
                 : "离线 Mock 角色（非真实模型）",
@@ -2246,12 +2266,14 @@ export class WorkbenchReviewService {
         },
         remainingRisks: [...new Set(remainingRisks)],
         unmetConditions,
-        authorizationBasis: taskView.result.diagnostic?.code === "delivery_record_corrupted"
+        authorizationBasis: completedDelivery
+          ? taskView.result.diagnostic?.message ?? "交付已完成，历史回执不授予再次推送权限。"
+          : taskView.result.diagnostic?.code === "delivery_record_corrupted"
           ? taskView.result.diagnostic.message
           : finalCandidateDetail !== null
             ? redactText(finalCandidateDetail.threeWayGate.orchestratorAuthorization.reason)
             : "当前需求版本尚未生成封存候选，无有效授权依据。",
-        targetBranch: isSupervisedDelivery
+        targetBranch: completedDelivery ? null : isSupervisedDelivery
           ? buildDefaultDeliveryBranch(task.taskId, taskView.title)
           : isIsolatedPractice
             ? `soloforge/${task.taskId.replace(/[^a-zA-Z0-9._-]/g, "-").slice(-16)}-r${String(task.currentRequirementVersion)}`
@@ -2263,7 +2285,11 @@ export class WorkbenchReviewService {
               )
             : null,
         unverifiedItems: isSupervisedDelivery
-          ? []
+          ? isSupervisedFakeCli
+            ? ["使用 fake_cli 离线角色替身（未调用付费模型）", "仅允许交付到本地临时裸仓库，未推送真实网络远端"]
+            : []
+          : isProfileDrill
+            ? ["未调用真实模型或外部 CLI", "未推送真实网络远端"]
           : isIsolatedPractice
             ? [
                 "未执行目标仓库自带脚本（package.json 中的 typecheck / test / build），仅使用 SoloForge 受控本地工具链验证",
@@ -2277,7 +2303,7 @@ export class WorkbenchReviewService {
               ],
         fixtureDeliveryEligible,
         realDeliveryAuthorized: isSupervisedDelivery && taskView.result.realDeliveryAuthorized === true,
-        commitSuggestion,
+        commitSuggestion: completedDelivery ? { ...commitSuggestion, note: "历史提交建议仅供核对，实际提交与分支见交付回执。" } : commitSuggestion,
       },
     };
   }

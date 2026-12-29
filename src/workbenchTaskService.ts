@@ -5,11 +5,27 @@ import { canonicalJson } from "../shared/canonicalJson.js";
 import { V03B1_EXECUTION_MODE, V05A_SUPERVISED_DELIVERY_MODE } from "../shared/contracts/task.js";
 export { V03B1_EXECUTION_MODE, V05A_SUPERVISED_DELIVERY_MODE };
 import { getPushedGitDelivery, recoverInterruptedGitDeliveriesOnStartup, validatePersistedDeliveryRecord } from "./delivery/deliveryStore.js";
+import {
+  evaluateSupervisedHostAuthorization,
+  hasMatchingFakeCliScope,
+  supervisedConstraintError,
+  supervisedGrantVersion,
+  supervisedTaskPolicyError,
+  requiresSupervisedGrant,
+  supervisedBareRootDigest,
+  V05D_SUPERVISED_HOST_AUTH_SCHEMA,
+  validateDeliveryCredentialRef,
+  type SupervisedDeliveryHostOptions,
+  type SupervisedHostAuthEvaluation,
+} from "./delivery/deliveryAuth.js";
+import { inspectGitRemote, type InspectedRemote } from "./delivery/gitPrimitives.js";
+import type { GitDelivererPolicyOptions } from "./delivery/types.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { rmdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { matchesInitialProfileCriteria, parseProjectProfileBinding, type ProjectProfileTaskBinding } from "./projectProfileVerifier.js";
 import { buildV02CConfigSnapshot, resumeV02CFourRoleTask, runV02CFourRoleTask } from "./v02cRunner.js";
 import { ownsWorkspaceLease, validLeaseTime } from "./orchestration/taskPrimitives.js";
 import { MAX_DECISION_NOTE_LENGTH, normalizeDecisionNote, V02COrchestrator } from "./v02cOrchestrator.js";
@@ -28,6 +44,8 @@ import {
   type BudgetEnforcementMode,
   type BudgetGuardrailSummary,
   type BudgetPolicyConfig,
+  type SupervisedRepositoryRoleSnapshot,
+  type SupervisedRepositoryRunInput,
   type V02CBudgetPolicyInput,
   type V02CDecisionRecord,
   type V02CLimits,
@@ -36,6 +54,7 @@ import {
   type V02CTaskPolicy,
   type V02CUsageSummary,
 } from "./v02cTypes.js";
+import { prepareRoles } from "./v02Roles.js";
 import { isPidAlive } from "./processExecutor.js";
 import {
   computeDeliveryRecordsBaselineRef,
@@ -58,7 +77,6 @@ import type { AgentRole } from "./types.js";
 import { isRecord, type NumberedAcceptanceCriterion } from "./types.js";
 import type {
   ProjectCommands,
-  ProjectHardLimits,
   ProjectRecord,
   RepositoryIdentity,
   RepositoryInspection,
@@ -147,6 +165,10 @@ export interface WorkbenchTaskServiceOptions {
   readonly evidenceBaseDir: string;
   readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
   readonly feishuDispatchPolicy?: import("./notifications/types.js").FeishuNotificationDispatchPolicy;
+  /** Trusted host authorization scope & execution backend for supervised_delivery (default OFF). */
+  readonly supervisedDelivery?: SupervisedDeliveryHostOptions;
+  /** Delivery policy shared with GitDeliverer for read-only pre-flight checks. */
+  readonly deliveryPolicy?: GitDelivererPolicyOptions;
   /** Optional controllable clock (defaults to Date.now) used for decision deadlines & orchestration. */
   readonly now?: () => number;
   readonly testHooks?: V02CRunTestHooks & {
@@ -171,7 +193,7 @@ interface TaskRequestInput {
   readonly overrides: Readonly<Partial<Record<AgentRole, Readonly<Record<string, unknown>>>>>;
   readonly budgets: V02CLimits;
   readonly budgetPolicy?: V02CBudgetPolicyInput;
-  readonly executionMode: WorkbenchOfflineTaskExecutionMode;
+  readonly executionMode: WorkbenchTaskExecutionMode;
   readonly expectedPreviewDigest?: string;
 }
 
@@ -193,7 +215,7 @@ interface ProjectBindingView {
   readonly commands: ProjectCommands;
   readonly allowedPaths: readonly string[];
   readonly forbiddenPaths: readonly string[];
-  readonly hardLimits: ProjectHardLimits;
+  readonly hardLimits: ReturnType<WorkbenchStore["supervisedHardLimits"]>;
   readonly repositoryIdentity: RepositoryIdentity;
 }
 
@@ -227,6 +249,10 @@ interface Evaluation {
   readonly blockers: readonly string[];
   readonly warnings: readonly string[];
   readonly pathIsolationIssues: readonly RuntimePathIsolationIssue[];
+  readonly supervisedHostAuth?: SupervisedHostAuthEvaluation;
+  readonly supervisedRemote?: InspectedRemote;
+  readonly supervisedSourceMode?: "fake_cli" | "real_cli";
+  readonly supervisedRoles?: Readonly<Record<AgentRole, SupervisedRepositoryRoleSnapshot>>;
 }
 
 export type TaskResultDiagnostic = NonNullable<WorkbenchTaskView["result"]["diagnostic"]>;
@@ -240,7 +266,7 @@ export interface StoredTaskBinding {
   readonly constraints: string | null;
   readonly executionMode: WorkbenchTaskExecutionMode;
   readonly fixture: {
-    readonly kind: "fictional_delivery_records" | "isolated_project_workspace" | "supervised_repository_workspace";
+    readonly kind: "fictional_delivery_records" | "isolated_project_workspace" | "supervised_repository_workspace" | "project_profile_offline_drill";
     readonly rawRequirement: string;
     readonly baselineRef: string;
     readonly acceptanceCriteria: readonly NumberedAcceptanceCriterion[];
@@ -266,7 +292,7 @@ export interface StoredTaskBinding {
     readonly isolatedProjectPractice?: true;
     readonly realExecution: boolean;
     readonly registeredRepositoryModification: false;
-    readonly repositoryScriptExecution?: false;
+    readonly repositoryScriptExecution?: boolean;
     readonly realDelivery: boolean;
   };
 }
@@ -715,10 +741,18 @@ function cleanTaskInput(raw: unknown, requireExpectations: boolean): TaskRequest
   }
   const repositoryIdentity = cleanRepositoryIdentity(raw["repositoryIdentity"]);
   const executionModeValue = raw["executionMode"] ?? V03B1_EXECUTION_MODE;
-  if (executionModeValue !== V03B1_EXECUTION_MODE && executionModeValue !== V03C_EXECUTION_MODE) {
-    throw new WorkbenchTaskError(403, "execution_mode_forbidden", "仅允许 offline_mock_fixture（固定样例）或 isolated_project_practice（隔离项目演练），不授权真实模型或真实远端交付。");
+  if (
+    executionModeValue !== V03B1_EXECUTION_MODE &&
+    executionModeValue !== V03C_EXECUTION_MODE &&
+    executionModeValue !== V05A_SUPERVISED_DELIVERY_MODE
+  ) {
+    throw new WorkbenchTaskError(
+      403,
+      "execution_mode_forbidden",
+      "仅允许 offline_mock_fixture（固定样例）、isolated_project_practice（隔离项目演练）或受可信宿主明确授权的 supervised_delivery（受控交付）。",
+    );
   }
-  const executionMode: WorkbenchOfflineTaskExecutionMode = executionModeValue;
+  const executionMode: WorkbenchTaskExecutionMode = executionModeValue;
   const digestValue = raw["expectedPreviewDigest"];
   let expectedPreviewDigest: string | undefined;
   if (digestValue !== undefined) {
@@ -851,7 +885,40 @@ function budgetProjection(
   resolution: RoleConfigurationResolution,
   mode: WorkbenchTaskExecutionMode,
   guardrail: BudgetGuardrailSummary,
+  supervisedSourceMode?: "fake_cli" | "real_cli",
 ) {
+  if (mode === V05A_SUPERVISED_DELIVERY_MODE) {
+    const isRealCli = supervisedSourceMode === "real_cli";
+    return {
+      limits,
+      roleMaxLaunches: {
+        designer: resolution.roles.designer.config.maxLaunches,
+        developer: resolution.roles.developer.config.maxLaunches,
+        tester: resolution.roles.tester.config.maxLaunches,
+        reviewer: resolution.roles.reviewer.config.maxLaunches,
+      } satisfies Readonly<Record<AgentRole, number>>,
+      guardrail,
+      accounting: {
+        cliLaunches: {
+          value: isRealCli ? null : 0,
+          source: isRealCli ? "real_cli" : "supervised_fake_cli_standin",
+          note: isRealCli
+            ? "受控真实交付执行期间按实际 CLI 启动次数计账，执行前不预估。"
+            : "受控临时裸库演练使用 fake_cli 角色替身，不启动真实 Codex/Claude CLI。",
+        },
+        modelApiRequests: {
+          value: isRealCli ? null : 0,
+          source: isRealCli ? "real_cli" : "supervised_fake_cli_standin",
+          note: isRealCli
+            ? "受控真实交付执行期间仅依据真实适配器回报计账，无法确认时保持 unknown。"
+            : "受控临时裸库演练使用 fake_cli 角色替身，不调用付费模型 API。",
+        },
+        tokenUsage: { value: null, source: "unknown" as const, note: "执行前未知，运行后仅依据真实台账记录，不虚构 Token。" },
+        cost: { totalUsd: null, currency: "USD" as const, source: "unknown" as const, note: "未知费用保持 unknown，不做金额估算。" },
+        programmaticVerifications: { source: "v02c_usage_ledger" as const, note: "程序验证次数单独记录，不计入角色启动或模型 API 请求。" },
+      },
+    };
+  }
   const label = mode === V03C_EXECUTION_MODE ? "隔离项目演练使用离线角色替身，" : "离线 Mock ";
   return {
     limits,
@@ -872,7 +939,72 @@ function budgetProjection(
   };
 }
 
-function executionProjection(mode: WorkbenchTaskExecutionMode, requirement: string) {
+function executionProjection(
+  mode: WorkbenchTaskExecutionMode,
+  requirement: string,
+  supervised?: {
+    readonly hostAuth: SupervisedHostAuthEvaluation;
+    readonly canCreate: boolean;
+    readonly policy?: GitDelivererPolicyOptions;
+    readonly remote?: InspectedRemote;
+    readonly sourceMode?: "fake_cli" | "real_cli";
+    readonly credentialStatus?: Task.TaskExecutionDisclosure["credentialStatus"];
+  },
+): Task.TaskExecutionDisclosure {
+  if (mode === V05A_SUPERVISED_DELIVERY_MODE) {
+    const isRealCli = supervised?.sourceMode === "real_cli";
+    const remote = supervised?.remote;
+    const hostAuth = supervised?.hostAuth;
+    const sourceAllowsRemote = isRealCli || (supervised?.sourceMode === "fake_cli" &&
+      supervised.policy?.mode === "local_bare_test_remote" && remote?.remoteKind === "local_bare");
+    const realDeliveryAuthorized =
+      supervised?.canCreate === true && hostAuth?.authorized === true &&
+      remote?.remoteAllowedByPolicy === true &&
+      !remote.plaintextCredentialDetected &&
+      sourceAllowsRemote;
+    const unverifiedItems = isRealCli
+      ? [
+          "交付推送前仍需人工核对交付快照、基线、候选树与目标分支并手动勾选确认",
+          "不修改已登记仓库原工作区，所有实现、验证与提交均在隔离临时副本中执行",
+        ]
+      : [
+          "当前受控交付使用可信宿主配置的 fake_cli 离线角色替身（simulated=true），未调用付费模型",
+          "仅允许交付到本地临时裸仓库，严禁推送到网络远端",
+          "交付推送前仍需人工核对交付快照、基线、候选树与目标分支并手动勾选确认",
+        ];
+    return {
+      mode: V05A_SUPERVISED_DELIVERY_MODE,
+      label: isRealCli
+        ? "受控真实交付（可信宿主授权 · 独立交付器）"
+        : "受控交付闭环（可信宿主授权 · fake_cli + 临时裸库）",
+      fixtureKind: "supervised_repository_workspace",
+      fixtureRequirement: requirement,
+      touchesRegisteredRepository: false,
+      startsRealCli: isRealCli,
+      callsRealModel: isRealCli,
+      realDeliveryAuthorized,
+      ...(hostAuth !== undefined ? { hostAuthorization: hostAuth.view } : {}),
+      ...(remote !== undefined
+        ? {
+            remoteCheck: {
+              remoteName: remote.remoteName,
+              remoteUrlDisplay: remote.remoteUrlDisplay,
+              remoteFingerprint: remote.remoteFingerprint,
+              remoteAllowedByPolicy: remote.remoteAllowedByPolicy && !remote.plaintextCredentialDetected && sourceAllowsRemote,
+              diagnostic: !sourceAllowsRemote
+                ? "替身仅允许使用受限临时裸库策略。"
+                : remote.diagnostic,
+            },
+          }
+        : {}),
+      ...(supervised?.credentialStatus !== undefined ? { credentialStatus: supervised.credentialStatus } : {}),
+      repositoryScriptExecutionAuthorized: supervised?.canCreate === true,
+      localVerificationToolchain: "project_profile_verifier",
+      unverifiedItems,
+      description:
+        "需由可信宿主明确开启受控交付授权；任务在隔离临时副本中按登记项目配置执行实现、程序化验证（生成 verifiedCandidateTreeSha）与独立审查，通过后由人工在交付器中核对并确认，才由独立 GitDeliverer 条件创建新任务分支并回写 completed。",
+    };
+  }
   if (mode === V03C_EXECUTION_MODE) {
     return {
       mode: V03C_EXECUTION_MODE,
@@ -889,7 +1021,7 @@ function executionProjection(mode: WorkbenchTaskExecutionMode, requirement: stri
         "未执行目标仓库 package.json 脚本（typecheck/test/build）",
         "未调用真实付费模型或外部 CLI",
         "未执行 git commit / push（realDeliveryAuthorized=false）",
-      ] as readonly string[],
+      ],
       description: "从冻结基线 HEAD 在受控临时目录创建无远端干净副本；离线角色替身生成真实项目文件差异，由 SoloForge 受控本地 Vite + Playwright 工具链在干净重放副本上运行真实页面断言；不修改登记仓库、不执行目标仓库脚本、不调用真实模型。",
     };
   }
@@ -908,8 +1040,64 @@ function executionProjection(mode: WorkbenchTaskExecutionMode, requirement: stri
       "仅运行内置虚构 deliveryFilter 样例，未在登记项目代码上执行",
       "未调用真实付费模型或外部 CLI",
       "未执行 git commit / push（realDeliveryAuthorized=false）",
-    ] as readonly string[],
+    ],
     description: "使用临时虚构 deliveryFilter 副本、现有 V02-C 编排器和 SQLite 证据链执行；登记项目只作为档案绑定，不读取或修改其业务文件。",
+  };
+}
+
+function buildSupervisedRolesSnapshot(
+  resolution: RoleConfigurationResolution,
+  sourceMode: "fake_cli" | "real_cli",
+): Readonly<Record<AgentRole, SupervisedRepositoryRoleSnapshot>> {
+  const toEntry = (role: AgentRole): SupervisedRepositoryRoleSnapshot => {
+    const resolved = resolution.roles[role];
+    const toolKind: "codex_cli" | "claude_code_cli" =
+      resolved.config.toolKind === "claude_code_cli" ? "claude_code_cli" : "codex_cli";
+    const requestedModel = resolved.display.requestedModel;
+    return {
+      toolKind,
+      executionMode: sourceMode,
+      requestedModel,
+      fingerprint: sha256(
+        canonicalJson({
+          role,
+          toolKind,
+          executionMode: sourceMode,
+          requestedModel,
+          connectionId: resolved.config.connectionId,
+          maxLaunches: resolved.config.maxLaunches,
+        }),
+      ),
+    };
+  };
+  return {
+    designer: toEntry("designer"),
+    tester: toEntry("tester"),
+    developer: toEntry("developer"),
+    reviewer: toEntry("reviewer"),
+  };
+}
+
+function buildSupervisedProjectProfileBinding(
+  project: ProjectBindingView,
+  constraints: string | null,
+): ProjectProfileTaskBinding {
+  return {
+    schemaVersion: "v05c-project-profile-binding.1",
+    projectId: project.id,
+    projectName: project.name,
+    rootPath: project.rootPath,
+    baselineSha: project.headSha.toLowerCase(),
+    allowedPaths: [...project.allowedPaths],
+    forbiddenPaths: [...project.forbiddenPaths],
+    protectedPaths: [...project.hardLimits.protectedPaths],
+    commands: {
+      typecheck: project.commands.typecheck,
+      test: project.commands.test,
+      build: project.commands.build,
+    },
+    constraints,
+    requiresProfileEvidence: true,
   };
 }
 
@@ -919,7 +1107,7 @@ function errorCodeOf(error: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-function parseProjectBinding(value: unknown): ProjectBindingView | null {
+function parseProjectBinding(value: unknown, supervised: boolean): ProjectBindingView | null {
   if (!isRecord(value)) return null;
   const hardLimits = value["hardLimits"];
   const commands = value["commands"];
@@ -948,8 +1136,9 @@ function parseProjectBinding(value: unknown): ProjectBindingView | null {
   if (!nullableCommand(commands["typecheck"]) || !nullableCommand(commands["test"]) || !nullableCommand(commands["build"])) return null;
   const protectedPaths = hardLimits["protectedPaths"];
   if (
-    hardLimits["allowOutboundRepoContent"] !== false || hardLimits["allowDependencyInstall"] !== false ||
-    hardLimits["allowRepositoryScriptExecution"] !== false ||
+    typeof hardLimits["allowOutboundRepoContent"] !== "boolean" || hardLimits["allowDependencyInstall"] !== false ||
+    typeof hardLimits["allowRepositoryScriptExecution"] !== "boolean" ||
+    (!supervised && (hardLimits["allowOutboundRepoContent"] || hardLimits["allowRepositoryScriptExecution"])) ||
     !Array.isArray(protectedPaths) || !protectedPaths.every((item) => typeof item === "string")
   ) return null;
   const changedFiles = value["changedFiles"];
@@ -973,9 +1162,9 @@ function parseProjectBinding(value: unknown): ProjectBindingView | null {
     allowedPaths,
     forbiddenPaths,
     hardLimits: {
-      allowOutboundRepoContent: false,
+      allowOutboundRepoContent: hardLimits["allowOutboundRepoContent"],
       allowDependencyInstall: false,
-      allowRepositoryScriptExecution: false,
+      allowRepositoryScriptExecution: hardLimits["allowRepositoryScriptExecution"],
       protectedPaths,
     },
     repositoryIdentity: identity,
@@ -1033,22 +1222,25 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
   const requirement = value["requirement"];
   const requirementDigest = value["requirementDigest"];
   const constraints = value["constraints"];
-  const project = parseProjectBinding(value["project"]);
+  const project = parseProjectBinding(value["project"], isSupervised);
   const fixture = value["fixture"];
   const configuration = value["configuration"];
   const budgets = value["budgets"];
   const idempotency = value["idempotency"];
   const authorization = value["authorization"];
+  const isProfileDrill = executionMode === V03B1_EXECUTION_MODE &&
+    task.configSnapshot["fixtureKind"] === "project_profile_offline_drill";
   const expectedFixtureKind = isSupervised
     ? "supervised_repository_workspace"
     : isIsolated
       ? "isolated_project_workspace"
-      : "fictional_delivery_records";
+      : isProfileDrill ? "project_profile_offline_drill" : "fictional_delivery_records";
   const authValid = isRecord(authorization) &&
     authorization["registeredRepositoryModification"] === false &&
     (isSupervised
       ? authorization["offlineFixtureExecution"] === false &&
         authorization["realExecution"] === true &&
+        (authorization["repositoryScriptExecution"] ?? false) === project?.hardLimits.allowRepositoryScriptExecution &&
         authorization["realDelivery"] === true
       : authorization["realExecution"] === false &&
         authorization["realDelivery"] === false &&
@@ -1164,6 +1356,7 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
       ? {
           offlineFixtureExecution: false,
           realExecution: true,
+          ...(authorization["repositoryScriptExecution"] === true ? { repositoryScriptExecution: true } : {}),
           registeredRepositoryModification: false,
           realDelivery: true,
         }
@@ -1184,6 +1377,9 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
           },
   };
   if (isSupervised) {
+    const profile = parseProjectProfileBinding(task.configSnapshot);
+    if (task.configSnapshot["supervisedHostAuth"] !== undefined &&
+        (!profile || canonicalJson(profile) !== canonicalJson(buildSupervisedProjectProfileBinding(project, binding.constraints)))) return null;
     if (
       binding.fixture.rawRequirement !== binding.requirement ||
       binding.fixture.baselineRef !== task.baselineRef ||
@@ -1206,6 +1402,17 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
       canonicalJson(practice.protectedPaths) !== canonicalJson(binding.project.hardLimits.protectedPaths) ||
       (practice.constraints ?? null) !== binding.constraints
     ) return null;
+  } else if (isProfileDrill) {
+    const profile = parseProjectProfileBinding(task.configSnapshot);
+    if (profile === null || profile.projectId !== project.id ||
+        profile.baselineSha !== task.baselineRef || profile.baselineSha !== project.headSha ||
+        binding.fixture.baselineRef !== task.baselineRef || binding.fixture.rawRequirement !== requirement ||
+        comparableStoredPath(profile.rootPath) !== comparableStoredPath(project.rootPath) ||
+        canonicalJson(profile.commands) !== canonicalJson(project.commands) ||
+        canonicalJson(profile.allowedPaths) !== canonicalJson(project.allowedPaths) ||
+        canonicalJson(profile.forbiddenPaths) !== canonicalJson(project.forbiddenPaths) ||
+        canonicalJson(profile.protectedPaths) !== canonicalJson(project.hardLimits.protectedPaths) ||
+        profile.constraints !== binding.constraints) return null;
   } else {
     if (binding.fixture.rawRequirement !== V02B_DEFAULT_RAW_REQUIREMENT) return null;
     if (binding.fixture.baselineRef !== computeDeliveryRecordsBaselineRef() || binding.fixture.baselineRef !== task.baselineRef) return null;
@@ -1219,8 +1426,10 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
     : isIsolated
       ? `v03c-isolated-${task.taskId}`
       : `v03b1-offline-${task.taskId}`;
-  const expectedSourceMode = isSupervised ? "real_cli" : "mock";
-  const expectedSimulated = !isSupervised;
+  const sourceModeValid = isSupervised
+    ? (task.configSnapshot["sourceMode"] === "real_cli" && task.configSnapshot["simulated"] === false) ||
+      (task.configSnapshot["sourceMode"] === "fake_cli" && task.configSnapshot["simulated"] === true)
+    : task.configSnapshot["sourceMode"] === "mock" && task.configSnapshot["simulated"] === true;
   const persistedLimits = parseLimits((isRecord(task.configSnapshot["v02c"]) ? task.configSnapshot["v02c"]["limits"] : null));
   const persistedEvidenceDir = task.configSnapshot["evidenceDir"];
   const persistedBaseline = task.configSnapshot["baselineRef"];
@@ -1228,7 +1437,7 @@ function parseStoredBinding(value: unknown, task: TaskRecord, policy: V02CTaskPo
   const persistedIndependence = task.configSnapshot["independencePolicy"];
   if (
     task.workflowMode !== "four_role_v02c" || task.workspaceKey !== expectedWorkspaceKey ||
-    task.configSnapshot["sourceMode"] !== expectedSourceMode || task.configSnapshot["simulated"] !== expectedSimulated ||
+    !sourceModeValid ||
     persistedWorkspaceKey !== expectedWorkspaceKey ||
     typeof persistedEvidenceDir !== "string" || comparableStoredPath(persistedEvidenceDir) !== comparableStoredPath(task.evidenceDir) ||
     persistedBaseline !== binding.fixture.baselineRef || persistedIndependence !== "independent_session" ||
@@ -1288,7 +1497,7 @@ function taskCursor(cursor: string | undefined): { createdAt: string; taskId: st
     const decoded = Buffer.from(cursor, "base64url").toString("utf8");
     const [createdAt, taskId, extra] = decoded.split("|");
     if (createdAt && taskId && extra === undefined && Number.isFinite(Date.parse(createdAt)) &&
-        /^task-v03b1-[a-f0-9]{24}$/.test(taskId) && Buffer.from(decoded).toString("base64url") === cursor) {
+        /^task-(?:v03b1|v05a)-[a-f0-9]{24}$/.test(taskId) && Buffer.from(decoded).toString("base64url") === cursor) {
       return { createdAt, taskId };
     }
   }
@@ -1303,6 +1512,8 @@ export class WorkbenchTaskService {
   private readonly evidenceBaseDir: string;
   private readonly inspectProject: (projectPath: string) => Promise<RepositoryInspection>;
   private readonly feishuDispatchPolicy: WorkbenchTaskServiceOptions["feishuDispatchPolicy"];
+  private readonly supervisedDelivery: SupervisedDeliveryHostOptions | undefined;
+  private readonly deliveryPolicy: GitDelivererPolicyOptions | undefined;
   private readonly now: () => number;
   private readonly testHooks: WorkbenchTaskServiceOptions["testHooks"];
   private readonly inFlight = new Map<string, InFlightTaskEntry>();
@@ -1316,8 +1527,75 @@ export class WorkbenchTaskService {
     this.evidenceBaseDir = path.resolve(options.evidenceBaseDir);
     this.inspectProject = options.inspectProject;
     this.feishuDispatchPolicy = options.feishuDispatchPolicy;
+    this.supervisedDelivery = options.supervisedDelivery;
+    this.deliveryPolicy = options.deliveryPolicy;
     this.now = options.now ?? Date.now;
     this.testHooks = options.testHooks;
+  }
+
+  getCapabilities(): Task.WorkbenchCapabilitiesView {
+    const auth = evaluateSupervisedHostAuthorization(this.supervisedDelivery, null);
+    const credCheck = validateDeliveryCredentialRef(this.deliveryPolicy?.credential, this.deliveryPolicy?.env);
+    const approvedIds = auth.allowedProjectIds.filter(id => {
+      const project = this.store.get(id);
+      if (!project) return false;
+      const limits = this.store.supervisedHardLimits(project);
+      return limits.allowRepositoryScriptExecution && (this.supervisedDelivery?.execution?.kind !== "real_cli" || limits.allowOutboundRepoContent);
+    });
+    return {
+      schemaVersion: "v05d.workbench-capabilities.1",
+      supervisedDelivery: {
+        enabled: auth.enabled && approvedIds.length > 0 && this.supervisedDelivery?.execution !== undefined &&
+          this.supervisedDelivery.execution.external?.authorized !== false &&
+          this.deliveryPolicy !== undefined && this.deliveryPolicy.mode !== "disabled" &&
+          (this.supervisedDelivery.execution.kind !== "fake_cli" ||
+            (this.deliveryPolicy.mode === "local_bare_test_remote" &&
+             supervisedBareRootDigest(this.deliveryPolicy.allowedBareRemoteRoot) !== null)),
+        revoked: auth.revoked,
+        authorizedBy: auth.authorizedBy,
+        authorizedAt: auth.authorizedAt,
+        revocationReason: auth.revoked ? auth.reason : null,
+        allowedProjectIds: approvedIds,
+        deliveryPolicyMode: this.deliveryPolicy?.mode ?? "disabled",
+        allowedRemoteFingerprintCount: this.deliveryPolicy?.allowedRemoteFingerprints?.length ?? 0,
+        credential: credCheck.status,
+      },
+    };
+  }
+
+  private evaluateSupervisedHostAuthForTask(
+    task: TaskRecord,
+    projectId: string | null,
+  ): SupervisedHostAuthEvaluation | null {
+    const requiresHostAuth = requiresSupervisedGrant(task.configSnapshot);
+    if (!requiresHostAuth && this.supervisedDelivery === undefined) {
+      return null;
+    }
+    const policyError = supervisedTaskPolicyError(this.supervisedDelivery, projectId, task.configSnapshot,
+      projectId ? this.store.get(projectId)?.configVersion : undefined);
+    if (policyError || !hasMatchingFakeCliScope(task.configSnapshot, this.deliveryPolicy)) {
+      const reason = policyError ?? "受限临时裸库范围未配置或发生变化，禁止替身执行和交付。";
+      return {
+        authorized: false, enabled: false, revoked: true, code: "supervised_delivery_authorization_revoked",
+        reason, authorizedBy: null, authorizedAt: null, allowedProjectIds: [],
+        view: { authorized: false, revoked: true, authorizedBy: null, reason },
+      };
+    }
+    if (requiresHostAuth && this.supervisedDelivery === undefined) {
+      const reason = "服务重启后可信宿主未授予受控真实交付授权，原授权已失效。";
+      return {
+        authorized: false,
+        enabled: false,
+        revoked: true,
+        code: "supervised_delivery_authorization_revoked",
+        reason,
+        authorizedBy: null,
+        authorizedAt: null,
+        allowedProjectIds: [],
+        view: { authorized: false, revoked: true, authorizedBy: null, reason },
+      };
+    }
+    return evaluateSupervisedHostAuthorization(this.supervisedDelivery, projectId);
   }
 
   nowMs(): number {
@@ -1716,7 +1994,10 @@ export class WorkbenchTaskService {
         currentHeadSha: project.git.headSha,
       });
     }
-    const projectBinding = projectBindingFrom(project, inspected);
+    const registered = projectBindingFrom(project, inspected);
+    const projectBinding = input.executionMode === V05A_SUPERVISED_DELIVERY_MODE
+      ? { ...registered, hardLimits: this.store.supervisedHardLimits(project) }
+      : registered;
     const pathIsolationIssues = this.pathIsolationIssues(projectBinding, "preview");
     const resolveRequest: Record<string, unknown> = { projectId: project.id };
     if (Object.keys(input.overrides).length > 0) resolveRequest["overrides"] = input.overrides;
@@ -1728,7 +2009,7 @@ export class WorkbenchTaskService {
       throw error;
     }
     const budgetEval = evaluateBudgetPolicyForWorkbench(input, resolution);
-    const previewDigest = taskPreviewDigest(input, projectBinding, resolution, input.budgets, budgetEval.resolvedPolicy);
+    let previewDigest = taskPreviewDigest(input, projectBinding, resolution, input.budgets, budgetEval.resolvedPolicy);
     const blockers: string[] = [];
     const warnings: string[] = [...resolution.checks.warnings];
     if (budgetEval.blocker !== null) {
@@ -1741,9 +2022,138 @@ export class WorkbenchTaskService {
       blockers.push(...(resolution.checks.blockers.length > 0 ? resolution.checks.blockers : ["configuration_invalid: 四角色配置未通过离线结构检查。"]));
     }
     if (resolution.independencePolicy === "strict_cross_model") {
-      blockers.push("offline_mock_strict_unsupported: strict_cross_model 需要可信实际模型核验；离线演练不能伪造该证据，也不会自动降级为 independent_session。请绑定带独立会话策略的个人模板后再演练。");
+      blockers.push("offline_mock_strict_unsupported: strict_cross_model 需要可信实际模型核验；当前工作台演练或未核验执行模式不能伪造该证据，也不会自动降级为 independent_session。请绑定带独立会话策略的个人模板后再继续。");
     }
-    if (input.executionMode === V03C_EXECUTION_MODE) {
+    let supervisedHostAuth: SupervisedHostAuthEvaluation | undefined;
+    let supervisedRemote: InspectedRemote | undefined;
+    let supervisedRoles: Evaluation["supervisedRoles"];
+    let supervisedSourceMode: "fake_cli" | "real_cli" | undefined;
+    if (input.executionMode === V05A_SUPERVISED_DELIVERY_MODE) {
+      supervisedHostAuth = evaluateSupervisedHostAuthorization(this.supervisedDelivery, projectBinding.id);
+      const executionCfg = this.supervisedDelivery?.execution;
+      supervisedSourceMode = executionCfg?.kind === "real_cli" ? "real_cli" : executionCfg?.kind === "fake_cli" ? "fake_cli" : undefined;
+      if (!supervisedHostAuth.authorized) {
+        blockers.push(
+          `${supervisedHostAuth.code ?? "supervised_delivery_not_authorized"}: ${supervisedHostAuth.reason ?? "可信宿主未授权受控真实交付，前端或客户端不可自授该权限。"}`,
+        );
+      }
+      if (!projectBinding.hardLimits.allowRepositoryScriptExecution) {
+        blockers.push("project_scripts_forbidden: 本项目未授权在隔离副本执行仓库验证脚本。");
+      }
+      if (supervisedSourceMode === "real_cli" && !projectBinding.hardLimits.allowOutboundRepoContent) {
+        blockers.push("project_outbound_forbidden: 本项目未授权将仓库内容发送至模型。");
+      }
+      const behaviorError = supervisedConstraintError(input.constraints, supervisedSourceMode === "real_cli");
+      if (behaviorError) blockers.push("supervised_behavior_forbidden: " + behaviorError);
+      const effectiveDeliveryPolicy = this.deliveryPolicy ?? { mode: "disabled" as const };
+      if (effectiveDeliveryPolicy.mode === "disabled") {
+        blockers.push("delivery_policy_disabled: 当前服务 Git 交付策略为 disabled，未授权向任何远端推送。");
+      }
+      if (executionCfg?.external && executionCfg.external.authorized !== true) {
+        blockers.push("supervised_execution_not_authorized: 四角色执行未获宿主明确授权。");
+      }
+      if (executionCfg === undefined) {
+        blockers.push("supervised_execution_backend_missing: 可信宿主未配置受控交付执行后端（execution）。");
+      } else if (executionCfg.kind === "fake_cli" && (executionCfg.roleProvider
+          ? executionCfg.external !== undefined : executionCfg.external?.testHooks === undefined)) {
+        blockers.push("supervised_execution_backend_invalid: fake_cli 执行后端缺少有效的角色替身或 testHooks。");
+      } else if (executionCfg.kind === "real_cli" && (executionCfg.external === undefined || executionCfg.external.testHooks !== undefined)) {
+        blockers.push("supervised_execution_backend_invalid: real_cli 执行后端缺少有效的真实 CLI 角色配置。");
+      }
+      supervisedRemote = await inspectGitRemote(
+        projectBinding.rootPath,
+        effectiveDeliveryPolicy.defaultRemoteName ?? "origin",
+        effectiveDeliveryPolicy,
+      );
+      if (supervisedRemote.plaintextCredentialDetected) {
+        blockers.push(`delivery_plaintext_credential_forbidden: ${supervisedRemote.diagnostic ?? "远端 URL 包含明文凭据，严禁执行受控交付。"}`);
+      } else if (supervisedRemote.remoteKind === "none") {
+        blockers.push(`delivery_remote_missing: ${supervisedRemote.diagnostic ?? "仓库未配置可用 Git 远端。"}`);
+      } else if (!supervisedRemote.remoteAllowedByPolicy) {
+        blockers.push(`delivery_policy_blocked: ${supervisedRemote.diagnostic ?? "当前交付策略禁止向该远端推送。"}`);
+      }
+      if (supervisedSourceMode === "fake_cli" && supervisedRemote.remoteKind === "network") {
+        blockers.push("fake_cli_network_delivery_forbidden: 使用 fake_cli 离线替身执行后端时严禁指向网络远端，仅允许本地临时裸仓库。");
+      }
+      if (supervisedSourceMode === "fake_cli" && (effectiveDeliveryPolicy.mode !== "local_bare_test_remote" ||
+          !supervisedBareRootDigest(effectiveDeliveryPolicy.allowedBareRemoteRoot))) {
+        blockers.push("fake_cli_local_bare_policy_required: 替身执行只允许使用受限临时裸库策略。");
+      }
+      if (projectBinding.allowedPaths.length === 0) {
+        blockers.push("supervised_allowed_paths_required: 受控交付任务必须明确设置允许修改范围（allowedPaths）。");
+      }
+      if (
+        projectBinding.commands.typecheck === null &&
+        projectBinding.commands.test === null &&
+        projectBinding.commands.build === null
+      ) {
+        blockers.push("supervised_verification_command_required: 受控交付任务要求项目档案至少配置一项可验证命令（typecheck / test / build）。");
+      }
+      if (!/^[0-9a-f]{40}$/i.test(projectBinding.headSha)) {
+        blockers.push("supervised_full_head_required: 受控交付任务需要完整的 40 位 Git 基线 HEAD 提交哈希。");
+      }
+      const constraintPolicy = applyConstraintsToPathPolicy(
+        {
+          allowedPaths: projectBinding.allowedPaths,
+          forbiddenPaths: projectBinding.forbiddenPaths,
+          protectedPaths: projectBinding.hardLimits.protectedPaths,
+        },
+        input.constraints,
+      );
+      if (constraintPolicy.constraintError !== null) {
+        blockers.push(`supervised_constraints_invalid: ${constraintPolicy.constraintError}`);
+      }
+      if (executionCfg && blockers.length === 0) {
+        const external = executionCfg.external;
+        if (external) {
+          // A trusted profile may narrow a timeout, but cannot silently switch models or routes.
+          const mismatch = ROLE_KEYS.find(role => {
+            const selected = resolution.roles[role].executionProfile;
+            const actual = external.profiles[role];
+            if (!selected || actual?.role !== role || actual.tool.kind !== selected.tool.kind ||
+                actual.model.requestedModel !== selected.model.requestedModel) return true;
+            if (executionCfg.kind === "fake_cli") return false;
+            return canonicalJson(actual.connection) !== canonicalJson(selected.connection) ||
+              actual.model.expectedModelFamily !== selected.model.expectedModelFamily ||
+              actual.model.strictModelVerification !== selected.model.strictModelVerification ||
+              actual.policy.permissionMode !== selected.policy.permissionMode ||
+              actual.policy.timeoutMs > selected.policy.timeoutMs ||
+              actual.policy.allowedTools.some(tool => !selected.policy.allowedTools.includes(tool));
+          });
+          if (mismatch) {
+            blockers.push("supervised_role_mismatch: 宿主角色档案与工作台选择不一致：" + mismatch);
+          } else {
+            try {
+              const runtime = await prepareRoles(external, resolution.independencePolicy,
+                this.evidenceBaseDir, new AbortController().signal);
+              supervisedRoles = runtime.snapshot;
+            } catch (error) {
+              blockers.push("supervised_preflight_failed: " + redactText(sanitizeThrownError(error).message));
+            }
+          }
+        } else if (executionCfg.kind === "fake_cli") {
+          supervisedRoles = buildSupervisedRolesSnapshot(resolution, "fake_cli");
+        }
+      }
+      previewDigest = sha256(canonicalJson({
+        previewDigest, sourceMode: supervisedSourceMode ?? null, roles: supervisedRoles ?? null,
+        authorization: supervisedHostAuth, policy: effectiveDeliveryPolicy.mode,
+        grant: this.supervisedDelivery ? supervisedGrantVersion(this.supervisedDelivery, project.id) : null,
+        allowedRoot: supervisedBareRootDigest(effectiveDeliveryPolicy.allowedBareRemoteRoot),
+        fingerprints: effectiveDeliveryPolicy.allowedRemoteFingerprints ?? [],
+        credential: effectiveDeliveryPolicy.credential ?? null,
+        remoteName: supervisedRemote.remoteName, remoteFingerprint: supervisedRemote.remoteFingerprint,
+        remoteAllowed: supervisedRemote.remoteAllowedByPolicy,
+      }));
+      warnings.push(
+        supervisedSourceMode === "real_cli"
+          ? "受控真实交付（supervised_delivery）：将在隔离临时副本中执行实现、程序化验证与独立审查，绝不修改登记仓库原工作区；交付推送前仍须在交付器中核对并人工勾选确认。"
+          : "受控交付闭环（supervised_delivery · fake_cli 临时裸库模式）：使用可信宿主配置的离线角色替身（simulated=true），在隔离临时副本中执行项目验证命令并经人工确认后仅允许推送到本地临时裸仓库。",
+      );
+      if (projectBinding.dirty) {
+        warnings.push("已登记项目当前有未提交修改；受控交付只从冻结 HEAD 检出隔离副本，不会读取或修改原仓库未提交内容。");
+      }
+    } else if (input.executionMode === V03C_EXECUTION_MODE) {
       if (projectBinding.allowedPaths.length === 0) {
         blockers.push("isolated_allowed_paths_required: 隔离项目演练必须明确设置允许修改范围（例如 web/**、test/**）。");
       }
@@ -1787,10 +2197,19 @@ export class WorkbenchTaskService {
       blockers: [...new Set(blockers)],
       warnings: [...new Set(warnings)],
       pathIsolationIssues,
+      ...(supervisedHostAuth !== undefined ? { supervisedHostAuth } : {}),
+      ...(supervisedRemote !== undefined ? { supervisedRemote } : {}),
+      ...(supervisedSourceMode !== undefined ? { supervisedSourceMode } : {}),
+      ...(supervisedRoles ? { supervisedRoles } : {}),
     };
   }
 
   private previewFrom(evaluation: Evaluation): TaskPreview {
+    const credentialStatus =
+      evaluation.supervisedRemote?.credentialStatus ??
+      (this.deliveryPolicy?.credential !== undefined
+        ? validateDeliveryCredentialRef(this.deliveryPolicy.credential, this.deliveryPolicy.env).status
+        : undefined);
     return {
       schemaVersion: V03B1_PREVIEW_SCHEMA,
       previewDigest: evaluation.previewDigest,
@@ -1801,8 +2220,27 @@ export class WorkbenchTaskService {
         constraints: evaluation.input.constraints,
       },
       configuration: evaluation.resolution,
-      budgets: budgetProjection(evaluation.input.budgets, evaluation.resolution, evaluation.input.executionMode, evaluation.budgetGuardrail),
-      execution: executionProjection(evaluation.input.executionMode, evaluation.input.requirement),
+      budgets: budgetProjection(
+        evaluation.input.budgets,
+        evaluation.resolution,
+        evaluation.input.executionMode,
+        evaluation.budgetGuardrail,
+        evaluation.supervisedSourceMode,
+      ),
+      execution: executionProjection(
+        evaluation.input.executionMode,
+        evaluation.input.requirement,
+        evaluation.supervisedHostAuth !== undefined
+          ? {
+              hostAuth: evaluation.supervisedHostAuth,
+              canCreate: evaluation.canCreate,
+              ...(this.deliveryPolicy ? { policy: this.deliveryPolicy } : {}),
+              ...(evaluation.supervisedRemote !== undefined ? { remote: evaluation.supervisedRemote } : {}),
+              ...(evaluation.supervisedSourceMode !== undefined ? { sourceMode: evaluation.supervisedSourceMode } : {}),
+              ...(credentialStatus !== undefined ? { credentialStatus } : {}),
+            }
+          : undefined,
+      ),
       checks: {
         canCreate: evaluation.canCreate,
         blockers: evaluation.blockers,
@@ -1830,6 +2268,12 @@ export class WorkbenchTaskService {
     if (raw === undefined) return { state: "missing", binding: null };
     if (!matchesWorkbenchExecutionProfile(this.stateStore, task)) return { state: "invalid", binding: null };
     const binding = parseStoredBinding(raw, task, this.stateStore.getV02CTaskPolicy(task.taskId));
+    if (binding?.fixture.kind === "project_profile_offline_drill" && task.currentRequirementVersion === 1) {
+      const req = this.stateStore.getRequirementVersion(task.taskId, 1);
+      if (!req || (req.status === "frozen" && !matchesInitialProfileCriteria(task.configSnapshot, req.version, req.acceptanceCriteria))) {
+        return { state: "invalid", binding: null };
+      }
+    }
     return binding === null ? { state: "invalid", binding: null } : { state: "valid", binding };
   }
 
@@ -1981,7 +2425,9 @@ export class WorkbenchTaskService {
       (item) => item.status === "pending" && Date.parse(item.expiresAt) > nowMs,
     );
     let recoveryInspection: RecoveryInspectionResult | null = null;
-    if (orchestrator !== null) {
+    // A completed delivery has a receipt to audit, not a candidate to resume.
+    const completedDelivery = task.status === "completed" && binding?.executionMode === V05A_SUPERVISED_DELIVERY_MODE;
+    if (orchestrator !== null && !completedDelivery) {
       try {
         recoveryInspection = orchestrator.inspectRecovery(task.taskId, { readOnly: true });
       } catch {
@@ -2039,6 +2485,11 @@ export class WorkbenchTaskService {
     } else {
       cancelDisabledReason = "任务已处于终止状态，无需取消。";
     }
+    const supervisedHostAuth =
+      binding !== null && binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE
+        ? this.evaluateSupervisedHostAuthForTask(task, binding.project.id)
+        : null;
+    const supervisedHostAuthAllows = supervisedHostAuth === null ? true : supervisedHostAuth.authorized;
     let canResume = false;
     let resumeDisabledReason: string | null = null;
     if (inFlight) {
@@ -2049,6 +2500,10 @@ export class WorkbenchTaskService {
       resumeDisabledReason = "冻结配置快照缺失或完整性校验失败，禁止恢复执行。";
     } else if (isolatedLiveCheck !== null && !isolatedLiveCheck.ok) {
       resumeDisabledReason = isolatedLiveCheck.reason;
+    } else if (supervisedHostAuth !== null && !supervisedHostAuth.authorized) {
+      resumeDisabledReason = supervisedHostAuth.reason ?? "可信宿主未授权或已撤销受控真实交付授权，禁止恢复执行。";
+    } else if (completedDelivery) {
+      resumeDisabledReason = "交付已结束，不允许重复执行。";
     } else if (recoveryInspection === null) {
       resumeDisabledReason = "无法完成恢复前安全检查，禁止恢复执行。";
     } else if (!recoveryInspection.canResume) {
@@ -2111,19 +2566,31 @@ export class WorkbenchTaskService {
         fixtureDeliveryEligible: false,
         realDeliveryAuthorized: false,
       };
-    } else if (pushed !== null) {
-      const intact = validatePersistedDeliveryRecord(this.stateStore, pushed).ok;
+    } else if (pushed !== null || completedDelivery) {
+      const intact = pushed !== null && validatePersistedDeliveryRecord(this.stateStore, pushed).ok;
+      const evidenceValid = result.integrityValid && result.fixtureStatus === "passed" &&
+        finalCandidate !== null && evidenceAudit !== null && evidenceAudit.finalCandidateDiffCheck?.valid === true &&
+        !evidenceAudit.criticalInvalidCount && !evidenceAudit.collabReportError && !evidenceAudit.designReportError;
+      const isRealCliSupervised = task.configSnapshot["sourceMode"] === "real_cli" && task.configSnapshot["simulated"] === false;
+      const isFakeCliSupervised = task.configSnapshot["sourceMode"] === "fake_cli" && task.configSnapshot["simulated"] === true;
       const supervisedAuthorized =
         binding !== null &&
         binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE &&
         binding.authorization.realDelivery === true &&
-        task.configSnapshot["sourceMode"] === "real_cli" &&
-        task.configSnapshot["simulated"] === false;
+        (isRealCliSupervised || isFakeCliSupervised);
       result = {
         ...result,
-        simulated: !supervisedAuthorized,
+        simulated: !isRealCliSupervised,
         fixtureDeliveryEligible: false,
-        realDeliveryAuthorized: supervisedAuthorized && intact,
+        realDeliveryAuthorized: supervisedAuthorized && supervisedHostAuthAllows && intact && evidenceValid,
+        ...(completedDelivery && !evidenceValid && {
+          integrityValid: false,
+          fixtureStatus: null,
+          diagnostic: result.diagnostic ?? {
+            code: "critical_evidence_integrity_failed",
+            message: "已交付任务的必要证据未通过校验，请核查历史记录。",
+          },
+        }),
         ...(!intact && {
           integrityValid: false,
           fixtureStatus: null,
@@ -2212,13 +2679,22 @@ export class WorkbenchTaskService {
           binding !== null &&
           binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE &&
           binding.authorization.realDelivery === true &&
-          task.configSnapshot["sourceMode"] === "real_cli" &&
-          task.configSnapshot["simulated"] === false
+          ((task.configSnapshot["sourceMode"] === "real_cli" && task.configSnapshot["simulated"] === false) ||
+            (task.configSnapshot["sourceMode"] === "fake_cli" && task.configSnapshot["simulated"] === true))
         ) {
+          const isRealCliSupervised = task.configSnapshot["sourceMode"] === "real_cli" && task.configSnapshot["simulated"] === false;
           result = {
             ...result,
-            simulated: false,
-            realDeliveryAuthorized: true,
+            simulated: !isRealCliSupervised,
+            realDeliveryAuthorized: supervisedHostAuthAllows,
+            ...(!supervisedHostAuthAllows && supervisedHostAuth !== null
+              ? {
+                  diagnostic: {
+                    code: supervisedHostAuth.code ?? "supervised_delivery_authorization_revoked",
+                    message: supervisedHostAuth.reason ?? "可信宿主已撤销受控真实交付授权，禁止交付。",
+                  },
+                }
+              : {}),
           };
         }
       }
@@ -2282,7 +2758,7 @@ export class WorkbenchTaskService {
         inFlight,
         viewOnlyAfterRestart,
         notice: recoveryNotice,
-        verdict: effectiveRecoveryVerdict,
+        verdict: completedDelivery ? "already_terminal" : effectiveRecoveryVerdict,
         canResume,
         blockers: [...new Set(recoveryBlockers)],
         failureCodes: [...new Set(recoveryFailureCodes)],
@@ -2300,7 +2776,7 @@ export class WorkbenchTaskService {
                 reason: recoveryInspection.workspaceLease.reason,
                 expiresAt: recoveryInspection.workspaceLease.expiresAt,
               },
-        summary: recoveryInspection?.summary ?? null,
+        summary: completedDelivery ? "交付已结束，不执行自动或手动恢复。" : recoveryInspection?.summary ?? null,
       },
     };
   }
@@ -2413,9 +2889,16 @@ export class WorkbenchTaskService {
     readonly budgetPolicy: BudgetPolicyConfig;
     readonly keyHash: string;
     readonly requestDigest: string;
+    readonly supervised?: {
+      readonly sourceMode: "fake_cli" | "real_cli";
+      readonly roles: NonNullable<Evaluation["supervisedRoles"]>;
+      readonly hostAuth: SupervisedHostAuthEvaluation;
+      readonly remote?: InspectedRemote;
+    };
   }): Readonly<Record<string, unknown>> {
     const isIsolated = params.input.executionMode === V03C_EXECUTION_MODE;
-    const baselineRef = isIsolated ? params.project.headSha.toLowerCase() : computeDeliveryRecordsBaselineRef();
+    const isSupervised = params.input.executionMode === V05A_SUPERVISED_DELIVERY_MODE;
+    const baselineRef = (isIsolated || isSupervised) ? params.project.headSha.toLowerCase() : computeDeliveryRecordsBaselineRef();
     const roleMaxLaunches: Readonly<Record<AgentRole, number>> = {
       designer: params.resolution.roles.designer.config.maxLaunches,
       developer: params.resolution.roles.developer.config.maxLaunches,
@@ -2443,7 +2926,7 @@ export class WorkbenchTaskService {
       tempWorkspaceRoot: os.tmpdir(),
       faults: {},
     });
-    const acceptanceCriteria = isIsolated ? [] : [...V02B_FROZEN_ACCEPTANCE_CRITERIA];
+    const acceptanceCriteria = (isIsolated || isSupervised) ? [] : [...V02B_FROZEN_ACCEPTANCE_CRITERIA];
     const binding: StoredTaskBinding = {
       schemaVersion: V03B1_TASK_SCHEMA,
       taskId: params.taskId,
@@ -2453,8 +2936,12 @@ export class WorkbenchTaskService {
       constraints: params.input.constraints,
       executionMode: params.input.executionMode,
       fixture: {
-        kind: isIsolated ? "isolated_project_workspace" : "fictional_delivery_records",
-        rawRequirement: isIsolated ? params.input.requirement : V02B_DEFAULT_RAW_REQUIREMENT,
+        kind: isSupervised
+          ? "supervised_repository_workspace"
+          : isIsolated
+            ? "isolated_project_workspace"
+            : "fictional_delivery_records",
+        rawRequirement: (isIsolated || isSupervised) ? params.input.requirement : V02B_DEFAULT_RAW_REQUIREMENT,
         baselineRef,
         acceptanceCriteria,
       },
@@ -2471,21 +2958,29 @@ export class WorkbenchTaskService {
         policy: params.budgetPolicy,
       },
       idempotency: { keyHash: params.keyHash, requestDigest: params.requestDigest },
-      authorization: isIsolated
+      authorization: isSupervised
         ? {
             offlineFixtureExecution: false,
-            isolatedProjectPractice: true,
-            realExecution: false,
+            realExecution: true,
+            repositoryScriptExecution: params.project.hardLimits.allowRepositoryScriptExecution,
             registeredRepositoryModification: false,
-            repositoryScriptExecution: false,
-            realDelivery: false,
+            realDelivery: true,
           }
-        : {
-            offlineFixtureExecution: true,
-            realExecution: false,
-            registeredRepositoryModification: false,
-            realDelivery: false,
-          },
+        : isIsolated
+          ? {
+              offlineFixtureExecution: false,
+              isolatedProjectPractice: true,
+              realExecution: false,
+              registeredRepositoryModification: false,
+              repositoryScriptExecution: false,
+              realDelivery: false,
+            }
+          : {
+              offlineFixtureExecution: true,
+              realExecution: false,
+              registeredRepositoryModification: false,
+              realDelivery: false,
+            },
     };
     const practiceConfig: V03CIsolatedProjectConfig | undefined = isIsolated
       ? {
@@ -2505,6 +3000,34 @@ export class WorkbenchTaskService {
           localVerificationToolchain: V03C_LOCAL_TOOLCHAIN_ID,
         }
       : undefined;
+    if (isSupervised) {
+      const sourceMode = params.supervised?.sourceMode ?? "fake_cli";
+      const projectProfile = buildSupervisedProjectProfileBinding(params.project, params.input.constraints);
+      const roles = params.supervised?.roles;
+      if (!roles) throw new WorkbenchTaskError(409, "supervised_preflight_failed", "缺少可信角色预检快照。");
+      const supervisedHostAuth = {
+        schemaVersion: V05D_SUPERVISED_HOST_AUTH_SCHEMA,
+        authorizedBy: params.supervised?.hostAuth.authorizedBy ?? null,
+        authorizedAt: params.supervised?.hostAuth.authorizedAt ?? null,
+        projectId: params.project.id,
+        remoteName: params.supervised?.remote?.remoteName ?? (this.deliveryPolicy?.defaultRemoteName ?? "origin"),
+        remoteFingerprint: params.supervised?.remote?.remoteFingerprint ?? null,
+        ...(sourceMode === "fake_cli" ? { bareRootDigest: supervisedBareRootDigest(this.deliveryPolicy?.allowedBareRemoteRoot) } : {}),
+        sourceMode,
+      };
+      return {
+        ...base,
+        fixtureKind: "supervised_repository_workspace",
+        projectProfile,
+        roles,
+        supervisedHostAuth,
+        roleRequestedModels,
+        sourceMode,
+        simulated: sourceMode !== "real_cli",
+        v03b1BindingDigest: computeStoredBindingDigest(redactUnknown(binding)),
+        v03b1: binding,
+      };
+    }
     return {
       ...base,
       ...(isIsolated ? { fixtureKind: "isolated_project_workspace", v03cPractice: practiceConfig } : {}),
@@ -2531,6 +3054,64 @@ export class WorkbenchTaskService {
     }
   }
 
+  private buildSupervisedRunForTask(task: TaskRecord, projectId: string): SupervisedRepositoryRunInput {
+    const hostAuth = this.evaluateSupervisedHostAuthForTask(task, projectId);
+    if (hostAuth === null || !hostAuth.authorized) {
+      throw new WorkbenchTaskError(
+        403,
+        hostAuth?.code ?? "supervised_delivery_authorization_revoked",
+        hostAuth?.reason ?? "可信宿主未授权或已撤销受控真实交付授权，禁止执行或恢复。",
+      );
+    }
+    const executionCfg = this.supervisedDelivery?.execution;
+    if (executionCfg === undefined) {
+      throw new WorkbenchTaskError(409, "supervised_execution_backend_missing", "可信宿主未配置受控交付执行后端。");
+    }
+    const profile = parseProjectProfileBinding(task.configSnapshot);
+    const rawRoles = task.configSnapshot["roles"];
+    const rawHostAuth = task.configSnapshot["supervisedHostAuth"];
+    const rawSourceMode = task.configSnapshot["sourceMode"];
+    if (
+      profile === null ||
+      !isRecord(rawRoles) ||
+      !isRecord(rawHostAuth) ||
+      (rawSourceMode !== "fake_cli" && rawSourceMode !== "real_cli")
+    ) {
+      throw new WorkbenchTaskError(409, "binding_integrity_failed", "受控交付任务的冻结档案、角色快照或宿主授权记录不完整。");
+    }
+    if (executionCfg.external && !executionCfg.external.authorized) {
+      throw new WorkbenchTaskError(403, "supervised_execution_not_authorized", "四角色执行未获授权。");
+    }
+    if (executionCfg.kind !== rawSourceMode) {
+      throw new WorkbenchTaskError(
+        409,
+        "supervised_execution_mode_mismatch",
+        `当前可信宿主执行后端（${executionCfg.kind}）与任务冻结模式（${rawSourceMode}）不一致，禁止恢复执行。`,
+      );
+    }
+    const roles = rawRoles as Readonly<Record<AgentRole, SupervisedRepositoryRoleSnapshot>>;
+    const host = this.supervisedDelivery;
+    if (!host) throw new WorkbenchTaskError(403, "supervised_delivery_not_authorized", "缺少宿主授权。");
+    const grant = supervisedGrantVersion(host, projectId);
+    return {
+      sourceMode: rawSourceMode,
+      hostAuthorized: true,
+      isAuthorized: () => this.evaluateSupervisedHostAuthForTask(task, projectId)?.authorized === true &&
+        this.supervisedDelivery?.execution === executionCfg && executionCfg.external?.authorized !== false &&
+        grant === supervisedGrantVersion(host, projectId),
+      binding: profile,
+      roles,
+      supervisedHostAuth: rawHostAuth,
+      ...(executionCfg.kind === "fake_cli" && executionCfg.roleProvider !== undefined
+        ? { roleProvider: executionCfg.roleProvider }
+        : {}),
+      ...(executionCfg.external !== undefined ? { external: executionCfg.external } : {}),
+      ...(executionCfg.commandTimeoutMs !== undefined ? { commandTimeoutMs: executionCfg.commandTimeoutMs } : {}),
+      ...(executionCfg.casesTimeoutMs !== undefined ? { casesTimeoutMs: executionCfg.casesTimeoutMs } : {}),
+      ...(executionCfg.extraEnv !== undefined ? { extraEnv: executionCfg.extraEnv } : {}),
+    };
+  }
+
   private scheduleExecution(params: {
     readonly mode: "initial" | "resume";
     readonly taskId: string;
@@ -2541,6 +3122,7 @@ export class WorkbenchTaskService {
     readonly limits?: V02CLimits;
     readonly maxStagesToExecute?: number;
     readonly preAcquiredWorkspaceLeaseToken?: string;
+    readonly supervisedRun?: SupervisedRepositoryRunInput;
   }): void {
     if (this.inFlight.has(params.taskId)) {
       if (params.preAcquiredWorkspaceLeaseToken !== undefined) {
@@ -2568,9 +3150,10 @@ export class WorkbenchTaskService {
               ...(this.testHooks.afterStageCommitted !== undefined ? { afterStageCommitted: this.testHooks.afterStageCommitted } : {}),
             }
           : undefined;
+        let outcome: Awaited<ReturnType<typeof runV02CFourRoleTask>>;
         if (params.mode === "initial") {
           const limits = params.limits ?? DEFAULT_BUDGETS;
-          await runV02CFourRoleTask({
+          outcome = await runV02CFourRoleTask({
             taskId: params.taskId,
             stateDbPath: this.stateDbPath,
             evidenceBaseDir: params.taskEvidenceDir,
@@ -2587,11 +3170,12 @@ export class WorkbenchTaskService {
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
               ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
               : {}),
+            ...(params.supervisedRun !== undefined ? { supervisedRun: params.supervisedRun } : {}),
             ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
             ...(runHooks !== undefined ? { testHooks: runHooks } : {}),
           });
         } else {
-          await resumeV02CFourRoleTask({
+          outcome = await resumeV02CFourRoleTask({
             taskId: params.taskId,
             stateDbPath: this.stateDbPath,
             evidenceBaseDir: params.taskEvidenceDir,
@@ -2602,9 +3186,15 @@ export class WorkbenchTaskService {
             ...(params.preAcquiredWorkspaceLeaseToken !== undefined
               ? { preAcquiredWorkspaceLeaseToken: params.preAcquiredWorkspaceLeaseToken }
               : {}),
+            ...(params.supervisedRun !== undefined ? { supervisedRun: params.supervisedRun } : {}),
             ...(this.feishuDispatchPolicy !== undefined ? { feishuDispatchPolicy: this.feishuDispatchPolicy } : {}),
             ...(runHooks !== undefined ? { testHooks: runHooks } : {}),
           });
+        }
+        // Early preflight exits can return a report before the runner attaches to the persisted task.
+        if (params.supervisedRun && (outcome.report?.status === "blocked" || outcome.report?.status === "failed")) {
+          throw new WorkbenchTaskError(409, outcome.report.failureCode ?? "supervised_execution_blocked",
+            outcome.report.stopReason ?? "受控执行未通过预检。");
         }
       })
       .catch((error: unknown) => {
@@ -2619,9 +3209,9 @@ export class WorkbenchTaskService {
             const orchestrator = new V02COrchestrator(this.stateStore, task.evidenceDir, { now: this.now });
             orchestrator.markStopped(
               params.taskId,
-              "failed",
-              `离线 Mock 编排器调用异常：${redactText(safe.message)}`,
-              "workbench_task_runner_error",
+              task.status === "queued" || error instanceof WorkbenchTaskError ? "blocked" : "failed",
+              "任务执行中止：" + redactText(safe.message),
+              error instanceof WorkbenchTaskError ? error.code : "workbench_task_runner_error",
             );
           });
         } catch {
@@ -2666,6 +3256,16 @@ export class WorkbenchTaskService {
     }
 
     const evaluation = await this.evaluate(input);
+    if (
+      input.executionMode === V05A_SUPERVISED_DELIVERY_MODE &&
+      (evaluation.supervisedHostAuth === undefined || !evaluation.supervisedHostAuth.authorized)
+    ) {
+      throw new WorkbenchTaskError(
+        403,
+        evaluation.supervisedHostAuth?.code ?? "supervised_delivery_not_authorized",
+        evaluation.supervisedHostAuth?.reason ?? "可信宿主未授权受控真实交付，前端或客户端不可自授真实执行或真实交付权限。",
+      );
+    }
     const exactPathIssues = this.pathIsolationIssues(evaluation.project, taskId);
     if (exactPathIssues.length > 0) throw this.runtimePathOverlapError(exactPathIssues);
     if (input.expectedPreviewDigest !== evaluation.previewDigest) {
@@ -2680,16 +3280,22 @@ export class WorkbenchTaskService {
     }
 
     const isIsolated = input.executionMode === V03C_EXECUTION_MODE;
+    const isSupervised = input.executionMode === V05A_SUPERVISED_DELIVERY_MODE;
     const taskEvidenceDir = path.join(this.evidenceBaseDir, taskId);
     const workspaceParent = taskWorkspaceParent(taskId);
-    const workspaceKey = isIsolated ? `v03c-isolated-${taskId}` : `v03b1-offline-${taskId}`;
-    const taskBaselineRef = isIsolated ? evaluation.project.headSha.toLowerCase() : computeDeliveryRecordsBaselineRef();
-    const taskRawRequirement = isIsolated ? input.requirement : V02B_DEFAULT_RAW_REQUIREMENT;
+    const workspaceKey = isSupervised
+      ? `v05a-supervised-${taskId}`
+      : isIsolated
+        ? `v03c-isolated-${taskId}`
+        : `v03b1-offline-${taskId}`;
+    const taskBaselineRef = (isIsolated || isSupervised) ? evaluation.project.headSha.toLowerCase() : computeDeliveryRecordsBaselineRef();
+    const taskRawRequirement = (isIsolated || isSupervised) ? input.requirement : V02B_DEFAULT_RAW_REQUIREMENT;
     const snapshotRequest = {
       projectId: evaluation.project.id,
       ...(Object.keys(input.overrides).length > 0 ? { overrides: input.overrides } : {}),
       expectedPreviewDigest: evaluation.resolution.previewDigest,
     };
+    let supervisedRun: SupervisedRepositoryRunInput | undefined;
     let outcome: { readonly kind: "created" | "existing"; readonly task: TaskRecord };
     try {
       outcome = this.stateStore.runInTransactionWithConnection((connection) => {
@@ -2722,6 +3328,16 @@ export class WorkbenchTaskService {
           budgetPolicy: evaluation.budgetPolicy,
           keyHash,
           requestDigest,
+          ...(isSupervised && evaluation.supervisedHostAuth !== undefined && evaluation.supervisedSourceMode !== undefined && evaluation.supervisedRoles
+            ? {
+                supervised: {
+                  sourceMode: evaluation.supervisedSourceMode,
+                  roles: evaluation.supervisedRoles,
+                  hostAuth: evaluation.supervisedHostAuth,
+                  ...(evaluation.supervisedRemote !== undefined ? { remote: evaluation.supervisedRemote } : {}),
+                },
+              }
+            : {}),
         });
         const orchestrator = new V02COrchestrator(this.stateStore, taskEvidenceDir, { now: this.now });
         orchestrator.createTask({
@@ -2736,6 +3352,7 @@ export class WorkbenchTaskService {
         });
         const createdTask = this.readTask(taskId);
         if (createdTask === null) throw new Error(`Failed to reload committed task ${taskId}.`);
+        if (isSupervised) supervisedRun = this.buildSupervisedRunForTask(createdTask, evaluation.project.id);
         return { kind: "created" as const, task: createdTask };
       });
     } catch (error: unknown) {
@@ -2754,7 +3371,16 @@ export class WorkbenchTaskService {
       throw new WorkbenchTaskError(500, "task_creation_failed", `任务创建事务已回滚，未留下快照或任务：${redactText(safe.message)}`);
     }
     if (outcome.kind === "existing") return this.replayExistingTask(outcome.task, keyHash, requestDigest);
-    this.scheduleExecution({ mode: "initial", taskId, taskEvidenceDir, workspaceParent, workspaceKey, requirement: taskRawRequirement, limits: input.budgets });
+    this.scheduleExecution({
+      mode: "initial",
+      taskId,
+      taskEvidenceDir,
+      workspaceParent,
+      workspaceKey,
+      requirement: taskRawRequirement,
+      limits: input.budgets,
+      ...(supervisedRun !== undefined ? { supervisedRun } : {}),
+    });
     return { created: true, task: this.viewTask(this.loadTask(taskId)) };
   }
 
@@ -3140,6 +3766,22 @@ export class WorkbenchTaskService {
     if (pathIssues.length > 0) {
       throw this.runtimePathOverlapError(pathIssues);
     }
+    let supervisedRunForResume: SupervisedRepositoryRunInput | undefined;
+    if (beforeView.binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE) {
+      supervisedRunForResume = this.buildSupervisedRunForTask(task, beforeView.binding.project.id);
+      const resolved = await this.resolveProject(beforeView.binding.project.id);
+      if (
+        resolved.project.repositoryIdentity === null ||
+        !sameIdentity(resolved.project.repositoryIdentity, beforeView.binding.project.repositoryIdentity) ||
+        resolved.inspected.git.headSha !== beforeView.binding.project.headSha
+      ) {
+        throw new WorkbenchTaskError(
+          409,
+          "repository_identity_mismatch",
+          "已登记项目仓库身份或基线 HEAD 与受控交付任务冻结快照不一致，禁止恢复执行。",
+        );
+      }
+    }
     if (beforeView.binding.executionMode === V03C_EXECUTION_MODE) {
       await this.assertIsolatedProjectMatchesBinding(beforeView.binding, "恢复执行");
       if (this.inFlight.has(taskId)) {
@@ -3264,6 +3906,7 @@ export class WorkbenchTaskService {
         workspaceParent,
         workspaceKey: task.workspaceKey,
         preAcquiredWorkspaceLeaseToken: resumeTx.leaseToken,
+        ...(supervisedRunForResume !== undefined ? { supervisedRun: supervisedRunForResume } : {}),
       });
     } catch (error: unknown) {
       this.releasePreAcquiredLeaseIfActive(task.workspaceKey, resumeTx.leaseToken, taskId);

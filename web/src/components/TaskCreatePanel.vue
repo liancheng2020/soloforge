@@ -12,7 +12,7 @@ import {
   type RoleConfigPatch,
   type RoleResolution,
 } from "../configurationTypes";
-import type { TaskExecutionMode, TaskOverrideDraft, TaskPreview, TaskView } from "../taskTypes";
+import type { TaskExecutionMode, TaskOverrideDraft, TaskPreview, TaskView, WorkbenchCapabilitiesView } from "../taskTypes";
 import {
   loadPendingSubmissions,
   removePendingSubmission,
@@ -28,6 +28,7 @@ const props = defineProps<{
   projects: { id: string; name: string }[];
   initialProjectId: string | null;
   bundle: ConfigurationBundle;
+  capabilities?: WorkbenchCapabilitiesView | null;
 }>();
 const emit = defineEmits<{
   created: [task: TaskView];
@@ -414,12 +415,31 @@ async function startTask(): Promise<void> {
 }
 
 const selectedProjectName = computed(() => props.projects.find((item) => item.id === selectedProjectId.value)?.name ?? "未选择");
+const supervisedCapability = computed(() => props.capabilities?.supervisedDelivery ?? null);
+const supervisedAuthorizedForProject = computed(() => {
+  const cap = supervisedCapability.value;
+  if (cap === null || !cap.enabled || cap.revoked || cap.deliveryPolicyMode === "disabled") return false;
+  return selectedProjectId.value.length > 0 && cap.allowedProjectIds.includes(selectedProjectId.value);
+});
+const supervisedHostStatusText = computed(() => {
+  const cap = supervisedCapability.value;
+  if (cap === null || !cap.enabled) return "可信宿主受控交付：默认关闭（前端不可自授权限）";
+  if (cap.revoked) return `可信宿主受控交付：已撤销${cap.revocationReason ? `（${cap.revocationReason}）` : ""}`;
+  if (cap.deliveryPolicyMode === "disabled") return "可信宿主受控交付：交付策略为 disabled，禁止推送";
+  if (!supervisedAuthorizedForProject.value) return "可信宿主受控交付：当前项目未在可信宿主授权白名单内";
+  return `可信宿主已授权（${cap.authorizedBy ?? "trusted_host"} · ${cap.deliveryPolicyMode}）`;
+});
+watch([selectedProjectId, supervisedAuthorizedForProject], () => {
+  if (form.executionMode === "supervised_delivery" && !supervisedAuthorizedForProject.value) {
+    form.executionMode = "offline_mock_fixture";
+  }
+});
 </script>
 
 <template>
   <section class="panel task-create-panel" aria-labelledby="task-create-title">
-    <div class="panel-title"><div><p class="eyebrow">新建任务</p><h2 id="task-create-title">{{ form.executionMode === 'isolated_project_practice' ? '创建隔离项目演练' : '创建离线 Mock 演练' }}</h2></div><button type="button" aria-label="关闭新建任务" :disabled="submitting" @click="emit('cancel')">×</button></div>
-    <p class="lead">{{ form.executionMode === 'isolated_project_practice' ? '任务绑定已登记项目基线 HEAD、允许路径、四角色冻结配置与预算；在无远端受控临时副本上运行离线角色替身与受控本地验证，不修改登记仓库、不执行目标仓库脚本、不调用真实模型。' : '任务绑定已登记项目档案、四角色冻结配置、预算和基线；执行只使用临时虚构 deliveryFilter 副本，不启动真实 CLI、不调用模型、不修改登记仓库。' }}</p>
+    <div class="panel-title"><div><p class="eyebrow">新建任务</p><h2 id="task-create-title">{{ form.executionMode === 'supervised_delivery' ? '创建受控交付任务' : form.executionMode === 'isolated_project_practice' ? '创建隔离项目演练' : '创建离线 Mock 演练' }}</h2></div><button type="button" aria-label="关闭新建任务" :disabled="submitting" @click="emit('cancel')">×</button></div>
+    <p class="lead">{{ form.executionMode === 'supervised_delivery' ? '任务由可信宿主显式授权开启：在隔离临时副本中执行实现、项目验证命令与独立审查，绝不修改登记仓库原工作区；交付推送前仍须在交付器中逐项核对并人工勾选确认。' : form.executionMode === 'isolated_project_practice' ? '任务绑定已登记项目基线 HEAD、允许路径、四角色冻结配置与预算；在无远端受控临时副本上运行离线角色替身与受控本地验证，不修改登记仓库、不执行目标仓库脚本、不调用真实模型。' : '任务绑定已登记项目档案、四角色冻结配置、预算和基线；执行只使用临时虚构 deliveryFilter 副本，不启动真实 CLI、不调用模型、不修改登记仓库。' }}</p>
 
     <div v-if="error" class="inline-banner error" role="alert"><strong>任务检查或提交异常</strong><span>{{ error }}</span></div>
     <div v-if="staleNotice" class="inline-banner warn" role="alert"><strong>预览已过期</strong><span>{{ staleNotice }} 请重新检查并确认。</span></div>
@@ -443,12 +463,15 @@ const selectedProjectName = computed(() => props.projects.find((item) => item.id
           <select id="task-execution-mode" v-model="form.executionMode" :disabled="submitting">
             <option value="offline_mock_fixture">offline_mock_fixture · 离线 Mock 固定样例（默认）</option>
             <option value="isolated_project_practice">isolated_project_practice · 隔离项目演练（受控临时副本 + 本地验证）</option>
+            <option value="supervised_delivery" :disabled="!supervisedAuthorizedForProject">supervised_delivery · 受控交付闭环（{{ supervisedAuthorizedForProject ? '可信宿主已授权' : '需可信宿主授权 · 默认关闭' }}）</option>
           </select>
-          <small v-if="form.executionMode === 'isolated_project_practice'">从冻结基线 HEAD 建立无远端临时副本，离线角色替身产出真实项目文件差异并由受控本地工具链实测；不修改登记仓库、不执行目标仓库脚本、不调用真实模型。</small>
+          <small data-testid="supervised-host-auth-status">{{ supervisedHostStatusText }}</small>
+          <small v-if="form.executionMode === 'supervised_delivery'">受控交付仅在隔离临时副本中执行实现与项目验证命令并生成 verifiedCandidateTreeSha，通过独立审查后须在交付器中人工核对并勾选确认，才由 GitDeliverer 条件创建新分支并回写 completed。</small>
+          <small v-else-if="form.executionMode === 'isolated_project_practice'">从冻结基线 HEAD 建立无远端临时副本，离线角色替身产出真实项目文件差异并由受控本地工具链实测；不修改登记仓库、不执行目标仓库脚本、不调用真实模型。</small>
           <small v-else>默认模式仅演练内置 deliveryFilter 虚构样例，不读取或修改登记仓库业务文件。</small>
         </div>
         <div class="form-row"><label for="task-title">任务标题</label><input id="task-title" v-model="form.title" maxlength="120" :disabled="submitting" placeholder="例如：补全投递记录筛选并列演练" /></div>
-        <div class="form-row"><label for="task-requirement">自然语言需求</label><textarea id="task-requirement" v-model="form.requirement" rows="4" maxlength="8000" :disabled="submitting" placeholder="描述希望实现的目标与验收意图"></textarea><small>{{ form.executionMode === 'isolated_project_practice' ? '该需求将连同项目基线、允许路径与角色配置一起冻结并驱动隔离项目演练（先由设计定位入口并在需要时发起本地裁决）。' : '离线 Mock 固定只演练内置 deliveryFilter 样例；这里的需求会冻结为任务意图并显示，不驱动真实项目代码。' }}</small></div>
+        <div class="form-row"><label for="task-requirement">自然语言需求</label><textarea id="task-requirement" v-model="form.requirement" rows="4" maxlength="8000" :disabled="submitting" placeholder="描述希望实现的目标与验收意图"></textarea><small>{{ form.executionMode === 'supervised_delivery' ? '需求将用于实际项目候选的设计、实现与验证。请核对允许范围及脚本和模型权限。' : form.executionMode === 'isolated_project_practice' ? '该需求将连同项目基线、允许路径与角色配置一起冻结并驱动隔离项目演练（先由设计定位入口并在需要时发起本地裁决）。' : '离线 Mock 固定只演练内置 deliveryFilter 样例；这里的需求会冻结为任务意图并显示，不驱动真实项目代码。' }}</small></div>
         <div class="form-row"><label for="task-constraints">补充约束（可选）</label><textarea id="task-constraints" v-model="form.constraints" rows="2" maxlength="4000" :disabled="submitting" placeholder="例如：不修改禁止路径、不增加外部依赖"></textarea></div>
       </section>
 
@@ -491,14 +514,14 @@ const selectedProjectName = computed(() => props.projects.find((item) => item.id
     </div>
 
     <section v-if="preview" class="preview-panel" aria-labelledby="task-preview-title">
-      <div class="preview-title"><div><p class="eyebrow">启动前确认</p><h2 id="task-preview-title">{{ preview.request.title }}</h2></div><span class="status-chip" :class="preview.checks.canCreate ? 'ok' : 'bad'">{{ preview.checks.canCreate ? (preview.execution.mode === 'isolated_project_practice' ? '可创建隔离项目演练' : '可创建离线演练') : '被阻断' }}</span></div>
+      <div class="preview-title"><div><p class="eyebrow">启动前确认</p><h2 id="task-preview-title">{{ preview.request.title }}</h2></div><span class="status-chip" :class="preview.checks.canCreate ? 'ok' : 'bad'">{{ preview.checks.canCreate ? (preview.execution.mode === 'supervised_delivery' ? '可创建受控交付任务' : preview.execution.mode === 'isolated_project_practice' ? '可创建隔离项目演练' : '可创建离线演练') : '被阻断' }}</span></div>
 
-      <div class="offline-disclosure"><strong>{{ preview.execution.label }}</strong><span>{{ preview.execution.description }}</span><small>{{ preview.execution.mode === 'isolated_project_practice' ? '隔离临时副本 · 离线角色替身 · 受控本地验证（不执行目标仓库脚本） · 不修改登记仓库 · 不调用真实模型 · realDeliveryAuthorized=false' : '不触碰登记仓库业务文件 · 不启动真实 CLI · 不调用模型 · 不代表真实执行成功或正式交付授权' }}</small></div>
+      <div class="offline-disclosure" data-testid="preview-execution-disclosure"><strong>{{ preview.execution.label }}</strong><span>{{ preview.execution.description }}</span><small>{{ preview.execution.mode === 'supervised_delivery' ? `受控交付闭环 · 隔离临时副本 · ${preview.execution.realDeliveryAuthorized ? '可信宿主已授权交付' : '交付授权未就绪'} · 远端：${preview.execution.remoteCheck ? `${preview.execution.remoteCheck.remoteName} (${preview.execution.remoteCheck.remoteUrlDisplay ?? '未配置'})` : '未检查'} · 推送前仍需人工核对与确认` : preview.execution.mode === 'isolated_project_practice' ? '隔离临时副本 · 离线角色替身 · 受控本地验证（不执行目标仓库脚本） · 不修改登记仓库 · 不调用真实模型 · realDeliveryAuthorized=false' : '不触碰登记仓库业务文件 · 不启动真实 CLI · 不调用模型 · 不代表真实执行成功或正式交付授权' }}</small></div>
 
       <div class="preview-grid">
-        <article class="subpanel"><h3>项目与基线</h3><dl><dt>项目</dt><dd>{{ preview.project.name }} <code>{{ preview.project.path }}</code></dd><dt>分支 / HEAD</dt><dd><code>{{ preview.project.branch ?? 'detached HEAD' }}</code> @ <code>{{ shortSha(preview.project.headSha) }}</code></dd><dt>工作区</dt><dd>{{ preview.project.dirty ? `存在 ${String(preview.project.changedFileCount)} 项未提交变更（不自动清理）` : '干净' }}</dd><dt>检查命令</dt><dd><code>{{ preview.project.commands.typecheck ?? '未配置' }}</code><br /><code>{{ preview.project.commands.test ?? '未配置' }}</code><br /><code>{{ preview.project.commands.build ?? '未配置' }}</code></dd><dt>允许修改范围</dt><dd><code>{{ preview.project.allowedPaths.join(' · ') || '未设置' }}</code></dd><dt>禁止路径</dt><dd><code>{{ preview.project.forbiddenPaths.join(' · ') || '仅硬性保护范围' }}</code></dd><dt>硬性边界</dt><dd>禁止外发内容 · 禁止自动安装依赖 · 禁止执行仓库脚本</dd></dl></article>
+        <article class="subpanel"><h3>项目与基线</h3><dl><dt>项目</dt><dd>{{ preview.project.name }} <code>{{ preview.project.path }}</code></dd><dt>分支 / HEAD</dt><dd><code>{{ preview.project.branch ?? 'detached HEAD' }}</code> @ <code>{{ shortSha(preview.project.headSha) }}</code></dd><dt>工作区</dt><dd>{{ preview.project.dirty ? `存在 ${String(preview.project.changedFileCount)} 项未提交变更（不自动清理）` : '干净' }}</dd><dt>检查命令</dt><dd><code>{{ preview.project.commands.typecheck ?? '未配置' }}</code><br /><code>{{ preview.project.commands.test ?? '未配置' }}</code><br /><code>{{ preview.project.commands.build ?? '未配置' }}</code></dd><dt>允许修改范围</dt><dd><code>{{ preview.project.allowedPaths.join(' · ') || '未设置' }}</code></dd><dt>禁止路径</dt><dd><code>{{ preview.project.forbiddenPaths.join(' · ') || '仅硬性保护范围' }}</code></dd><dt>硬性边界</dt><dd>{{ preview.project.hardLimits.allowOutboundRepoContent ? '允许向获准模型外发内容' : '禁止外发内容' }} · 禁止自动安装依赖 · {{ preview.project.hardLimits.allowRepositoryScriptExecution ? '允许在隔离副本执行项目验证脚本' : '禁止执行仓库脚本' }}</dd></dl></article>
 
-        <article class="subpanel"><h3>冻结配置摘要</h3><dl><dt>模板</dt><dd>{{ preview.configuration.template.name }} v{{ preview.configuration.template.configVersion }}</dd><dt>独立性策略</dt><dd><code>{{ preview.configuration.independencePolicy }}</code></dd><dt>预览摘要</dt><dd><code>{{ preview.previewDigest }}</code></dd><dt>真实会话核验</dt><dd>{{ preview.configuration.independence.executionFacts.observed ? '已有测试事实' : '未真实执行（离线 Mock 不冒充证据）' }}</dd><dt>连接可用性</dt><dd><code>{{ preview.configuration.checks.connectionAvailability }}</code> · 未探测</dd></dl></article>
+        <article class="subpanel"><h3>冻结配置摘要</h3><dl><dt>模板</dt><dd>{{ preview.configuration.template.name }} v{{ preview.configuration.template.configVersion }}</dd><dt>独立性策略</dt><dd><code>{{ preview.configuration.independencePolicy }}</code></dd><dt>预览摘要</dt><dd><code>{{ preview.previewDigest }}</code></dd><dt>真实会话核验</dt><dd>{{ preview.configuration.independence.executionFacts.observed ? '已有测试事实' : '尚无真实执行证据' }}</dd><dt>连接可用性</dt><dd><code>{{ preview.configuration.checks.connectionAvailability }}</code> · 未探测</dd></dl></article>
       </div>
 
       <div class="role-preview-grid">
@@ -518,16 +541,16 @@ const selectedProjectName = computed(() => props.projects.find((item) => item.id
       </div>
 
       <div class="preview-grid">
-        <article class="subpanel" data-testid="preview-budgets-panel"><h3>预算与计数口径</h3><dl><dt>单阶段 / 累计</dt><dd>{{ minutes(preview.budgets.limits.maxStageMs) }} / {{ minutes(preview.budgets.limits.maxTaskMs) }}</dd><dt>角色启动总上限</dt><dd>{{ preview.budgets.limits.maxRoleStarts }} 次</dd><dt>角色级上限</dt><dd>Designer {{ preview.budgets.roleMaxLaunches.designer }} · Tester {{ preview.budgets.roleMaxLaunches.tester }} · Developer {{ preview.budgets.roleMaxLaunches.developer }} · Reviewer {{ preview.budgets.roleMaxLaunches.reviewer }}</dd><dt>开发返工上限</dt><dd>{{ preview.budgets.limits.maxReworkRounds }} 轮（不含首次）</dd><dt>安全重试上限</dt><dd>{{ preview.budgets.limits.maxSafeRetries }} 次（只读瞬时故障）</dd><dt>裁决等待有效期</dt><dd>{{ Math.round(preview.budgets.limits.decisionTtlMs / 3600000) }} 小时（等待期间不计执行耗时、不轮询模型，到期原审批失效）</dd><dt>金额上限护栏</dt><dd data-testid="preview-budget-guardrail">{{ preview.budgets.guardrail?.enforcementMode === 'strict_monetary' ? '严格金额预算' : '次数与时间限额' }} · 硬性金额上限{{ preview.budgets.guardrail?.hardCapEnforced ? '已强制' : '未强制（禁止严格金额预算无人值守）' }}{{ preview.budgets.guardrail?.policyNote ? `；${preview.budgets.guardrail.policyNote}` : '' }}</dd><dt>CLI 启动</dt><dd>{{ preview.budgets.accounting.cliLaunches.value }} · {{ preview.budgets.accounting.cliLaunches.note }}</dd><dt>模型 API 请求</dt><dd>{{ preview.budgets.accounting.modelApiRequests.value }} · {{ preview.budgets.accounting.modelApiRequests.note }}</dd><dt>Token</dt><dd>unknown · {{ preview.budgets.accounting.tokenUsage.note }}</dd><dt>费用</dt><dd>unknown · {{ preview.budgets.accounting.cost.note }}</dd></dl></article>
-        <article class="subpanel"><h3>{{ preview.execution.mode === 'isolated_project_practice' ? '冻结需求、权限与未核验项' : '任务意图与固定演练样例' }}</h3><dl><dt>需求</dt><dd class="multiline">{{ preview.request.requirement }}</dd><dt>补充约束</dt><dd class="multiline">{{ preview.request.constraints ?? '未填写' }}</dd><dt>{{ preview.execution.mode === 'isolated_project_practice' ? '实际执行输入' : '实际演练样例' }}</dt><dd class="multiline">{{ preview.execution.fixtureRequirement }}</dd><template v-if="preview.execution.unverifiedItems && preview.execution.unverifiedItems.length > 0"><dt>未核验项</dt><dd>{{ preview.execution.unverifiedItems.join('；') }}</dd></template></dl></article>
+        <article class="subpanel" data-testid="preview-budgets-panel"><h3>预算与计数口径</h3><dl><dt>单阶段 / 累计</dt><dd>{{ minutes(preview.budgets.limits.maxStageMs) }} / {{ minutes(preview.budgets.limits.maxTaskMs) }}</dd><dt>角色启动总上限</dt><dd>{{ preview.budgets.limits.maxRoleStarts }} 次</dd><dt>角色级上限</dt><dd>Designer {{ preview.budgets.roleMaxLaunches.designer }} · Tester {{ preview.budgets.roleMaxLaunches.tester }} · Developer {{ preview.budgets.roleMaxLaunches.developer }} · Reviewer {{ preview.budgets.roleMaxLaunches.reviewer }}</dd><dt>开发返工上限</dt><dd>{{ preview.budgets.limits.maxReworkRounds }} 轮（不含首次）</dd><dt>安全重试上限</dt><dd>{{ preview.budgets.limits.maxSafeRetries }} 次（只读瞬时故障）</dd><dt>裁决等待有效期</dt><dd>{{ Math.round(preview.budgets.limits.decisionTtlMs / 3600000) }} 小时（等待期间不计执行耗时、不轮询模型，到期原审批失效）</dd><dt>金额上限护栏</dt><dd data-testid="preview-budget-guardrail">{{ preview.budgets.guardrail?.enforcementMode === 'strict_monetary' ? '严格金额预算' : '次数与时间限额' }} · 硬性金额上限{{ preview.budgets.guardrail?.hardCapEnforced ? '已强制' : '未强制（禁止严格金额预算无人值守）' }}{{ preview.budgets.guardrail?.policyNote ? `；${preview.budgets.guardrail.policyNote}` : '' }}</dd><dt>CLI 启动</dt><dd>{{ preview.budgets.accounting.cliLaunches.value ?? 'unknown' }} · {{ preview.budgets.accounting.cliLaunches.note }}</dd><dt>模型 API 请求</dt><dd>{{ preview.budgets.accounting.modelApiRequests.value ?? 'unknown' }} · {{ preview.budgets.accounting.modelApiRequests.note }}</dd><dt>Token</dt><dd>unknown · {{ preview.budgets.accounting.tokenUsage.note }}</dd><dt>费用</dt><dd>unknown · {{ preview.budgets.accounting.cost.note }}</dd></dl></article>
+        <article class="subpanel"><h3>{{ preview.execution.mode !== 'offline_mock_fixture' ? '冻结需求、权限与未核验项' : '任务意图与固定演练样例' }}</h3><dl><dt>需求</dt><dd class="multiline">{{ preview.request.requirement }}</dd><dt>补充约束</dt><dd class="multiline">{{ preview.request.constraints ?? '未填写' }}</dd><dt>{{ preview.execution.mode !== 'offline_mock_fixture' ? '实际执行输入' : '实际演练样例' }}</dt><dd class="multiline">{{ preview.execution.fixtureRequirement }}</dd><template v-if="preview.execution.unverifiedItems && preview.execution.unverifiedItems.length > 0"><dt>未核验项</dt><dd>{{ preview.execution.unverifiedItems.join('；') }}</dd></template></dl></article>
       </div>
 
       <div v-if="preview.checks.blockers.length > 0" class="blockers" role="alert"><strong>启动被阻断</strong><ul><li v-for="item in preview.checks.blockers" :key="item">{{ item }}</li></ul></div>
       <div v-if="preview.checks.warnings.length > 0" class="warnings"><strong>明确提示</strong><ul><li v-for="item in preview.checks.warnings" :key="item">{{ item }}</li></ul></div>
 
       <div class="confirm-box">
-        <label class="confirm-check"><input v-model="confirmed" type="checkbox" :disabled="!preview.checks.canCreate || submitting" /><span>{{ preview.execution.mode === 'isolated_project_practice' ? '我已确认以上项目、基线 HEAD、需求、允许修改范围、角色配置、预算护栏与隔离项目演练模式，并明确接受上述次数与时间限额（工具无法强制金额上限时禁止严格金额预算无人值守）：仅在无远端受控临时副本运行离线角色替身与受控本地验证工具，不修改登记仓库、不执行目标仓库脚本、不调用真实模型，realDeliveryAuthorized=false。' : '我已确认以上项目、需求、角色配置、预算护栏和执行模式，并明确接受上述次数与时间限额（工具无法强制金额上限时禁止严格金额预算无人值守）：本次仅为离线 Mock 演练，不修改登记仓库、不调用真实模型，也不构成正式交付授权。' }}</span></label>
-        <div class="actions"><button type="button" :disabled="checking || submitting" @click="checkPreview">重新检查</button><button type="button" class="primary" :disabled="!preview.checks.canCreate || !confirmed || submitting || checking" @click="startTask">{{ submitting ? '正在创建并启动…' : preview.execution.mode === 'isolated_project_practice' ? '确认并启动隔离项目演练' : '确认并启动离线 Mock 演练' }}</button></div>
+        <label class="confirm-check"><input v-model="confirmed" type="checkbox" :disabled="!preview.checks.canCreate || submitting" /><span>{{ preview.execution.mode === 'supervised_delivery' ? '我已确认以上项目、基线 HEAD、需求、允许修改范围、角色配置、预算护栏、可信宿主授权与远端策略，并明确接受上述次数与时间限额：所有实现与项目验证均在隔离临时副本中执行，绝不修改登记仓库原工作区；交付推送前仍须在交付器中逐项核对并再次勾选确认。' : preview.execution.mode === 'isolated_project_practice' ? '我已确认以上项目、基线 HEAD、需求、允许修改范围、角色配置、预算护栏与隔离项目演练模式，并明确接受上述次数与时间限额（工具无法强制金额上限时禁止严格金额预算无人值守）：仅在无远端受控临时副本运行离线角色替身与受控本地验证工具，不修改登记仓库、不执行目标仓库脚本、不调用真实模型，realDeliveryAuthorized=false。' : '我已确认以上项目、需求、角色配置、预算护栏和执行模式，并明确接受上述次数与时间限额（工具无法强制金额上限时禁止严格金额预算无人值守）：本次仅为离线 Mock 演练，不修改登记仓库、不调用真实模型，也不构成正式交付授权。' }}</span></label>
+        <div class="actions"><button type="button" :disabled="checking || submitting" @click="checkPreview">重新检查</button><button type="button" class="primary" :disabled="!preview.checks.canCreate || !confirmed || submitting || checking" @click="startTask">{{ submitting ? '正在创建并启动…' : preview.execution.mode === 'supervised_delivery' ? '确认并启动受控交付任务' : preview.execution.mode === 'isolated_project_practice' ? '确认并启动隔离项目演练' : '确认并启动离线 Mock 演练' }}</button></div>
       </div>
     </section>
   </section>

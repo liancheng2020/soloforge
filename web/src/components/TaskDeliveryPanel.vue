@@ -11,7 +11,9 @@ import { apiRequest, ApiRequestError } from "../workbenchApi";
 const props = defineProps<{
   taskId: string;
   taskStatus: string;
+  profileDrill?: boolean;
   stateVersion: number;
+  refreshNonce?: number;
 }>();
 
 const emit = defineEmits<{
@@ -42,6 +44,8 @@ const confirmedRetry = ref<string | null>(null);
 const attemptNonce = ref(createAttemptNonce());
 const retryAttemptNonce = ref(createAttemptNonce());
 
+const readOnlyDrill = computed(() => props.profileDrill || preview.value?.localProfileDrill === true);
+
 const draftDirty = computed(() => {
   if (preview.value === null) return false;
   return (
@@ -54,7 +58,7 @@ const canClickExecute = computed(() => {
   const p = preview.value;
   if (p === null) return false;
   return (
-    p.canDeliver &&
+    !readOnlyDrill.value && p.canDeliver &&
     p.realDeliveryAuthorized &&
     !draftDirty.value &&
     humanConfirmed.value &&
@@ -87,7 +91,7 @@ watch(preview, (current) => {
 const retryIdentity = computed(() => {
   const active = activeInspectionDelivery.value;
   const current = preview.value;
-  if (!active?.canRetrySameCommit || !active.retryToken || active.taskId !== props.taskId ||
+  if (readOnlyDrill.value || !active?.canRetrySameCommit || !active.retryToken || active.taskId !== props.taskId ||
       !current?.repository.remoteAllowedByPolicy || current.repository.remoteFingerprint !== active.remoteFingerprint ||
       current.target.targetRef !== active.targetRef || current.target.remoteBranchState !== "absent") return null;
   return JSON.stringify([
@@ -187,8 +191,10 @@ function syncDraftFromPreview(next: DeliveryPreviewView): void {
   resetRetryConfirmation();
 }
 
+let previewSequence = 0;
 async function loadDeliveryPreview(preserveDraft = false, preserveError = false): Promise<void> {
   const taskId = props.taskId;
+  const sequence = ++previewSequence;
   resetRetryConfirmation();
   loading.value = true;
   if (!preserveError) {
@@ -198,16 +204,17 @@ async function loadDeliveryPreview(preserveDraft = false, preserveError = false)
     const res = await apiRequest<{ delivery: DeliveryPreviewView }>(
       `/api/tasks/${encodeURIComponent(taskId)}/delivery`,
     );
-    if (props.taskId !== taskId) return;
+    if (sequence !== previewSequence || props.taskId !== taskId) return;
     preview.value = res.delivery;
     if (!preserveDraft) {
       syncDraftFromPreview(res.delivery);
     }
   } catch (error: unknown) {
-    if (props.taskId !== taskId) return;
+    if (sequence !== previewSequence || props.taskId !== taskId) return;
+    preview.value = null;
     errorMessage.value = error instanceof Error ? error.message : "加载交付面板失败。";
   } finally {
-    if (props.taskId === taskId) {
+    if (sequence === previewSequence && props.taskId === taskId) {
       loading.value = false;
     }
   }
@@ -216,6 +223,7 @@ async function loadDeliveryPreview(preserveDraft = false, preserveError = false)
 async function recheckDeliverySnapshot(): Promise<void> {
   const taskId = props.taskId;
   if (deliveryBusy.value) return;
+  const sequence = ++previewSequence;
   resetRetryConfirmation();
   checking.value = true;
   errorMessage.value = null;
@@ -234,11 +242,11 @@ async function recheckDeliverySnapshot(): Promise<void> {
         }),
       },
     );
-    if (props.taskId !== taskId) return;
+    if (sequence !== previewSequence || props.taskId !== taskId) return;
     preview.value = res.delivery;
     draftBranch.value = res.delivery.target.targetBranch;
     draftMessage.value = res.delivery.commit.commitMessage;
-    statusMessage.value = res.delivery.canDeliver
+    statusMessage.value = readOnlyDrill.value ? "已重新核对离线演练快照，未执行提交或推送。" : res.delivery.canDeliver
       ? "已重新核对交付快照（零副作用），可勾选确认后提交并推送。"
       : "已重新核对交付快照，当前存在阻断项，尚不可执行推送。";
   } catch (error: unknown) {
@@ -403,10 +411,11 @@ watch([draftBranch, draftMessage], () => {
 });
 
 watch(
-  () => [props.taskId, props.taskStatus, props.stateVersion] as const,
+  () => [props.taskId, props.taskStatus, props.stateVersion, props.refreshNonce] as const,
   ([nextId], prev) => {
     const sameTask = prev !== undefined && nextId === prev[0];
-    if (!sameTask) {
+    if (!sameTask || props.refreshNonce !== prev?.[3]) {
+      humanConfirmed.value = false;
       statusMessage.value = null;
       preview.value = null;
     }
@@ -420,8 +429,9 @@ watch(
   <section class="delivery-workbench-panel" data-testid="git-delivery-panel">
     <header class="delivery-panel-header">
       <div class="delivery-panel-title">
-        <h4>Git 交付器与人工确认（V05-A）</h4>
-        <p class="delivery-panel-subtitle">
+        <h4 v-if="readOnlyDrill" data-testid="profile-drill-readonly">临时裸库演练 · 只读核对</h4>
+        <h4 v-else>Git 交付器与人工确认（V05-A）</h4>
+        <p v-if="!readOnlyDrill" class="delivery-panel-subtitle">
           打开面板与重新核对仅执行只读校验（零提交、零推送）；仅在人工勾选确认并点击“提交并推送”后才由独立交付器在隔离副本生成提交并创建远端新分支。
         </p>
       </div>
@@ -448,9 +458,25 @@ watch(
     <template v-else-if="preview">
       <div class="delivery-meta-strip">
         <span class="meta-chip" :class="preview.realDeliveryAuthorized ? 'chip-ok' : 'chip-warn'" data-testid="delivery-auth-chip">
-          {{ preview.realDeliveryAuthorized ? "✓ 已具备程序交付授权" : "⊘ 未授权真实交付" }}
+          {{ preview.latestDelivery?.status === "pushed" ? "交付已结束 · 只读核对" : preview.realDeliveryAuthorized ? "✓ 已具备程序交付授权" : "⊘ 未授权真实交付" }}
         </span>
         <span class="meta-chip" data-testid="delivery-policy-chip">交付策略：{{ preview.policyMode }}</span>
+        <span
+          v-if="preview.hostAuthorization"
+          class="meta-chip"
+          :class="preview.hostAuthorization.authorized ? 'chip-ok' : 'chip-warn'"
+          data-testid="delivery-host-auth-chip"
+        >
+          {{ preview.hostAuthorization.authorized ? `宿主授权：有效${preview.hostAuthorization.authorizedBy ? ` (${preview.hostAuthorization.authorizedBy})` : ''}` : preview.hostAuthorization.revoked ? '宿主授权：已撤销' : '宿主授权：未开启' }}
+        </span>
+        <span
+          v-if="preview.credentialStatus && preview.credentialStatus.mode !== 'none'"
+          class="meta-chip"
+          :class="preview.credentialStatus.configured && !preview.credentialStatus.diagnostic ? 'chip-ok' : 'chip-warn'"
+          data-testid="delivery-credential-chip"
+        >
+          凭据：{{ preview.credentialStatus.mode }} ({{ preview.credentialStatus.envVarName ?? '未配置' }} · {{ preview.credentialStatus.configured && !preview.credentialStatus.diagnostic ? '就绪' : '不可用' }})
+        </span>
         <span class="meta-chip">预览副作用：零（仅核对）</span>
         <span class="meta-chip mono">快照摘要：{{ shortSha(preview.snapshotDigest) }}</span>
       </div>
@@ -460,7 +486,7 @@ watch(
         class="delivery-pushed-banner"
         data-testid="delivery-pushed-banner"
       >
-        <strong>✓ 已完成 Git 交付</strong>
+        <strong>{{ readOnlyDrill ? '✓ 临时裸库演练已完成' : '✓ 已完成 Git 交付' }}</strong>
         <div class="pushed-meta">
           <span>提交 SHA：<code class="mono">{{ preview.latestDelivery.commitSha }}</code></span>
           <span>远端分支：<code class="mono">{{ preview.latestDelivery.remoteName }}/{{ preview.latestDelivery.targetBranch }}</code></span>
@@ -523,7 +549,7 @@ watch(
           <span v-if="!recordCorrupted">远端核查 SHA：<code class="mono">{{ activeInspectionDelivery.remoteHeadSha || "未确认 / 不存在" }}</code></span>
           <span v-if="!recordCorrupted && activeInspectionDelivery.remoteCheckAt">最近核查：{{ activeInspectionDelivery.remoteCheckAt }}</span>
         </div>
-        <div v-if="!recordCorrupted" class="inspection-actions">
+        <div v-if="!readOnlyDrill && !recordCorrupted" class="inspection-actions">
           <button
             type="button"
             class="secondary-btn"
@@ -595,7 +621,8 @@ watch(
             <div><dt>候选编号</dt><dd class="mono">{{ preview.candidate.candidateId || "—" }}（第 {{ preview.candidate.candidateRound ?? "—" }} 轮）</dd></div>
             <div><dt>候选树 SHA</dt><dd class="mono break-all">{{ preview.candidate.candidateTreeSha || preview.candidate.candidateTreeError || "—" }}</dd></div>
             <div><dt>证据指纹</dt><dd class="mono">{{ shortSha(preview.candidate.evidenceFingerprint) }}</dd></div>
-            <div><dt>授权复核</dt><dd>{{ preview.candidate.authorizationPassed ? "✓ 通过" : preview.candidate.authorizationReason }}</dd></div>
+            <div v-if="preview.latestDelivery?.status === 'pushed'"><dt>再次交付</dt><dd>已推送，禁止重复交付</dd></div>
+            <div v-else><dt>授权复核</dt><dd>{{ preview.candidate.authorizationPassed ? "✓ 通过" : preview.candidate.authorizationReason }}</dd></div>
           </dl>
         </div>
 
@@ -617,7 +644,12 @@ watch(
         </div>
       </div>
 
-      <div class="delivery-form-card">
+      <div v-if="readOnlyDrill" class="delivery-form-card">
+        <h5>演练目标分支</h5>
+        <code class="mono break-all">{{ preview.target.targetBranch }}</code>
+        <p>{{ preview.commit.commitMessage }}</p>
+      </div>
+      <div v-else class="delivery-form-card">
         <h5>交付参数与人工确认</h5>
         <p class="untouched-note">{{ preview.repository.userRepoUntouchedNote }}</p>
 
