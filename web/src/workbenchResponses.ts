@@ -707,7 +707,7 @@ const deliveryRecord = fieldsOf<DeliveryRecordView>({
   candidateDigest: text, candidateTreeSha: text, baselineSha: text, remoteName: text, remoteUrlDisplay: text,
   remoteFingerprint: text, targetBranch: text, targetRef: text, commitMessage: text, commitMessageSha256: digest,
   commitSha: nullable(text), bundleRelPath: nullable(text), status: deliveryStatus, remoteHeadSha: nullable(text),
-  remoteCheckAt: nullable(text), failureCode: nullable(text), failureMessage: nullable(text),
+  remoteCheckAt: nullable(text), retryToken: nullable(text), failureCode: nullable(text), failureMessage: nullable(text),
   canRetrySameCommit: flag, createdAt: text, updatedAt: text, pushedAt: nullable(text),
 });
 const deliveryPreview = fieldsOf<DeliveryPreviewView>({
@@ -752,7 +752,7 @@ const deliveryExecuteResponse = fieldsOf<DeliveryExecuteResponse>({
 });
 const deliveryReconcileOutcome: Check = v =>
   v === "no_delivery" || v === "already_pushed" || v === "reconciled_pushed" ||
-  v === "remote_absent_retryable" || v === "remote_conflict" || v === "remote_unreachable";
+  v === "bundle_invalid" || v === "remote_absent_retryable" || v === "remote_conflict" || v === "remote_unreachable";
 const deliveryReconcileResponse = fieldsOf<DeliveryReconcileResponse>({
   outcome: deliveryReconcileOutcome, reason: text, delivery: nullable(deliveryRecord), preview: deliveryPreview,
 });

@@ -226,6 +226,7 @@ const reviewStateConflict = computed(() => {
     rt.configuration.valid !== pt.configuration.valid ||
     rt.result.available !== pt.result.available ||
     rt.result.integrityValid !== pt.result.integrityValid ||
+    rt.result.realDeliveryAuthorized !== pt.result.realDeliveryAuthorized ||
     rt.result.fixtureStatus !== pt.result.fixtureStatus ||
     rt.result.fixtureDeliveryEligible !== pt.result.fixtureDeliveryEligible ||
     (rt.result.diagnostic?.code ?? null) !== (pt.result.diagnostic?.code ?? null) ||
@@ -242,6 +243,21 @@ const reviewPendingVerification = computed(
 const reviewStale = computed(() => reviewError.value !== null || reviewStateConflict.value || reviewPendingVerification.value);
 const canRenderReviewPanels = computed(() => hasMatchingReview.value && !reviewStale.value);
 const freshReview = computed<TaskReviewBundle | null>(() => (canRenderReviewPanels.value ? review.value : null));
+
+// A read-only delivery refresh can discover damage without changing the task version.
+const damagedDeliveryTaskId = ref<string | null>(null);
+const deliveryDamaged = computed(() =>
+  damagedDeliveryTaskId.value === props.task.taskId ||
+  props.task.result.diagnostic?.code === "delivery_record_corrupted" ||
+  (hasMatchingReview.value && review.value?.task.result.diagnostic?.code === "delivery_record_corrupted"),
+);
+function onRecordIntegrity(taskId: string, corrupted: boolean): void {
+  if (taskId !== props.task.taskId) return;
+  damagedDeliveryTaskId.value = corrupted ? taskId : null;
+  if (corrupted !== (props.task.result.diagnostic?.code === "delivery_record_corrupted")) {
+    void onDeliveryUpdated();
+  }
+}
 
 const effectiveTask = computed<TaskView>(() => {
   const pt = props.task;
@@ -707,9 +723,9 @@ async function onDeliveryUpdated(): Promise<void> {
       emit("taskUpdated", refreshed.task);
     }
   } catch {
-    // Fall through to retryReview sync.
+    // Fall through to retryReviewSync.
   }
-  await retryReview();
+  await retryReviewSync();
 }
 
 watch(reviewStale, (stale) => {
@@ -740,6 +756,7 @@ watch(
     () => props.task.configuration.valid,
     () => props.task.result.available,
     () => props.task.result.integrityValid,
+    () => props.task.result.realDeliveryAuthorized,
     () => props.task.result.fixtureStatus,
     () => props.task.result.fixtureDeliveryEligible,
     () => props.task.result.diagnostic?.code ?? "",
@@ -805,7 +822,9 @@ onBeforeUnmount(() => {
         >
           {{ effectiveTask.result.fixtureDeliveryEligible ? '✓ 离线可交付' : (reviewPendingVerification && props.task.result.fixtureDeliveryEligible ? '○ 待审阅核验' : '✕ 离线不可交付') }}
         </span>
+        <span v-if="deliveryDamaged" class="status-chip bad">真实交付待核查 · 未授权</span>
         <span
+          v-else
           class="status-chip"
           :class="effectiveTask.result.realDeliveryAuthorized ? 'ok' : 'locked'"
         >
@@ -991,17 +1010,18 @@ onBeforeUnmount(() => {
     </section>
 
     <section
-      v-else-if="activeTab === 'delivery' && freshReview"
+      v-else-if="activeTab === 'delivery'"
       id="review-panel-delivery"
       role="tabpanel"
       aria-labelledby="review-tab-delivery"
       class="tab-panel"
     >
-      <TaskDeliverySummarySection :summary="freshReview.deliverySummary" />
+      <TaskDeliverySummarySection v-if="freshReview" :summary="freshReview.deliverySummary" :record-corrupted="deliveryDamaged" />
       <TaskDeliveryPanel
         :task-id="effectiveTask.taskId"
         :task-status="effectiveTask.status"
         :state-version="effectiveTask.stateVersion"
+        @record-integrity="onRecordIntegrity"
         @updated="onDeliveryUpdated"
       />
     </section>

@@ -807,12 +807,17 @@ export async function applyDeliveredPatchToCleanWorkspace(
     };
   }
 
+  const nullDevice = process.platform === "win32" ? "NUL" : "/dev/null";
   const applyExec = await executeProcess({
     executable: "git",
-    args: ["apply", "--whitespace=nowarn", "-"],
+    args: ["-c", `core.hooksPath=${nullDevice}`, "apply", "--whitespace=nowarn", "-"],
     cwd: cleanRealRoot,
     env: {
       GIT_CEILING_DIRECTORIES: path.dirname(cleanRealRoot),
+      GIT_CONFIG_GLOBAL: nullDevice,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0",
+      LC_ALL: "C",
     },
     stdin: options.patchText,
     timeoutMs: options.timeoutMs ?? 15_000,

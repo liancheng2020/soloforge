@@ -1226,7 +1226,14 @@ function parseDeliveryExecuteBody(body: Record<string, unknown>): DeliveryExecut
 function parseDeliveryRetryPushBody(body: Record<string, unknown>): DeliveryRetryPushRequest {
   assertAllowedBodyKeys(
     body,
-    new Set(["humanConfirmed", "deliveryId", "expectedCommitSha", "expectedRemoteFingerprint", "expectedTargetBranch"]),
+    new Set([
+      "humanConfirmed",
+      "deliveryId",
+      "expectedCommitSha",
+      "expectedRemoteFingerprint",
+      "expectedTargetBranch",
+      "expectedRetryToken",
+    ]),
   );
   if (body["humanConfirmed"] !== true) {
     throw new WorkbenchError(400, "human_confirmation_required", "重推同一提交必须由用户明确确认（humanConfirmed: true）。");
@@ -1237,6 +1244,7 @@ function parseDeliveryRetryPushBody(body: Record<string, unknown>): DeliveryRetr
     expectedCommitSha: requireStringField(body, "expectedCommitSha"),
     expectedRemoteFingerprint: requireStringField(body, "expectedRemoteFingerprint"),
     expectedTargetBranch: requireStringField(body, "expectedTargetBranch"),
+    expectedRetryToken: requireStringField(body, "expectedRetryToken"),
   };
 }
 
@@ -1549,7 +1557,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
       evidenceBaseDir: resolvedEvidenceBaseDir,
       getProject: (projectId) => {
         const proj = store.get(projectId);
-        return proj === null ? null : { id: proj.id, name: proj.name, rootPath: proj.rootPath };
+        return proj === null ? null : { id: proj.id, name: proj.name, rootPath: proj.git.rootPath };
       },
       getReviewBundle: (taskId) => reviewService.getReview(taskId),
       ...(options.delivery !== undefined ? { policy: options.delivery } : {}),

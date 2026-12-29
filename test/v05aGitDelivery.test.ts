@@ -56,7 +56,7 @@ function openDelivererHarness(
     evidenceBaseDir: ws.evidenceBaseDir,
     getProject: (id) => {
       const proj = store.get(id);
-      return proj === null ? null : { id: proj.id, name: proj.name, rootPath: proj.rootPath };
+      return proj === null ? null : { id: proj.id, name: proj.name, rootPath: proj.git.rootPath };
     },
     getReviewBundle: (taskId) => reviewService.getReview(taskId),
     policy: policy ?? {
@@ -553,6 +553,7 @@ describe("V05-A independent Git deliverer & temporary bare remote E2E", () => {
               expectedCommitSha: originalCommitSha,
               expectedRemoteFingerprint: committedRow.remoteFingerprint,
               expectedTargetBranch: committedRow.targetBranch,
+              expectedRetryToken: "rtok-unverified-placeholder",
             }),
           (err: unknown) => err instanceof GitDeliveryError && err.status === 409 && err.code === "delivery_reconcile_required",
         );
@@ -560,6 +561,7 @@ describe("V05-A independent Git deliverer & temporary bare remote E2E", () => {
         const recB = await restartedB.deliverer.reconcile(taskB.taskId);
         assert.equal(recB.outcome, "remote_absent_retryable");
         assert.equal(recB.delivery?.canRetrySameCommit, true);
+        assert.ok(recB.delivery?.retryToken);
 
         const retried = await restartedB.deliverer.retryPush(taskB.taskId, "idem-verified-retry", {
           humanConfirmed: true,
@@ -567,6 +569,7 @@ describe("V05-A independent Git deliverer & temporary bare remote E2E", () => {
           expectedCommitSha: originalCommitSha,
           expectedRemoteFingerprint: committedRow.remoteFingerprint,
           expectedTargetBranch: committedRow.targetBranch,
+          expectedRetryToken: recB.delivery!.retryToken!,
         });
         assert.equal(retried.delivery.status, "pushed");
         assert.equal(retried.delivery.commitSha, originalCommitSha);
@@ -612,6 +615,7 @@ describe("V05-A independent Git deliverer & temporary bare remote E2E", () => {
               expectedCommitSha: rowC.commitSha!,
               expectedRemoteFingerprint: rowC.remoteFingerprint,
               expectedTargetBranch: rowC.targetBranch,
+              expectedRetryToken: "rtok-conflict-placeholder",
             }),
           (err: unknown) => err instanceof GitDeliveryError && err.status === 409 && err.code === "delivery_reconcile_required",
         );

@@ -1918,6 +1918,7 @@ export class WorkbenchReviewService {
         "project_head_changed",
         "project_branch_changed",
         "project_baseline_missing",
+        "delivery_record_corrupted",
       ].includes(taskView.result.diagnostic.code)
     ) {
       activeBlockers.push(redactText(taskView.result.diagnostic.message));
@@ -2245,9 +2246,11 @@ export class WorkbenchReviewService {
         },
         remainingRisks: [...new Set(remainingRisks)],
         unmetConditions,
-        authorizationBasis: finalCandidateDetail !== null
-          ? redactText(finalCandidateDetail.threeWayGate.orchestratorAuthorization.reason)
-          : "当前需求版本尚未生成封存候选，无有效授权依据。",
+        authorizationBasis: taskView.result.diagnostic?.code === "delivery_record_corrupted"
+          ? taskView.result.diagnostic.message
+          : finalCandidateDetail !== null
+            ? redactText(finalCandidateDetail.threeWayGate.orchestratorAuthorization.reason)
+            : "当前需求版本尚未生成封存候选，无有效授权依据。",
         targetBranch: isSupervisedDelivery
           ? buildDefaultDeliveryBranch(task.taskId, taskView.title)
           : isIsolatedPractice

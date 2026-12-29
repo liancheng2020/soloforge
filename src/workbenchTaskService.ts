@@ -4,7 +4,7 @@ import type { ReadonlyDto } from "../shared/contracts/readonly.js";
 import { canonicalJson } from "../shared/canonicalJson.js";
 import { V03B1_EXECUTION_MODE, V05A_SUPERVISED_DELIVERY_MODE } from "../shared/contracts/task.js";
 export { V03B1_EXECUTION_MODE, V05A_SUPERVISED_DELIVERY_MODE };
-import { hasPushedGitDelivery, recoverInterruptedGitDeliveriesOnStartup } from "./delivery/deliveryStore.js";
+import { getPushedGitDelivery, recoverInterruptedGitDeliveriesOnStartup, validatePersistedDeliveryRecord } from "./delivery/deliveryStore.js";
 import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { rmdir } from "node:fs/promises";
@@ -2072,6 +2072,7 @@ export class WorkbenchTaskService {
         : effectiveRecoveryVerdict === "needs_inspection"
           ? `恢复前安全检查未通过：${recoveryBlockers[0] ?? recoveryInspection?.summary ?? "存在待核查阻断项。"}`
           : null;
+    const pushed = task.status === "completed" ? getPushedGitDelivery(this.stateStore, task.taskId) : null;
     let result: WorkbenchTaskView["result"] = detail === null
       ? {
           available: false, integrityValid: false, simulated: true, fixtureStatus: null,
@@ -2110,8 +2111,10 @@ export class WorkbenchTaskService {
         fixtureDeliveryEligible: false,
         realDeliveryAuthorized: false,
       };
-    } else if (task.status === "completed" && hasPushedGitDelivery(this.stateStore, task.taskId)) {
+    } else if (pushed !== null) {
+      const intact = validatePersistedDeliveryRecord(this.stateStore, pushed).ok;
       const supervisedAuthorized =
+        binding !== null &&
         binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE &&
         binding.authorization.realDelivery === true &&
         task.configSnapshot["sourceMode"] === "real_cli" &&
@@ -2120,7 +2123,15 @@ export class WorkbenchTaskService {
         ...result,
         simulated: !supervisedAuthorized,
         fixtureDeliveryEligible: false,
-        realDeliveryAuthorized: supervisedAuthorized,
+        realDeliveryAuthorized: supervisedAuthorized && intact,
+        ...(!intact && {
+          integrityValid: false,
+          fixtureStatus: null,
+          diagnostic: {
+            code: "delivery_record_corrupted",
+            message: "历史交付记录完整性校验失败，已撤销交付授权，请人工核查。",
+          },
+        }),
       };
     } else if (task.status !== "ready_for_delivery") {
       if (result.available || result.fixtureDeliveryEligible) {
@@ -2198,6 +2209,7 @@ export class WorkbenchTaskService {
             },
           };
         } else if (
+          binding !== null &&
           binding.executionMode === V05A_SUPERVISED_DELIVERY_MODE &&
           binding.authorization.realDelivery === true &&
           task.configSnapshot["sourceMode"] === "real_cli" &&

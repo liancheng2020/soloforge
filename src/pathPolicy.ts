@@ -442,6 +442,34 @@ export function resolveTaskPathPolicy(
       };
     }
   }
+  if (isRecord(rawBinding) && rawBinding["executionMode"] === "supervised_delivery" && isRecord(rawBinding["project"])) {
+    const project = rawBinding["project"];
+    const allowed = asStringArray(project["allowedPaths"]);
+    const hardLimits = isRecord(project["hardLimits"]) ? project["hardLimits"] : null;
+    const protectedPaths = hardLimits !== null ? asStringArray(hardLimits["protectedPaths"]) : null;
+    const forbidden = Array.isArray(project["forbiddenPaths"])
+      && project["forbiddenPaths"].every((item) => typeof item === "string")
+      ? (project["forbiddenPaths"] as readonly string[])
+      : [];
+    if (allowed !== null && allowed.length > 0 && protectedPaths !== null) {
+      const applied = applyConstraintsToPathPolicy(
+        { allowedPaths: allowed, forbiddenPaths: forbidden, protectedPaths },
+        rawConstraints,
+      );
+      return {
+        isIsolatedProject: true,
+        allowedPaths: allowed,
+        forbiddenPaths: forbidden,
+        protectedPaths,
+        effectiveAllowedPaths: applied.effectiveAllowedPaths,
+        effectiveForbiddenPaths: applied.effectiveForbiddenPaths,
+        hasAllowlistConstraint: applied.hasAllowlistConstraint,
+        constraintError: applied.constraintError,
+        parsedConstraints: applied.parsedConstraints,
+        constraints: applied.parsedConstraints.raw,
+      };
+    }
+  }
   const emptyParsed = parseIsolatedTaskConstraints(null);
   return {
     isIsolatedProject: false,

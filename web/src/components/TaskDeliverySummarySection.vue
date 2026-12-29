@@ -4,6 +4,7 @@ import type { ReviewDeliverySummary } from "../reviewTypes";
 
 const props = defineProps<{
   summary: ReviewDeliverySummary;
+  recordCorrupted: boolean;
 }>();
 
 const copyStatus = ref<"idle" | "copied" | "failed">("idle");
@@ -65,9 +66,14 @@ async function copyCommitMessage(): Promise<void> {
       <div class="elig-card" :class="summary.fixtureDeliveryEligible ? 'ok' : 'bad'">
         <span>fixtureDeliveryEligible · 本地待推送预览资格</span>
         <strong>{{ summary.fixtureDeliveryEligible ? (summary.targetBranch ? '✓ 满足（隔离项目本地待推送预览）' : '✓ 满足（仅限离线 Mock 样例）') : '✕ 不满足' }}</strong>
-        <p>{{ summary.authorizationBasis }}</p>
+        <p v-if="!recordCorrupted">{{ summary.authorizationBasis }}</p>
       </div>
-      <div class="elig-card" :class="summary.realDeliveryAuthorized ? 'ok' : 'locked'">
+      <div v-if="recordCorrupted" class="elig-card bad">
+        <span>realDeliveryAuthorized · 真实仓库交付授权</span>
+        <strong>⊘ false（交付记录校验失败，待人工核查）</strong>
+        <p>已保留历史记录。核查完成前禁止重复提交或推送。</p>
+      </div>
+      <div v-else class="elig-card" :class="summary.realDeliveryAuthorized ? 'ok' : 'locked'">
         <span>realDeliveryAuthorized · 真实仓库交付授权</span>
         <strong v-if="summary.realDeliveryAuthorized">✓ true（程序门禁已通过，须在下方交付器人工确认后提交并推送）</strong>
         <strong v-else>⊘ false（仅到本地待推送预览，固定禁止真实推送）</strong>

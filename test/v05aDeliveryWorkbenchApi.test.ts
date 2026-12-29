@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type { TaskView } from "../shared/contracts/task.js";
+import type { TaskReviewBundle } from "../shared/contracts/review.js";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import type {
@@ -234,6 +237,37 @@ describe("V05-A Workbench Delivery HTTP API", () => {
       const reviewAfter = await apiJson(server.url, `/api/tasks/${seeded.taskId}/review`, { cookie });
       assert.equal(reviewAfter.status, 200);
       assert.equal(validWorkbenchResponse(`/api/tasks/${seeded.taskId}/review`, "GET", reviewAfter.json), true);
+      const taskPath = `/api/tasks/${seeded.taskId}`;
+      const checkAuthorization = async (expected: boolean) => {
+        const task = (await apiJson(server.url, taskPath, { cookie })).json["task"] as TaskView;
+        const review = (await apiJson(server.url, taskPath + "/review", { cookie })).json["review"] as TaskReviewBundle;
+        const preview = (await apiJson(server.url, taskPath + "/delivery", { cookie })).json["delivery"] as DeliveryPreviewView;
+        for (const view of [task, review.task]) {
+          assert.equal(view.status, "completed");
+          assert.equal(view.result.realDeliveryAuthorized, expected);
+          assert.equal(view.result.simulated, false);
+          if (!expected) assert.equal(view.result.diagnostic?.code, "delivery_record_corrupted");
+        }
+        assert.equal(review.deliverySummary.realDeliveryAuthorized, expected);
+        assert.equal(preview.realDeliveryAuthorized, expected);
+        assert.equal(preview.canDeliver, false);
+        if (!expected) assert.match(review.deliverySummary.authorizationBasis, /人工核查/);
+        assert.equal(listBareRemoteBranches(ws.bareRemoteDir).get(`refs/heads/${customBranch}`), execData.delivery.commitSha);
+      };
+      const db = new DatabaseSync(ws.dbPath);
+      try {
+        assert.ok(execData.delivery.commitSha);
+        await checkAuthorization(true);
+        for (const field of ["commit_sha", "remote_head_sha"]) {
+          const change = db.prepare(`UPDATE git_deliveries SET ${field} = ? WHERE task_id = ? AND status = 'pushed'`);
+          assert.equal(change.run(ws.baselineSha, seeded.taskId).changes, 1);
+          await checkAuthorization(false);
+          assert.equal(change.run(execData.delivery.commitSha, seeded.taskId).changes, 1);
+        }
+        await checkAuthorization(true);
+      } finally {
+        db.close();
+      }
       assert.deepEqual(captureRepoState(ws.userRepoDir), repoBefore);
     } finally {
       await server.close();
@@ -328,6 +362,7 @@ describe("V05-A Workbench Delivery HTTP API", () => {
       const recData = recRes.json as unknown as DeliveryReconcileResponse;
       assert.equal(recData.outcome, "remote_absent_retryable");
       assert.equal(recData.delivery?.canRetrySameCommit, true);
+      assert.ok(recData.delivery?.retryToken);
 
       const retryRes = await apiJson(server2.url, `/api/tasks/${seeded.taskId}/delivery/retry-push`, {
         method: "POST",
@@ -339,6 +374,7 @@ describe("V05-A Workbench Delivery HTTP API", () => {
           expectedCommitSha: originalCommitSha,
           expectedRemoteFingerprint: remoteFingerprint,
           expectedTargetBranch: targetBranch,
+          expectedRetryToken: recData.delivery!.retryToken!,
         },
       });
       assert.equal(retryRes.status, 200);

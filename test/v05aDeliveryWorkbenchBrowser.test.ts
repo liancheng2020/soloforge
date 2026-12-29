@@ -31,7 +31,9 @@ async function assertNoHorizontalOverflow(page: Page, label: string): Promise<vo
 }
 
 describe("V05-A Workbench Delivery Browser E2E (desktop 1440px & mobile 390px)", () => {
-  it("renders delivery panel with zero pre-confirm side effects, edits & rechecks, delivers to temp bare remote, blocks offline drills, and passes 390px layout check", async () => {
+  it("renders delivery panel with zero pre-confirm side effects, edits & rechecks, delivers to temp bare remote, blocks offline drills, and passes 390px layout check", async (t) => {
+    const browser = await launchBrowser(t);
+    if (browser === null) return;
     const ws = await createV05ATestWorkspace({ withDirtyUserRepo: true, projectName: "V05A 浏览器交付演练项目" });
     const server = await startWorkbenchServer({
       host: "127.0.0.1",
@@ -46,7 +48,6 @@ describe("V05-A Workbench Delivery Browser E2E (desktop 1440px & mobile 390px)",
         allowedBareRemoteRoot: ws.rootDir,
       },
     });
-    const browser = await launchBrowser();
     let desktopCtx: BrowserContext | null = null;
     let desktopPage: Page | null = null;
     let mobileCtx: BrowserContext | null = null;

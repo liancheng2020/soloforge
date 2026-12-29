@@ -16,6 +16,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "updated"): void;
+  (e: "recordIntegrity", taskId: string, corrupted: boolean): void;
 }>();
 
 const preview = ref<DeliveryPreviewView | null>(null);
@@ -27,10 +28,19 @@ const retrying = ref(false);
 const errorMessage = ref<string | null>(null);
 const statusMessage = ref<string | null>(null);
 
+function createAttemptNonce(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 const draftBranch = ref("");
 const draftMessage = ref("");
 const humanConfirmed = ref(false);
-const retryConfirmed = ref(false);
+const deliveryBusy = computed(() =>
+  loading.value || checking.value || executing.value || reconciling.value || retrying.value,
+);
+const confirmedRetry = ref<string | null>(null);
+const attemptNonce = ref(createAttemptNonce());
+const retryAttemptNonce = ref(createAttemptNonce());
 
 const draftDirty = computed(() => {
   if (preview.value === null) return false;
@@ -57,8 +67,54 @@ const canClickExecute = computed(() => {
 const activeInspectionDelivery = computed<DeliveryRecordView | null>(() => {
   const active = preview.value?.activeDelivery ?? null;
   if (active === null) return null;
-  if (active.status === "needs_inspection" || active.status === "pushing" || active.status === "committed") {
+  if (
+    active.status === "needs_inspection" ||
+    active.status === "pushing" ||
+    active.status === "committed" ||
+    active.status === "intent"
+  ) {
     return active;
+  }
+  return null;
+});
+
+const recordCorrupted = computed(() => activeInspectionDelivery.value?.failureCode === "delivery_record_corrupted");
+
+watch(preview, (current) => {
+  if (current) emit("recordIntegrity", current.taskId, recordCorrupted.value);
+});
+
+const retryIdentity = computed(() => {
+  const active = activeInspectionDelivery.value;
+  const current = preview.value;
+  if (!active?.canRetrySameCommit || !active.retryToken || active.taskId !== props.taskId ||
+      !current?.repository.remoteAllowedByPolicy || current.repository.remoteFingerprint !== active.remoteFingerprint ||
+      current.target.targetRef !== active.targetRef || current.target.remoteBranchState !== "absent") return null;
+  return JSON.stringify([
+    active.taskId, active.deliveryId, active.commitSha, active.remoteFingerprint,
+    active.targetBranch, active.targetRef, active.retryToken,
+  ]);
+});
+
+const retryConfirmed = computed({
+  get: () => confirmedRetry.value !== null && confirmedRetry.value === retryIdentity.value,
+  set: (checked: boolean) => {
+    confirmedRetry.value = checked && !deliveryBusy.value ? retryIdentity.value : null;
+  },
+});
+
+function resetRetryConfirmation(): void {
+  confirmedRetry.value = null;
+  retryAttemptNonce.value = createAttemptNonce();
+}
+
+watch(retryIdentity, resetRetryConfirmation, { flush: "sync" });
+
+const latestFailedDelivery = computed<DeliveryRecordView | null>(() => {
+  if (activeInspectionDelivery.value !== null) return null;
+  const latest = preview.value?.latestDelivery ?? null;
+  if (latest !== null && latest.status === "failed") {
+    return latest;
   }
   return null;
 });
@@ -85,6 +141,31 @@ function statusLabel(status: DeliveryRecordView["status"]): string {
   }
 }
 
+function inspectionGuidance(record: DeliveryRecordView): string {
+  if (record.canRetrySameCommit) {
+    return "已核查远端分支不存在且本地提交包完整：可人工勾选下方确认后重推同一持久化提交（不生成第二个提交）。";
+  }
+  switch (record.failureCode) {
+    case "delivery_reconcile_required":
+      return "请核对原目标和当前权限，再点击“核查远端分支状态”。";
+    case "delivery_remote_conflict":
+      return "远端同名分支已存在不同提交，严禁覆盖或强推。请人工排查远端分支与提交内容后决定后续处理。";
+    case "delivery_remote_changed_after_push":
+      return "推送已发生写入后远端分支出现变更，系统已保留原提交并禁止重新生成提交。请先核查远端分支历史再决定人工处理。";
+    case "delivery_record_corrupted":
+      return "持久化交付记录完整性校验异常，已禁止继续写入或核销，请人工排查本地状态库。";
+    case "delivery_remote_unreachable":
+      return "当前无法访问远端核验分支 SHA，状态保持待核查。请恢复远端连通性后再次点击“核查远端分支状态”。";
+    case "delivery_remote_mismatch":
+      return "远端地址或指纹与交付记录不一致，禁止自动核销或重推。请人工核对仓库远端配置。";
+    case "delivery_bundle_missing":
+    case "delivery_bundle_invalid":
+      return "本地提交包缺失、已变化或校验失败。请先检查提交包，再点击“核查远端分支状态”并重新确认。";
+    default:
+      return "推送结果未知或进程曾中断。必须先点击“核查远端分支状态（ls-remote）”核对远端 SHA，禁止盲目重推或生成第二个提交。";
+  }
+}
+
 function remoteBranchStateLabel(state: DeliveryPreviewView["target"]["remoteBranchState"]): string {
   switch (state) {
     case "absent":
@@ -102,13 +183,17 @@ function syncDraftFromPreview(next: DeliveryPreviewView): void {
   draftBranch.value = next.target.targetBranch;
   draftMessage.value = next.commit.commitMessage;
   humanConfirmed.value = false;
-  retryConfirmed.value = false;
+  attemptNonce.value = createAttemptNonce();
+  resetRetryConfirmation();
 }
 
-async function loadDeliveryPreview(preserveDraft = false): Promise<void> {
+async function loadDeliveryPreview(preserveDraft = false, preserveError = false): Promise<void> {
   const taskId = props.taskId;
+  resetRetryConfirmation();
   loading.value = true;
-  errorMessage.value = null;
+  if (!preserveError) {
+    errorMessage.value = null;
+  }
   try {
     const res = await apiRequest<{ delivery: DeliveryPreviewView }>(
       `/api/tasks/${encodeURIComponent(taskId)}/delivery`,
@@ -130,10 +215,13 @@ async function loadDeliveryPreview(preserveDraft = false): Promise<void> {
 
 async function recheckDeliverySnapshot(): Promise<void> {
   const taskId = props.taskId;
+  if (deliveryBusy.value) return;
+  resetRetryConfirmation();
   checking.value = true;
   errorMessage.value = null;
   statusMessage.value = null;
   humanConfirmed.value = false;
+  attemptNonce.value = createAttemptNonce();
   try {
     const res = await apiRequest<{ delivery: DeliveryPreviewView }>(
       `/api/tasks/${encodeURIComponent(taskId)}/delivery/preview`,
@@ -177,7 +265,7 @@ async function executeDelivery(): Promise<void> {
   executing.value = true;
   errorMessage.value = null;
   statusMessage.value = null;
-  const idempotencyKey = `dlv-${props.taskId}-${current.snapshotDigest.slice(0, 24)}`;
+  const idempotencyKey = `dlv-${props.taskId}-${current.snapshotDigest.slice(0, 16)}-${attemptNonce.value}`;
   try {
     const res = await apiRequest<DeliveryExecuteResponse>(
       `/api/tasks/${encodeURIComponent(props.taskId)}/delivery/execute`,
@@ -204,18 +292,23 @@ async function executeDelivery(): Promise<void> {
     );
     preview.value = res.preview;
     syncDraftFromPreview(res.preview);
-    statusMessage.value = res.idempotentReplay
-      ? `幂等命中已有交付记录：提交 ${shortSha(res.delivery.commitSha)} 已推送至 ${res.delivery.targetBranch}。`
-      : `交付成功：提交 ${shortSha(res.delivery.commitSha)} 已推送至 ${res.delivery.remoteName}/${res.delivery.targetBranch}。`;
+    if (res.delivery.status === "pushed") {
+      statusMessage.value = res.idempotentReplay
+        ? `幂等命中已有交付记录：提交 ${shortSha(res.delivery.commitSha)} 已推送至 ${res.delivery.targetBranch}。`
+        : `交付成功：提交 ${shortSha(res.delivery.commitSha)} 已推送至 ${res.delivery.remoteName}/${res.delivery.targetBranch}。`;
+    } else {
+      statusMessage.value = `交付状态更新：${statusLabel(res.delivery.status)}。`;
+    }
     emit("updated");
   } catch (error: unknown) {
     humanConfirmed.value = false;
+    attemptNonce.value = createAttemptNonce();
     if (error instanceof ApiRequestError) {
       errorMessage.value = error.message;
     } else {
       errorMessage.value = error instanceof Error ? error.message : "提交并推送失败，请刷新核查远端状态。";
     }
-    await loadDeliveryPreview(true);
+    await loadDeliveryPreview(true, true);
     emit("updated");
   } finally {
     executing.value = false;
@@ -223,22 +316,30 @@ async function executeDelivery(): Promise<void> {
 }
 
 async function reconcileDelivery(): Promise<void> {
+  if (deliveryBusy.value) return;
+  const taskId = props.taskId;
   reconciling.value = true;
   errorMessage.value = null;
   statusMessage.value = null;
-  retryConfirmed.value = false;
+  resetRetryConfirmation();
   try {
     const res = await apiRequest<DeliveryReconcileResponse>(
-      `/api/tasks/${encodeURIComponent(props.taskId)}/delivery/reconcile`,
+      `/api/tasks/${encodeURIComponent(taskId)}/delivery/reconcile`,
       {
         method: "POST",
         body: JSON.stringify({}),
       },
     );
+    if (props.taskId !== taskId) return;
     preview.value = res.preview;
-    statusMessage.value = res.reason;
+    if (res.outcome === "remote_conflict" || res.outcome === "remote_unreachable" || res.outcome === "bundle_invalid") {
+      errorMessage.value = res.reason;
+    } else {
+      statusMessage.value = res.reason;
+    }
     emit("updated");
   } catch (error: unknown) {
+    if (props.taskId !== taskId) return;
     errorMessage.value = error instanceof Error ? error.message : "核查远端状态失败。";
   } finally {
     reconciling.value = false;
@@ -247,17 +348,27 @@ async function reconcileDelivery(): Promise<void> {
 
 async function retrySameCommitPush(): Promise<void> {
   const active = activeInspectionDelivery.value;
-  if (active === null || !active.canRetrySameCommit || !active.commitSha || !retryConfirmed.value) return;
+  if (
+    deliveryBusy.value ||
+    active === null ||
+    !active.canRetrySameCommit ||
+    !active.commitSha ||
+    !active.retryToken ||
+    !retryConfirmed.value
+  ) {
+    return;
+  }
+  const taskId = props.taskId;
   retrying.value = true;
   errorMessage.value = null;
   statusMessage.value = null;
   try {
     const res = await apiRequest<DeliveryExecuteResponse>(
-      `/api/tasks/${encodeURIComponent(props.taskId)}/delivery/retry-push`,
+      `/api/tasks/${encodeURIComponent(taskId)}/delivery/retry-push`,
       {
         method: "POST",
         headers: {
-          "Idempotency-Key": `retry-${active.deliveryId}-${active.commitSha.slice(0, 12)}`,
+          "Idempotency-Key": `retry-${active.deliveryId}-${active.commitSha.slice(0, 12)}-${retryAttemptNonce.value}`,
         },
         body: JSON.stringify({
           humanConfirmed: true,
@@ -265,17 +376,20 @@ async function retrySameCommitPush(): Promise<void> {
           expectedCommitSha: active.commitSha,
           expectedRemoteFingerprint: active.remoteFingerprint,
           expectedTargetBranch: active.targetBranch,
+          expectedRetryToken: active.retryToken,
         }),
       },
     );
+    if (props.taskId !== taskId) return;
     preview.value = res.preview;
     syncDraftFromPreview(res.preview);
     statusMessage.value = `重推成功：同一提交 ${shortSha(res.delivery.commitSha)} 已推送至 ${res.delivery.targetBranch}。`;
     emit("updated");
   } catch (error: unknown) {
-    retryConfirmed.value = false;
+    if (props.taskId !== taskId) return;
+    resetRetryConfirmation();
     errorMessage.value = error instanceof Error ? error.message : "重推同一提交失败。";
-    await loadDeliveryPreview(true);
+    await loadDeliveryPreview(true, true);
     emit("updated");
   } finally {
     retrying.value = false;
@@ -290,8 +404,13 @@ watch([draftBranch, draftMessage], () => {
 
 watch(
   () => [props.taskId, props.taskStatus, props.stateVersion] as const,
-  ([nextId], [prevId]) => {
-    void loadDeliveryPreview(nextId === prevId && draftDirty.value);
+  ([nextId], prev) => {
+    const sameTask = prev !== undefined && nextId === prev[0];
+    if (!sameTask) {
+      statusMessage.value = null;
+      preview.value = null;
+    }
+    void loadDeliveryPreview(sameTask && draftDirty.value, sameTask);
   },
   { immediate: true },
 );
@@ -309,7 +428,7 @@ watch(
       <button
         type="button"
         class="secondary-btn"
-        :disabled="loading || checking || executing"
+        :disabled="deliveryBusy"
         data-testid="delivery-refresh-btn"
         @click="recheckDeliverySnapshot"
       >
@@ -350,37 +469,76 @@ watch(
       </div>
 
       <div
+        v-if="latestFailedDelivery"
+        class="delivery-failed-banner"
+        data-testid="delivery-failed-banner"
+      >
+        <div class="failed-head">
+          <strong>最近一次交付已阻断 / 未推送</strong>
+          <code v-if="latestFailedDelivery.failureCode" class="mono code-badge" data-testid="delivery-failed-code">{{ latestFailedDelivery.failureCode }}</code>
+          <code class="mono">{{ latestFailedDelivery.deliveryId }}</code>
+        </div>
+        <p class="failed-desc">
+          {{ latestFailedDelivery.failureMessage || "本次交付尝试已被安全阻断，未向远端写入分支。" }}
+        </p>
+        <div class="failed-facts">
+          <span>目标分支：<code class="mono">{{ latestFailedDelivery.remoteName }}/{{ latestFailedDelivery.targetBranch }}</code></span>
+          <span>更新时间：{{ latestFailedDelivery.updatedAt }}</span>
+        </div>
+        <p class="failed-guidance">
+          恢复建议：核对上述失败原因（目标分支、基线、远端配置或验收证据）后，点击“重新核对交付快照”刷新校验，再确认发起新的交付尝试。
+        </p>
+        <div class="failed-actions">
+          <button
+            type="button"
+            class="secondary-btn"
+            :disabled="deliveryBusy"
+            data-testid="delivery-failed-recheck-btn"
+            @click="recheckDeliverySnapshot"
+          >
+            {{ checking ? "核对中…" : "重新核对交付快照" }}
+          </button>
+        </div>
+      </div>
+
+      <div
         v-if="activeInspectionDelivery"
         class="delivery-inspection-box"
         data-testid="delivery-inspection-box"
       >
         <div class="inspection-head">
           <strong>待核查交付记录（{{ statusLabel(activeInspectionDelivery.status) }}）</strong>
+          <code v-if="activeInspectionDelivery.failureCode" class="mono code-badge" data-testid="delivery-inspection-code">{{ activeInspectionDelivery.failureCode }}</code>
           <code class="mono">{{ activeInspectionDelivery.deliveryId }}</code>
         </div>
         <p class="inspection-desc">
           {{ activeInspectionDelivery.failureMessage || "推送结果未知或被中断。必须先查询远端分支 SHA 核对结果，禁止盲目重推或生成第二个提交。" }}
         </p>
+        <p class="inspection-guidance" data-testid="delivery-inspection-guidance">
+          可用恢复操作：{{ inspectionGuidance(activeInspectionDelivery) }}
+        </p>
         <div class="inspection-facts">
-          <span>已记录提交：<code class="mono">{{ activeInspectionDelivery.commitSha || "尚未生成" }}</code></span>
+          <span>已记录提交：<code class="mono">{{ recordCorrupted ? "校验失败，已隐藏" : activeInspectionDelivery.commitSha || "尚未生成" }}</code></span>
           <span>目标分支：<code class="mono">{{ activeInspectionDelivery.targetBranch }}</code></span>
-          <span>远端核查 SHA：<code class="mono">{{ activeInspectionDelivery.remoteHeadSha || "未确认 / 不存在" }}</code></span>
+          <span v-if="!recordCorrupted">远端核查 SHA：<code class="mono">{{ activeInspectionDelivery.remoteHeadSha || "未确认 / 不存在" }}</code></span>
+          <span v-if="!recordCorrupted && activeInspectionDelivery.remoteCheckAt">最近核查：{{ activeInspectionDelivery.remoteCheckAt }}</span>
         </div>
-        <div class="inspection-actions">
+        <div v-if="!recordCorrupted" class="inspection-actions">
           <button
             type="button"
             class="secondary-btn"
-            :disabled="reconciling || retrying"
+            :disabled="deliveryBusy"
             data-testid="delivery-reconcile-btn"
             @click="reconcileDelivery"
           >
             {{ reconciling ? "查询远端中…" : "核查远端分支状态（ls-remote）" }}
           </button>
         </div>
-        <div v-if="activeInspectionDelivery.canRetrySameCommit" class="retry-same-commit-box">
+        <div v-if="retryIdentity !== null" class="retry-same-commit-box">
           <label class="confirm-checkbox-label">
             <input
               v-model="retryConfirmed"
+              :disabled="deliveryBusy"
               type="checkbox"
               data-testid="delivery-retry-checkbox"
             />
@@ -389,7 +547,7 @@ watch(
           <button
             type="button"
             class="primary-btn"
-            :disabled="!retryConfirmed || retrying"
+            :disabled="!retryConfirmed || deliveryBusy"
             data-testid="delivery-retry-push-btn"
             @click="retrySameCommitPush"
           >
@@ -514,7 +672,7 @@ watch(
           <button
             type="button"
             class="secondary-btn"
-            :disabled="checking || executing"
+            :disabled="deliveryBusy"
             data-testid="delivery-recheck-btn"
             @click="recheckDeliverySnapshot"
           >
@@ -543,6 +701,7 @@ watch(
             </div>
             <div class="history-meta">
               <span>{{ item.updatedAt }}</span>
+              <code v-if="item.failureCode" class="mono code-badge">{{ item.failureCode }}</code>
               <span v-if="item.failureMessage" class="hint-error">{{ item.failureMessage }}</span>
             </div>
           </li>
@@ -637,6 +796,52 @@ watch(
   overflow-wrap: anywhere;
 }
 
+.delivery-failed-banner {
+  padding: 12px;
+  border-radius: 8px;
+  background: #fef2f2;
+  border: 1px solid #fca5a5;
+  color: #7f1d1d;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.failed-head,
+.failed-facts,
+.failed-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.failed-desc,
+.failed-guidance {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.failed-desc {
+  font-size: 13px;
+  color: #991b1b;
+}
+
+.code-badge {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.08);
+  font-size: 11px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .delivery-inspection-box {
   padding: 12px;
   border-radius: 8px;
@@ -645,6 +850,8 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .inspection-head,
@@ -662,6 +869,15 @@ watch(
   margin: 0;
   font-size: 13px;
   color: #7c2d12;
+  overflow-wrap: anywhere;
+}
+
+.inspection-guidance {
+  margin: 0;
+  font-size: 12px;
+  color: #9a3412;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 .retry-same-commit-box {

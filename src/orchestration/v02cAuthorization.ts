@@ -102,6 +102,7 @@ export function authorizeCurrentCandidate(
   workflow: Pick<V02COrchestrator, "store" | "executorBudgetCapability" | "evidenceBaseDir" | "latestPlanArtifacts" | "resolveReworkHandoff">,
   taskId: string,
   candidateId: string,
+  options?: { readonly allowDeliveringStatus?: boolean },
 ): CandidateAuthorizationResult {
   const task = workflow.store.getTask(taskId);
   const candidate = workflow.store.getCandidate(candidateId);
@@ -121,7 +122,10 @@ export function authorizeCurrentCandidate(
   if (task === null || task.workflowMode !== "four_role_v02c") {
     return deny("workflow_mode_unsupported", "Candidate authorization requires a persisted four_role_v02c task.");
   }
-  if (task.status !== "ready_for_delivery") {
+  const allowedTaskStatus =
+    task.status === "ready_for_delivery" ||
+    (options?.allowDeliveringStatus === true && task.status === "delivering");
+  if (!allowedTaskStatus) {
     return deny("task_cancelled", `Task is ${task.status}; only locally ready_for_delivery tasks can authorize a candidate.`);
   }
   const attempts = workflow.store.listAttempts(taskId);

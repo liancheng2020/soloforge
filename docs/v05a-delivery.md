@@ -70,3 +70,4 @@ npm test
 
 - 当前工作台“新建任务”入口仍严格限定为 `offline_mock_fixture` 与 `isolated_project_practice`，不会经由前端直接放开真实外部模型执行或网络远端推送。
 - `authorized_remote` 网络远端白名单模式仅保留策略接口，V05-A 离线验证仅覆盖临时本地裸仓库（`local_bare_test_remote`），真实外部托管平台推送与高风险演练留待后续阶段单独验收。
+- V05-B 故障演练、缺陷复现与异常恢复证据见 [docs/v05b-delivery-fault-drills.md](v05b-delivery-fault-drills.md)。

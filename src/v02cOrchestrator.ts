@@ -3794,8 +3794,12 @@ export class V02COrchestrator {
       return { kind: "stopped", failureCode, reason: report.summary };
   }
 
-  verifyCandidateAuthorization(taskId: string, candidateId: string): CandidateAuthorizationResult {
-    return authorizeCurrentCandidate(this, taskId, candidateId);
+  verifyCandidateAuthorization(
+    taskId: string,
+    candidateId: string,
+    options?: { readonly allowDeliveringStatus?: boolean },
+  ): CandidateAuthorizationResult {
+    return authorizeCurrentCandidate(this, taskId, candidateId, options);
   }
 
   getCandidateTraces(taskId: string): readonly V02CCandidateTrace[] {

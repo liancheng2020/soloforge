@@ -40,6 +40,7 @@ export interface DeliveryRecordView {
   status: GitDeliveryStatus;
   remoteHeadSha: string | null;
   remoteCheckAt: string | null;
+  retryToken: string | null;
   failureCode: string | null;
   failureMessage: string | null;
   canRetrySameCommit: boolean;
@@ -169,6 +170,7 @@ export type DeliveryReconcileOutcome =
   | "no_delivery"
   | "already_pushed"
   | "reconciled_pushed"
+  | "bundle_invalid"
   | "remote_absent_retryable"
   | "remote_conflict"
   | "remote_unreachable";
@@ -186,4 +188,5 @@ export interface DeliveryRetryPushRequest {
   expectedCommitSha: string;
   expectedRemoteFingerprint: string;
   expectedTargetBranch: string;
+  expectedRetryToken: string;
 }

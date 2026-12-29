@@ -4,6 +4,15 @@ import type {
   GitDeliveryStatus,
 } from "../../shared/contracts/delivery.js";
 
+export interface DeliveryExecutionLease {
+  readonly deliveryId: string;
+  readonly ownerInstanceId: string;
+  readonly ownerPid: number;
+  readonly ownerHostname: string;
+  readonly leaseToken: string;
+  readonly leaseEpoch: number;
+}
+
 export interface GitDeliveryRecord {
   readonly deliveryId: string;
   readonly taskId: string;
@@ -30,6 +39,14 @@ export interface GitDeliveryRecord {
   readonly bundleRelPath: string | null;
   readonly remoteHeadSha: string | null;
   readonly remoteCheckAt: string | null;
+  readonly retryToken: string | null;
+  readonly ownerInstanceId: string | null;
+  readonly ownerPid: number | null;
+  readonly ownerHostname: string | null;
+  readonly leaseToken: string | null;
+  readonly leaseEpoch: number;
+  readonly leaseExpiresAt: string | null;
+  readonly heartbeatAt: string | null;
   readonly failureCode: string | null;
   readonly failureMessage: string | null;
   readonly createdAt: string;
@@ -40,7 +57,7 @@ export interface GitDeliveryRecord {
 export class GitDeliveryError extends Error {
   readonly status: number;
   readonly code: string;
-  readonly details?: Record<string, unknown>;
+  readonly details?: Record<string, unknown> | undefined;
 
   constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
     super(message);
@@ -55,8 +72,20 @@ export interface GitDelivererTestHooks {
   readonly afterIntentPersisted?: (record: GitDeliveryRecord) => Promise<void> | void;
   readonly afterCommitPersisted?: (record: GitDeliveryRecord) => Promise<void> | void;
   readonly beforePush?: (record: GitDeliveryRecord, tempRepoDir: string) => Promise<void> | void;
+  readonly afterPushPreCheck?: (context: {
+    readonly targetRef: string;
+    readonly commitSha: string;
+    readonly remoteTarget: string;
+  }) => Promise<void> | void;
+  readonly afterPushBeforePostCheck?: (context: {
+    readonly timedOut: boolean;
+    readonly targetRef: string;
+    readonly commitSha: string;
+    readonly remoteTarget: string;
+  }) => Promise<void> | void;
   readonly afterPushSucceededBeforePersist?: (record: GitDeliveryRecord) => Promise<void> | void;
   readonly overrideCommitTreeSha?: (actualTreeSha: string) => string;
+  readonly overrideCommitParentSha?: (actualParentSha: string) => string | readonly string[];
 }
 
 export interface GitDelivererPolicyOptions {
@@ -79,6 +108,12 @@ export interface GitDelivererPolicyOptions {
   readonly readTimeoutMs?: number;
   /** Timeout in milliseconds for git push operations (default: 30000). */
   readonly pushTimeoutMs?: number;
+  /** Stable instance identifier for cross-instance execution lease fencing. */
+  readonly instanceId?: string;
+  /** Lease duration in milliseconds for active delivery execution ownership (default: 30000). */
+  readonly leaseTtlMs?: number;
+  /** Heartbeat renewal interval in milliseconds (0 disables automatic heartbeat renewal, for fencing tests). */
+  readonly leaseHeartbeatIntervalMs?: number;
   /** Optional deterministic fault-injection hooks for automated tests. */
   readonly testHooks?: GitDelivererTestHooks;
 }
@@ -89,11 +124,16 @@ export function canRetrySameCommitRecord(record: GitDeliveryRecord): boolean {
     record.commitSha !== null &&
     record.bundleRelPath !== null &&
     record.remoteCheckAt !== null &&
-    record.remoteHeadSha === null
+    record.remoteHeadSha === null &&
+    record.retryToken !== null &&
+    record.retryToken.length > 0 &&
+    record.failureCode === "delivery_remote_absent_verified" &&
+    record.targetRef === `refs/heads/${record.targetBranch}`
   );
 }
 
 export function toDeliveryRecordView(record: GitDeliveryRecord): DeliveryRecordView {
+  const retryable = canRetrySameCommitRecord(record);
   return {
     deliveryId: record.deliveryId,
     taskId: record.taskId,
@@ -115,9 +155,10 @@ export function toDeliveryRecordView(record: GitDeliveryRecord): DeliveryRecordV
     status: record.status,
     remoteHeadSha: record.remoteHeadSha,
     remoteCheckAt: record.remoteCheckAt,
+    retryToken: retryable ? record.retryToken : null,
     failureCode: record.failureCode,
     failureMessage: record.failureMessage,
-    canRetrySameCommit: canRetrySameCommitRecord(record),
+    canRetrySameCommit: retryable,
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     pushedAt: record.pushedAt,

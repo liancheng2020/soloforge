@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,10 +8,12 @@ import type {
   DeliveryPolicyMode,
   DeliveryRemoteKind,
 } from "../../shared/contracts/delivery.js";
+import { isPathAllowedByPolicy, normalizeRepoRelativePath } from "../pathPolicy.js";
 import { executeProcess } from "../processExecutor.js";
 import { redactText, toRelativeEvidencePath } from "../redaction.js";
 import { applyDeliveredPatchToCleanWorkspace } from "../workspaceDiff.js";
-import type { GitDelivererPolicyOptions, GitDelivererTestHooks } from "./types.js";
+import { GitDeliveryError, type GitDelivererPolicyOptions, type GitDelivererTestHooks } from "./types.js";
+import { localBareFingerprint, localReceiveEnv } from "./localBareRemote.js";
 
 const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
@@ -136,27 +138,118 @@ function isPathWithinDir(rootDir: string, candidatePath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+const SAFE_SSH_USER_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const SCP_SSH_URL_RE = /^([^@\s/]+)@([^:/\s]+):(.+)$/;
+const SENSITIVE_QUERY_KEY_RE = /(?:token|pass|password|passwd|secret|key|auth|sig|signature|credential)/i;
+
+function isSafeSshUsername(user: string): boolean {
+  if (!SAFE_SSH_USER_RE.test(user)) return false;
+  return redactText(user) === user;
+}
+
+function normalizeRemoteRepoPath(rawPath: string): string {
+  const cleaned = rawPath.replace(/^\/+/, "").replace(/\/+$/, "");
+  return cleaned;
+}
+
+function sanitizeUrlQueryForDisplay(parsed: URL): void {
+  if (!parsed.search) return;
+  const keys = [...parsed.searchParams.keys()];
+  for (const key of keys) {
+    if (SENSITIVE_QUERY_KEY_RE.test(key)) {
+      parsed.searchParams.set(key, "***");
+    }
+  }
+}
+
 export function redactRemoteUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     try {
       const parsed = new URL(trimmed);
-      if (parsed.username || parsed.password) {
-        parsed.username = "***";
+      const scheme = parsed.protocol.toLowerCase();
+      parsed.hash = "";
+      sanitizeUrlQueryForDisplay(parsed);
+      if (scheme === "ssh:") {
+        // Preserve safe SSH user for routing visibility; ALWAYS strip password.
+        const decodedUser = parsed.username ? decodeURIComponent(parsed.username) : "";
+        parsed.password = "";
+        if (decodedUser.length > 0 && !isSafeSshUsername(decodedUser)) {
+          parsed.username = "***";
+        }
+      } else {
+        // HTTP(S)/Git/FTP userinfo may carry PATs or passwords; strip completely from display.
+        parsed.username = "";
         parsed.password = "";
       }
       return redactText(parsed.toString());
     } catch {
-      return redactText(trimmed.replace(/(\/\/)[^@/]+@/, "$1***@"));
+      return redactText(
+        trimmed
+          .replace(/(\/\/)[^@/?#]+@/, "$1***@")
+          .replace(/([?&][^=&#]*?(?:token|pass|secret|key|auth|sig|credential)[^=&#]*=)[^&#]*/gi, "$1***"),
+      );
     }
   }
+  const scpMatch = SCP_SSH_URL_RE.exec(trimmed);
+  if (scpMatch !== null) {
+    const rawUserPart = scpMatch[1]!;
+    const host = scpMatch[2]!;
+    const repoPath = scpMatch[3]!;
+    // Strip any accidental :password embedded in SCP userinfo.
+    const colonIdx = rawUserPart.indexOf(":");
+    const userOnly = colonIdx >= 0 ? rawUserPart.slice(0, colonIdx) : rawUserPart;
+    const displayUser = isSafeSshUsername(userOnly) ? userOnly : "***";
+    return redactText(`${displayUser}@${host}:${repoPath}`);
+  }
   return redactText(trimmed);
+}
+
+export function computeNetworkRemoteIdentity(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const scheme = parsed.protocol.replace(/:$/, "").toLowerCase();
+      const host = parsed.hostname.toLowerCase();
+      const defaultPort =
+        scheme === "ssh" ? "22" : scheme === "https" ? "443" : scheme === "http" ? "80" : scheme === "git" ? "9418" : "";
+      const port = parsed.port || defaultPort;
+      const repoPath = normalizeRemoteRepoPath(parsed.pathname);
+      if (scheme === "ssh") {
+        const decodedUser = parsed.username ? decodeURIComponent(parsed.username) : "";
+        return `network:ssh-absolute:${decodedUser}@${host}:${port}/${repoPath}`;
+      }
+      // For HTTP(S)/Git/FTP remotes, exclude credentials & query tokens from canonical repo identity.
+      return `network:${scheme}:${host}:${port}/${repoPath}`;
+    } catch {
+      const stripped = trimmed.replace(/(\/\/)[^@/?#]+@/, "$1").split(/[?#]/, 1)[0] ?? trimmed;
+      return `network:raw:${stripped}`;
+    }
+  }
+  const scpMatch = SCP_SSH_URL_RE.exec(trimmed);
+  if (scpMatch !== null) {
+    const rawUserPart = scpMatch[1]!;
+    const colonIdx = rawUserPart.indexOf(":");
+    const userOnly = colonIdx >= 0 ? rawUserPart.slice(0, colonIdx) : rawUserPart;
+    const host = scpMatch[2]!.toLowerCase();
+    // SCP paths without an initial slash are relative to the SSH user's home.
+    // Version both forms so a formerly ambiguous allowlist entry grants neither.
+    const scope = scpMatch[3]!.startsWith("/") ? "absolute" : "relative";
+    const repoPath = normalizeRemoteRepoPath(scpMatch[3]!);
+    return `network:ssh-${scope}:${userOnly}@${host}:22/${repoPath}`;
+  }
+  return `network:raw:${trimmed}`;
+}
+
+export function computeNetworkRemoteFingerprint(rawUrl: string): string {
+  return sha256Hex(computeNetworkRemoteIdentity(rawUrl));
 }
 
 function isNetworkRemoteUrl(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (/^(https?|ssh|git|ftps?):\/\//i.test(trimmed)) return true;
-  if (/^[A-Za-z0-9._-]+@[^:/\s]+:/.test(trimmed)) return true;
+  if (SCP_SSH_URL_RE.test(trimmed)) return true;
   return false;
 }
 
@@ -231,7 +324,7 @@ export async function inspectGitRemote(
   }
   const displayUrl = redactRemoteUrl(rawUrl);
   if (isNetworkRemoteUrl(rawUrl)) {
-    const fingerprint = sha256Hex(`network:${displayUrl}`);
+    const fingerprint = computeNetworkRemoteFingerprint(rawUrl);
     if (mode === "disabled") {
       return {
         remoteName,
@@ -333,9 +426,15 @@ export async function inspectGitRemote(
   const commonRes = await runSafeGit(realLocalPath, ["--git-dir", realLocalPath, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
     timeoutMs,
   });
-  const commonReal = commonRes.ok && commonRes.stdout.trim().length > 0
-    ? (() => { try { return realpathSync(commonRes.stdout.trim()); } catch { return path.resolve(commonRes.stdout.trim()); } })()
-    : realLocalPath;
+  const commonReal = commonRes.ok ? commonRes.stdout.trim() : "";
+  const fingerprint = commonReal ? localBareFingerprint(realLocalPath, commonReal) : null;
+  if (!fingerprint) {
+    return {
+      remoteName, rawTarget: null, remoteUrlDisplay: redactText(realLocalPath),
+      remoteFingerprint: null, remoteKind: "unknown", remoteAllowedByPolicy: false,
+      diagnostic: "无法确认裸仓库及 Git 公共目录身份，已拒绝交付。",
+    };
+  }
   if (sfCommonDir !== null && isPathWithinDir(sfCommonDir, commonReal)) {
     return {
       remoteName,
@@ -348,7 +447,6 @@ export async function inspectGitRemote(
     };
   }
 
-  const fingerprint = sha256Hex(`local_bare:${realLocalPath}`);
   if (mode === "disabled") {
     return {
       remoteName,
@@ -361,14 +459,22 @@ export async function inspectGitRemote(
     };
   }
   if (mode === "local_bare_test_remote") {
-    if (policy.allowedBareRemoteRoot !== undefined) {
-      let allowedRootReal: string;
-      try {
-        allowedRootReal = realpathSync(path.resolve(policy.allowedBareRemoteRoot));
-      } catch {
-        allowedRootReal = path.resolve(policy.allowedBareRemoteRoot);
-      }
-      if (!isPathWithinDir(allowedRootReal, realLocalPath)) {
+    const rawAllowedRoot = typeof policy.allowedBareRemoteRoot === "string" ? policy.allowedBareRemoteRoot.trim() : "";
+    if (rawAllowedRoot.length === 0) {
+      return {
+        remoteName,
+        rawTarget: realLocalPath,
+        remoteUrlDisplay: redactText(realLocalPath),
+        remoteFingerprint: fingerprint,
+        remoteKind: "local_bare",
+        remoteAllowedByPolicy: false,
+        diagnostic: "local_bare_test_remote 模式必须明确配置 allowedBareRemoteRoot（受限临时测试目录），缺少配置时拒绝推送。",
+      };
+    }
+    let allowedRootReal: string;
+    try {
+      allowedRootReal = realpathSync(path.resolve(rawAllowedRoot));
+      if (!statSync(allowedRootReal).isDirectory()) {
         return {
           remoteName,
           rawTarget: realLocalPath,
@@ -376,9 +482,49 @@ export async function inspectGitRemote(
           remoteFingerprint: fingerprint,
           remoteKind: "local_bare",
           remoteAllowedByPolicy: false,
-          diagnostic: "本地裸仓库不在允许的临时测试目录范围内，已拦截推送。",
+          diagnostic: "allowedBareRemoteRoot 不是有效目录，已拒绝向本地裸仓库推送。",
         };
       }
+    } catch {
+      return {
+        remoteName,
+        rawTarget: realLocalPath,
+        remoteUrlDisplay: redactText(realLocalPath),
+        remoteFingerprint: fingerprint,
+        remoteKind: "local_bare",
+        remoteAllowedByPolicy: false,
+        diagnostic: "allowedBareRemoteRoot 不存在或无法解析真实路径，已拒绝向本地裸仓库推送。",
+      };
+    }
+    let tmpRootReal: string;
+    try {
+      tmpRootReal = realpathSync(os.tmpdir());
+    } catch {
+      return {
+        remoteName,
+        rawTarget: realLocalPath,
+        remoteUrlDisplay: redactText(realLocalPath),
+        remoteFingerprint: fingerprint,
+        remoteKind: "local_bare",
+        remoteAllowedByPolicy: false,
+        diagnostic: "无法解析系统临时目录真实路径，已拒绝向本地裸仓库推送。",
+      };
+    }
+    if (
+      allowedRootReal === path.parse(allowedRootReal).root ||
+      !isPathWithinDir(tmpRootReal, allowedRootReal) ||
+      !isPathWithinDir(allowedRootReal, realLocalPath) ||
+      !isPathWithinDir(allowedRootReal, commonReal)
+    ) {
+      return {
+        remoteName,
+        rawTarget: realLocalPath,
+        remoteUrlDisplay: redactText(realLocalPath),
+        remoteFingerprint: fingerprint,
+        remoteKind: "local_bare",
+        remoteAllowedByPolicy: false,
+        diagnostic: "本地裸仓库或 allowedBareRemoteRoot 不在明确允许的系统临时目录范围内，已拦截推送。",
+      };
     }
     return {
       remoteName,
@@ -403,12 +549,17 @@ export async function inspectGitRemote(
   };
 }
 
+export function isFrozenBaselineSha(baselineRef: string): boolean {
+  return FULL_SHA_RE.test(baselineRef.trim());
+}
+
 export interface InspectedRepository {
   readonly repoRealPath: string;
   readonly currentBranch: string | null;
   readonly currentHeadSha: string | null;
   readonly baselineSha: string | null;
   readonly baselineResolved: boolean;
+  readonly baselineFrozen: boolean;
   readonly workingTreeDirty: boolean | null;
 }
 
@@ -418,20 +569,33 @@ export async function inspectRepositoryBaseline(
   timeoutMs = 15_000,
 ): Promise<InspectedRepository> {
   const repoRealPath = realpathSync(path.resolve(repoRoot));
+  const trimmedRef = baselineRef.trim();
+  const baselineFrozen = isFrozenBaselineSha(trimmedRef);
   const [headRes, branchRes, baselineRes, statusRes] = await Promise.all([
     runSafeGit(repoRealPath, ["rev-parse", "--verify", "HEAD^{commit}"], { timeoutMs }),
     runSafeGit(repoRealPath, ["symbolic-ref", "--short", "-q", "HEAD"], { timeoutMs }),
-    runSafeGit(repoRealPath, ["rev-parse", "--verify", `${baselineRef}^{commit}`], { timeoutMs }),
+    baselineFrozen
+      ? runSafeGit(repoRealPath, ["rev-parse", "--verify", `${trimmedRef}^{commit}`], { timeoutMs })
+      : Promise.resolve({
+          ok: false,
+          exitCode: 1,
+          exitConfirmed: true,
+          timedOut: false,
+          stdout: "",
+          stderr: "symbolic baselineRef is forbidden",
+        }),
     runSafeGit(repoRealPath, ["status", "--porcelain=v1", "-z"], { timeoutMs }),
   ]);
   const headOut = headRes.ok ? headRes.stdout.trim() : "";
   const baselineOut = baselineRes.ok ? baselineRes.stdout.trim() : "";
+  const resolvedFrozen = baselineFrozen && FULL_SHA_RE.test(baselineOut) && baselineOut === trimmedRef;
   return {
     repoRealPath,
     currentBranch: branchRes.ok && branchRes.stdout.trim().length > 0 ? branchRes.stdout.trim() : null,
     currentHeadSha: FULL_SHA_RE.test(headOut) ? headOut : null,
-    baselineSha: FULL_SHA_RE.test(baselineOut) ? baselineOut : null,
-    baselineResolved: FULL_SHA_RE.test(baselineOut),
+    baselineSha: resolvedFrozen ? baselineOut : null,
+    baselineResolved: resolvedFrozen,
+    baselineFrozen,
     workingTreeDirty: statusRes.ok ? statusRes.stdout.length > 0 : null,
   };
 }
@@ -558,10 +722,25 @@ export interface LsRemoteBranchResult {
   readonly error: string | null;
 }
 
+// ls-remote omits dangling symrefs and resolves live ones to their referents.
+async function localRefBlocker(
+  target: string,
+  ref: string,
+  timeoutMs: number,
+  expectedFingerprint?: string,
+): Promise<string | null> {
+  if (!path.isAbsolute(target)) return null;
+  const check = await runSafeGit(target, ["--git-dir", target, "symbolic-ref", "--no-recurse", "-q", ref], { timeoutMs });
+  if (check.ok) return "目标分支是 Git 符号引用，禁止交付或核销。";
+  if (check.exitCode !== 1 || check.timedOut || !check.exitConfirmed) return "无法核实目标是否为直接引用。";
+  if (expectedFingerprint && localBareFingerprint(target) !== expectedFingerprint) return "目标裸仓库身份已变化。";
+  return null;
+}
+
 export async function lsRemoteBranchHead(
   remoteTarget: string,
   targetRef: string,
-  options?: { readonly cwd?: string; readonly timeoutMs?: number; readonly allowFileProtocol?: boolean },
+  options?: { readonly cwd?: string; readonly timeoutMs?: number; readonly allowFileProtocol?: boolean; readonly expectedFingerprint?: string },
 ): Promise<LsRemoteBranchResult> {
   const cwd = options?.cwd ?? os.tmpdir();
   const res = await runSafeGit(cwd, ["ls-remote", "--heads", "--", remoteTarget, targetRef], {
@@ -576,6 +755,8 @@ export async function lsRemoteBranchHead(
       error: redactText(res.stderr.trim() || (res.timedOut ? "查询远端分支超时。" : "无法连接远端查询分支状态。")),
     };
   }
+  const blocker = await localRefBlocker(remoteTarget, targetRef, options?.timeoutMs ?? 15_000, options?.expectedFingerprint);
+  if (blocker) return { reachable: false, exists: false, headSha: null, error: blocker };
   const lines = res.stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -596,6 +777,7 @@ export interface MaterializeCandidateTreeInput {
   readonly trustedAllowedPaths: readonly string[];
   readonly forbiddenPaths: readonly string[];
   readonly protectedPaths: readonly string[];
+  readonly expectedChangedFiles?: readonly string[];
   readonly timeoutMs?: number;
 }
 
@@ -603,8 +785,147 @@ export interface MaterializedCandidateTreeResult {
   readonly ok: boolean;
   readonly treeSha: string | null;
   readonly baselineTreeSha: string | null;
+  readonly verifiedFiles: readonly string[];
   readonly error: string | null;
   readonly tempDir?: string;
+}
+
+function computeGitBlobOid(buf: Buffer): string {
+  return createHash("sha1").update(`blob ${buf.length}\0`, "utf8").update(buf).digest("hex");
+}
+
+export function extractPatchTouchedPaths(
+  patchText: string,
+): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  const lines = patchText.replace(/\r\n/g, "\n").split("\n");
+  const paths = new Set<string>();
+  for (const line of lines) {
+    if (!line.startsWith("diff --git ")) continue;
+    const match = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
+    if (match === null) {
+      return { ok: false, reason: `候选补丁包含非法 diff 头：${line}` };
+    }
+    const left = normalizeRepoRelativePath(match[1]!);
+    const right = normalizeRepoRelativePath(match[2]!);
+    if (left === null || right === null || left !== right) {
+      return { ok: false, reason: `候选补丁路径非法或不一致：${line}` };
+    }
+    paths.add(right);
+  }
+  const sorted = [...paths].sort();
+  if (sorted.length === 0) {
+    return { ok: false, reason: "候选补丁未包含任何可交付文件路径。" };
+  }
+  return { ok: true, paths: sorted };
+}
+
+function normalizeExpectedChangedFiles(
+  files: readonly string[],
+): { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly reason: string } {
+  const normalized = new Set<string>();
+  for (const raw of files) {
+    const norm = normalizeRepoRelativePath(raw);
+    if (norm === null) {
+      return { ok: false, reason: `已验收候选文件清单包含非法路径：${raw}` };
+    }
+    normalized.add(norm);
+  }
+  return { ok: true, paths: [...normalized].sort() };
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+interface GitTreeEntry {
+  readonly mode: string;
+  readonly type: string;
+  readonly oid: string;
+  readonly path: string;
+}
+
+async function listGitTreeEntries(
+  repoDir: string,
+  treeish: string,
+  filterPaths: readonly string[],
+  timeoutMs: number,
+): Promise<Map<string, GitTreeEntry> | null> {
+  const args = ["ls-tree", "-r", "-z", treeish, ...(filterPaths.length > 0 ? ["--", ...filterPaths] : [])];
+  const res = await runSafeGit(repoDir, args, { timeoutMs, maxOutputBytes: 1024 * 1024 });
+  if (!res.ok) return null;
+  const map = new Map<string, GitTreeEntry>();
+  const records = res.stdout.split("\0").filter((entry) => entry.length > 0);
+  for (const rec of records) {
+    const tabIdx = rec.indexOf("\t");
+    if (tabIdx <= 0) return null;
+    const meta = rec.slice(0, tabIdx).split(/\s+/);
+    const relPath = rec.slice(tabIdx + 1);
+    if (meta.length !== 3 || !FULL_SHA_RE.test(meta[2]!)) return null;
+    map.set(relPath, {
+      mode: meta[0]!,
+      type: meta[1]!,
+      oid: meta[2]!,
+      path: relPath,
+    });
+  }
+  return map;
+}
+
+async function verifyTreeDiffAgainstPolicyAndExpectedFiles(input: {
+  readonly repoDir: string;
+  readonly baselineTreeSha: string;
+  readonly candidateTreeSha: string;
+  readonly expectedPaths: readonly string[];
+  readonly trustedAllowedPaths: readonly string[];
+  readonly forbiddenPaths: readonly string[];
+  readonly protectedPaths: readonly string[];
+  readonly timeoutMs: number;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+  const diffTreeRes = await runSafeGit(
+    input.repoDir,
+    ["diff-tree", "--no-commit-id", "-r", "--name-only", "-z", input.baselineTreeSha, input.candidateTreeSha],
+    { timeoutMs: input.timeoutMs, maxOutputBytes: 1024 * 1024 },
+  );
+  if (!diffTreeRes.ok) {
+    return { ok: false, reason: `无法比对基线树与提交树差异：${redactText(diffTreeRes.stderr.trim())}` };
+  }
+  const actualChanged = diffTreeRes.stdout
+    .split("\0")
+    .filter((item) => item.length > 0)
+    .sort();
+  if (!stringArraysEqual(actualChanged, input.expectedPaths)) {
+    return {
+      ok: false,
+      reason: `实际提交树变更文件清单与已验收候选不一致（期望：[${input.expectedPaths.join(", ")}]，实际：[${actualChanged.join(", ")}]），禁止交付。`,
+    };
+  }
+  for (const relPath of actualChanged) {
+    const policyCheck = isPathAllowedByPolicy(relPath, {
+      allowedPaths: input.trustedAllowedPaths,
+      forbiddenPaths: input.forbiddenPaths,
+      protectedPaths: input.protectedPaths,
+    });
+    if (!policyCheck.allowed) {
+      return { ok: false, reason: `实际提交树包含受限路径（${relPath}）：${policyCheck.reason}` };
+    }
+  }
+  const treeEntries = await listGitTreeEntries(input.repoDir, input.candidateTreeSha, actualChanged, input.timeoutMs);
+  if (treeEntries === null) {
+    return { ok: false, reason: "无法读取提交树文件对象清单。" };
+  }
+  for (const [relPath, entry] of treeEntries.entries()) {
+    if (entry.type !== "blob" || (entry.mode !== "100644" && entry.mode !== "100755")) {
+      return {
+        ok: false,
+        reason: `实际提交树包含非普通文件或符号链接条目（${relPath}: ${entry.mode} ${entry.type}），禁止交付。`,
+      };
+    }
+  }
+  return { ok: true };
 }
 
 async function prepareCandidateTempRepo(
@@ -613,9 +934,45 @@ async function prepareCandidateTempRepo(
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "sf-dlv-work-"));
   const timeoutMs = input.timeoutMs ?? 15_000;
   try {
+    const extracted = extractPatchTouchedPaths(input.patchText);
+    if (!extracted.ok) {
+      await rm(tempDir, { recursive: true, force: true });
+      return {
+        ok: false,
+        treeSha: null,
+        baselineTreeSha: null,
+        verifiedFiles: [],
+        error: extracted.reason,
+      };
+    }
+    const patchPaths = extracted.paths;
+    if (input.expectedChangedFiles !== undefined) {
+      const normExpected = normalizeExpectedChangedFiles(input.expectedChangedFiles);
+      if (!normExpected.ok) {
+        await rm(tempDir, { recursive: true, force: true });
+        return {
+          ok: false,
+          treeSha: null,
+          baselineTreeSha: null,
+          verifiedFiles: [],
+          error: normExpected.reason,
+        };
+      }
+      if (!stringArraysEqual(patchPaths, normExpected.paths)) {
+        await rm(tempDir, { recursive: true, force: true });
+        return {
+          ok: false,
+          treeSha: null,
+          baselineTreeSha: null,
+          verifiedFiles: [],
+          error: `已验收候选文件清单与补丁路径不一致（候选：[${normExpected.paths.join(", ")}]，补丁：[${patchPaths.join(", ")}]），禁止交付。`,
+        };
+      }
+    }
+
     const cloneRes = await runSafeGit(
       os.tmpdir(),
-      ["clone", "--no-hardlinks", "--no-checkout", "--", input.repoRealPath, tempDir],
+      ["clone", "--template=", "--no-hardlinks", "--no-checkout", "--", input.repoRealPath, tempDir],
       { timeoutMs, allowFileProtocol: true },
     );
     if (!cloneRes.ok) {
@@ -624,16 +981,18 @@ async function prepareCandidateTempRepo(
         ok: false,
         treeSha: null,
         baselineTreeSha: null,
+        verifiedFiles: [],
         error: `在隔离临时副本中克隆仓库失败：${redactText(cloneRes.stderr.trim() || "git clone failed")}`,
       };
     }
-    const checkoutRes = await runSafeGit(tempDir, ["checkout", "--detach", "--", input.baselineSha], { timeoutMs });
+    const checkoutRes = await runSafeGit(tempDir, ["checkout", "--detach", input.baselineSha], { timeoutMs });
     if (!checkoutRes.ok) {
       await rm(tempDir, { recursive: true, force: true });
       return {
         ok: false,
         treeSha: null,
         baselineTreeSha: null,
+        verifiedFiles: [],
         error: `无法在隔离临时副本中检出基线 ${input.baselineSha}：${redactText(checkoutRes.stderr.trim() || "checkout failed")}`,
       };
     }
@@ -641,6 +1000,16 @@ async function prepareCandidateTempRepo(
       timeoutMs,
     });
     const baselineTreeSha = baseTreeRes.ok ? baseTreeRes.stdout.trim() : null;
+    if (baselineTreeSha === null || !FULL_SHA_RE.test(baselineTreeSha)) {
+      await rm(tempDir, { recursive: true, force: true });
+      return {
+        ok: false,
+        treeSha: null,
+        baselineTreeSha: null,
+        verifiedFiles: [],
+        error: "无法解析基线提交树 SHA。",
+      };
+    }
     const replay = await applyDeliveredPatchToCleanWorkspace({
       cleanRootDir: tempDir,
       patchText: input.patchText,
@@ -655,16 +1024,19 @@ async function prepareCandidateTempRepo(
         ok: false,
         treeSha: null,
         baselineTreeSha,
+        verifiedFiles: [],
         error: `候选差异补丁无法干净重放到基线副本：${replay.reason}`,
       };
     }
-    const addRes = await runSafeGit(tempDir, ["add", "-A"], { timeoutMs });
+    // Stage ONLY the explicit verified patch paths with --force so .gitignore never drops accepted candidate files.
+    const addRes = await runSafeGit(tempDir, ["add", "--all", "--force", "--", ...patchPaths], { timeoutMs });
     if (!addRes.ok) {
       await rm(tempDir, { recursive: true, force: true });
       return {
         ok: false,
         treeSha: null,
         baselineTreeSha,
+        verifiedFiles: [],
         error: `无法暂存隔离候选树：${redactText(addRes.stderr.trim())}`,
       };
     }
@@ -676,25 +1048,108 @@ async function prepareCandidateTempRepo(
         ok: false,
         treeSha: null,
         baselineTreeSha,
+        verifiedFiles: [],
         error: "无法计算已验证候选 Git 树 SHA。",
       };
     }
-    if (baselineTreeSha !== null && treeSha === baselineTreeSha) {
+    if (treeSha === baselineTreeSha) {
       await rm(tempDir, { recursive: true, force: true });
       return {
         ok: false,
         treeSha: null,
         baselineTreeSha,
+        verifiedFiles: [],
         error: "候选树与基线树完全一致，没有可交付的代码变更。",
       };
     }
-    return { ok: true, treeSha, baselineTreeSha, error: null, tempDir };
+    // Independently verify committed tree diff paths, path policy, and byte-for-byte file contents against replayed candidate.
+    const diffVerify = await verifyTreeDiffAgainstPolicyAndExpectedFiles({
+      repoDir: tempDir,
+      baselineTreeSha,
+      candidateTreeSha: treeSha,
+      expectedPaths: patchPaths,
+      trustedAllowedPaths: input.trustedAllowedPaths,
+      forbiddenPaths: input.forbiddenPaths,
+      protectedPaths: input.protectedPaths,
+      timeoutMs,
+    });
+    if (!diffVerify.ok) {
+      await rm(tempDir, { recursive: true, force: true });
+      return {
+        ok: false,
+        treeSha: null,
+        baselineTreeSha,
+        verifiedFiles: [],
+        error: diffVerify.reason,
+      };
+    }
+    const treeEntries = await listGitTreeEntries(tempDir, treeSha, patchPaths, timeoutMs);
+    if (treeEntries === null) {
+      await rm(tempDir, { recursive: true, force: true });
+      return {
+        ok: false,
+        treeSha: null,
+        baselineTreeSha,
+        verifiedFiles: [],
+        error: "无法读取暂存候选树对象用于内容核验。",
+      };
+    }
+    for (const relPath of patchPaths) {
+      const absFile = path.join(tempDir, ...relPath.split("/"));
+      const treeEntry = treeEntries.get(relPath);
+      if (existsSync(absFile)) {
+        const st = await lstat(absFile);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          await rm(tempDir, { recursive: true, force: true });
+          return {
+            ok: false,
+            treeSha: null,
+            baselineTreeSha,
+            verifiedFiles: [],
+            error: `重放候选包含非普通文件或符号链接：${relPath}`,
+          };
+        }
+        if (treeEntry === undefined || treeEntry.type !== "blob" || (treeEntry.mode !== "100644" && treeEntry.mode !== "100755")) {
+          await rm(tempDir, { recursive: true, force: true });
+          return {
+            ok: false,
+            treeSha: null,
+            baselineTreeSha,
+            verifiedFiles: [],
+            error: `实际提交树缺失已验收候选文件：${relPath}`,
+          };
+        }
+        const diskBytes = await readFile(absFile);
+        const expectedOid = computeGitBlobOid(diskBytes);
+        if (treeEntry.oid !== expectedOid) {
+          await rm(tempDir, { recursive: true, force: true });
+          return {
+            ok: false,
+            treeSha: null,
+            baselineTreeSha,
+            verifiedFiles: [],
+            error: `实际提交树中文件 ${relPath} 内容与已验收候选不一致（期望 blob ${expectedOid}，实际 ${treeEntry.oid}），禁止交付。`,
+          };
+        }
+      } else if (treeEntry !== undefined) {
+        await rm(tempDir, { recursive: true, force: true });
+        return {
+          ok: false,
+          treeSha: null,
+          baselineTreeSha,
+          verifiedFiles: [],
+          error: `已验收候选删除了文件 ${relPath}，但实际提交树仍残留该文件，禁止交付。`,
+        };
+      }
+    }
+    return { ok: true, treeSha, baselineTreeSha, verifiedFiles: patchPaths, error: null, tempDir };
   } catch (error: unknown) {
     await rm(tempDir, { recursive: true, force: true });
     return {
       ok: false,
       treeSha: null,
       baselineTreeSha: null,
+      verifiedFiles: [],
       error: redactText(error instanceof Error ? error.message : String(error)),
     };
   }
@@ -711,6 +1166,7 @@ export async function materializeCandidateTreeReadOnly(
     ok: result.ok,
     treeSha: result.treeSha,
     baselineTreeSha: result.baselineTreeSha,
+    verifiedFiles: result.verifiedFiles,
     error: result.error,
   };
 }
@@ -749,9 +1205,14 @@ export async function createCommitAndBundleFromCandidate(
     }
     const authorName = input.committerName ?? "SoloForge Deliverer";
     const authorEmail = input.committerEmail ?? "soloforge-deliverer@local.invalid";
+    const parentOverride = input.testHooks?.overrideCommitParentSha
+      ? input.testHooks.overrideCommitParentSha(input.baselineSha)
+      : input.baselineSha;
+    const parentShas = Array.isArray(parentOverride) ? parentOverride : [parentOverride];
+    const parentArgs = parentShas.flatMap((sha) => ["-p", sha]);
     const commitRes = await runSafeGit(
       tempDir,
-      ["commit-tree", treeForCommit, "-p", input.baselineSha],
+      ["commit-tree", treeForCommit, ...parentArgs],
       {
         timeoutMs: input.timeoutMs ?? 15_000,
         stdin: `${input.commitMessage}\n`,
@@ -776,14 +1237,24 @@ export async function createCommitAndBundleFromCandidate(
         `生成的提交树与已验证候选树不一致（期望 ${input.expectedCandidateTreeSha}，实际 ${actualCommitTree}），已中止推送。`,
       );
     }
-    const verifyParentRes = await runSafeGit(tempDir, ["rev-parse", "--verify", `${commitSha}^`], {
+    const verifyParentsRes = await runSafeGit(tempDir, ["rev-list", "--parents", "-n", "1", commitSha], {
       timeoutMs: input.timeoutMs ?? 15_000,
     });
-    const actualParent = verifyParentRes.ok ? verifyParentRes.stdout.trim() : "";
-    if (actualParent !== input.baselineSha) {
+    const parentTokens = verifyParentsRes.ok
+      ? verifyParentsRes.stdout.trim().split(/\s+/).filter((item) => item.length > 0)
+      : [];
+    if (parentTokens.length !== 2 || parentTokens[0] !== commitSha || parentTokens[1] !== input.baselineSha) {
       throw new Error(
-        `生成的提交父基线不一致（期望 ${input.baselineSha}，实际 ${actualParent}），已中止推送。`,
+        `生成的提交父基线必须唯一匹配基线提交（期望唯一父提交 ${input.baselineSha}，实际 ${parentTokens.slice(1).join(", ") || "none"}），已中止推送。`,
       );
+    }
+    const verifyMsgRes = await runSafeGit(tempDir, ["log", "-1", "--format=%B", commitSha], {
+      timeoutMs: input.timeoutMs ?? 15_000,
+    });
+    const actualCommitMsg = verifyMsgRes.ok ? verifyMsgRes.stdout.replace(/\r\n/g, "\n").trim() : "";
+    const expectedCommitMsg = input.commitMessage.replace(/\r\n/g, "\n").trim();
+    if (actualCommitMsg !== expectedCommitMsg) {
+      throw new Error("生成的提交信息与确认快照不一致，已中止推送。");
     }
     const deliveryDir = path.join(path.resolve(input.evidenceBaseDir), "deliveries", input.deliveryId);
     await mkdir(deliveryDir, { recursive: true });
@@ -809,7 +1280,7 @@ export async function createCommitAndBundleFromCandidate(
     if (!verifyBundleRes.ok) {
       throw new Error(`校验提交包失败：${redactText(verifyBundleRes.stderr.trim())}`);
     }
-    const bundleRelPath = toRelativeEvidencePath(input.evidenceBaseDir, bundleAbsPath);
+    const bundleRelPath = toRelativeEvidencePath("deliveries", `${input.deliveryId}/commit.bundle`);
     return { commitSha, bundleAbsPath, bundleRelPath, tempDir };
   } catch (error: unknown) {
     await rm(tempDir, { recursive: true, force: true });
@@ -824,6 +1295,11 @@ export async function restoreTempRepoWithPersistedCommit(input: {
   readonly deliveryId: string;
   readonly expectedCommitSha: string;
   readonly expectedCandidateTreeSha: string;
+  readonly expectedCommitMessage?: string;
+  readonly expectedChangedFiles?: readonly string[];
+  readonly trustedAllowedPaths?: readonly string[];
+  readonly forbiddenPaths?: readonly string[];
+  readonly protectedPaths?: readonly string[];
   readonly timeoutMs?: number;
 }): Promise<string> {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "sf-dlv-retry-"));
@@ -831,11 +1307,15 @@ export async function restoreTempRepoWithPersistedCommit(input: {
   try {
     const cloneRes = await runSafeGit(
       os.tmpdir(),
-      ["clone", "--no-hardlinks", "--no-checkout", "--", input.repoRealPath, tempDir],
+      ["clone", "--template=", "--no-hardlinks", "--no-checkout", "--", input.repoRealPath, tempDir],
       { timeoutMs, allowFileProtocol: true },
     );
     if (!cloneRes.ok) {
       throw new Error(`重建重试临时仓库失败：${redactText(cloneRes.stderr.trim())}`);
+    }
+    const verifyBundleRes = await runSafeGit(tempDir, ["bundle", "verify", input.bundleAbsPath], { timeoutMs });
+    if (!verifyBundleRes.ok) {
+      throw new Error(`持久化提交包完整性校验失败：${redactText(verifyBundleRes.stderr.trim() || "git bundle verify failed")}`);
     }
     const bundleRef = `refs/soloforge-delivery/${input.deliveryId}`;
     const fetchRes = await runSafeGit(
@@ -857,9 +1337,43 @@ export async function restoreTempRepoWithPersistedCommit(input: {
     if (!treeRes.ok || treeRes.stdout.trim() !== input.expectedCandidateTreeSha) {
       throw new Error("持久化提交包的树 SHA 校验失败，禁止重推。");
     }
-    const parentRes = await runSafeGit(tempDir, ["rev-parse", "--verify", `${restoredSha}^`], { timeoutMs });
-    if (!parentRes.ok || parentRes.stdout.trim() !== input.baselineSha) {
+    const parentsRes = await runSafeGit(tempDir, ["rev-list", "--parents", "-n", "1", restoredSha], { timeoutMs });
+    const parentTokens = parentsRes.ok
+      ? parentsRes.stdout.trim().split(/\s+/).filter((item) => item.length > 0)
+      : [];
+    if (parentTokens.length !== 2 || parentTokens[0] !== restoredSha || parentTokens[1] !== input.baselineSha) {
       throw new Error("持久化提交包的父基线校验失败，禁止重推。");
+    }
+    if (input.expectedCommitMessage !== undefined) {
+      const msgRes = await runSafeGit(tempDir, ["log", "-1", "--format=%B", restoredSha], { timeoutMs });
+      const actualMsg = msgRes.ok ? msgRes.stdout.replace(/\r\n/g, "\n").trim() : "";
+      if (actualMsg !== input.expectedCommitMessage.replace(/\r\n/g, "\n").trim()) {
+        throw new Error("持久化提交包的提交信息与记录不一致，禁止重推。");
+      }
+    }
+    if (input.expectedChangedFiles !== undefined && input.trustedAllowedPaths !== undefined) {
+      const baseTreeRes = await runSafeGit(tempDir, ["rev-parse", "--verify", `${input.baselineSha}^{tree}`], { timeoutMs });
+      const baselineTreeSha = baseTreeRes.ok ? baseTreeRes.stdout.trim() : "";
+      if (!FULL_SHA_RE.test(baselineTreeSha)) {
+        throw new Error("无法解析基线树 SHA 用于重推前提交树核验。");
+      }
+      const normExpected = normalizeExpectedChangedFiles(input.expectedChangedFiles);
+      if (!normExpected.ok) {
+        throw new Error(normExpected.reason);
+      }
+      const diffVerify = await verifyTreeDiffAgainstPolicyAndExpectedFiles({
+        repoDir: tempDir,
+        baselineTreeSha,
+        candidateTreeSha: input.expectedCandidateTreeSha,
+        expectedPaths: normExpected.paths,
+        trustedAllowedPaths: input.trustedAllowedPaths,
+        forbiddenPaths: input.forbiddenPaths ?? [],
+        protectedPaths: input.protectedPaths ?? [],
+        timeoutMs,
+      });
+      if (!diffVerify.ok) {
+        throw new Error(diffVerify.reason);
+      }
     }
     return tempDir;
   } catch (error: unknown) {
@@ -871,7 +1385,12 @@ export async function restoreTempRepoWithPersistedCommit(input: {
 export type ConditionalPushResult =
   | { readonly outcome: "pushed"; readonly remoteHeadSha: string }
   | { readonly outcome: "branch_conflict"; readonly remoteHeadSha: string; readonly reason: string }
+  | { readonly outcome: "post_push_remote_changed"; readonly remoteHeadSha: string | null; readonly remoteReachable: boolean; readonly reason: string }
   | { readonly outcome: "unknown"; readonly remoteHeadSha: string | null; readonly remoteReachable: boolean; readonly reason: string };
+
+function isPreWritePushRejection(stderr: string): boolean {
+  return /(?:stale info|\[rejected\]|already exists|non-fast-forward|fetch first|cannot lock ref)/i.test(stderr);
+}
 
 export async function pushCommitConditionalCreate(input: {
   readonly tempRepoDir: string;
@@ -880,9 +1399,14 @@ export async function pushCommitConditionalCreate(input: {
   readonly targetRef: string;
   readonly readTimeoutMs?: number;
   readonly pushTimeoutMs?: number;
+  readonly expectedFingerprint: string;
+  readonly beforeDispatch: () => Promise<void>;
+  readonly assertCanPush: () => void;
+  readonly testHooks?: GitDelivererTestHooks;
 }): Promise<ConditionalPushResult> {
   const preCheck = await lsRemoteBranchHead(input.remoteTarget, input.targetRef, {
     cwd: input.tempRepoDir,
+    expectedFingerprint: input.expectedFingerprint,
     timeoutMs: input.readTimeoutMs ?? 15_000,
     allowFileProtocol: true,
   });
@@ -904,38 +1428,95 @@ export async function pushCommitConditionalCreate(input: {
       reason: `远端已存在同名分支 ${input.targetRef}（当前 SHA ${preCheck.headSha.slice(0, 12)}），禁止覆盖或强推。`,
     };
   }
+  await input.testHooks?.afterPushPreCheck?.({
+    targetRef: input.targetRef,
+    commitSha: input.commitSha,
+    remoteTarget: input.remoteTarget,
+  });
   // Conditional create only: --force-with-lease=<ref>: requires remote ref to be absent.
   // Never pass --force / -f / +refspec so existing branches can never be overwritten.
+  const localEnv = path.isAbsolute(input.remoteTarget)
+    ? await localReceiveEnv(input.tempRepoDir, input.expectedFingerprint, input.targetRef, input.commitSha)
+    : null;
+  await input.beforeDispatch();
+  const blocker = await localRefBlocker(input.remoteTarget, input.targetRef, input.readTimeoutMs ?? 15_000, input.expectedFingerprint);
+  if (blocker) throw new GitDeliveryError(409, "delivery_snapshot_changed", blocker);
+  input.assertCanPush();
   const pushRes = await runSafeGit(
     input.tempRepoDir,
     [
       "push",
       "--atomic",
       "--no-follow-tags",
+      ...(localEnv ? ['--receive-pack="$SF_RECEIVER"'] : []),
       `--force-with-lease=${input.targetRef}:`,
       "--",
       input.remoteTarget,
       `${input.commitSha}:${input.targetRef}`,
     ],
     {
+      ...(localEnv ? { env: localEnv } : {}),
       timeoutMs: input.pushTimeoutMs ?? 30_000,
       allowFileProtocol: true,
     },
   );
+  await input.testHooks?.afterPushBeforePostCheck?.({
+    timedOut: pushRes.timedOut,
+    targetRef: input.targetRef,
+    commitSha: input.commitSha,
+    remoteTarget: input.remoteTarget,
+  });
 
   const postCheck = await lsRemoteBranchHead(input.remoteTarget, input.targetRef, {
     cwd: input.tempRepoDir,
+    expectedFingerprint: input.expectedFingerprint,
     timeoutMs: input.readTimeoutMs ?? 15_000,
     allowFileProtocol: true,
   });
   if (postCheck.reachable && postCheck.exists && postCheck.headSha === input.commitSha) {
     return { outcome: "pushed", remoteHeadSha: postCheck.headSha };
   }
-  if (postCheck.reachable && postCheck.exists && postCheck.headSha !== null && postCheck.headSha !== input.commitSha) {
+  // Case 1: git push actually succeeded (exit 0), but post-check sees a different SHA or missing branch.
+  // Remote was already written/mutated after our push -> MUST preserve original commit in needs_inspection (never regenerate commit).
+  if (pushRes.ok) {
+    const detail = postCheck.reachable
+      ? postCheck.exists && postCheck.headSha !== null
+        ? `推送已返回成功，但核验发现远端分支 ${input.targetRef} 已变为其他提交（${postCheck.headSha.slice(0, 12)}，原提交 ${input.commitSha.slice(0, 12)}）。已保留原提交并转入待核查，禁止重新生成提交。`
+        : `推送已返回成功，但核验发现远端分支 ${input.targetRef} 已不存在（可能被远端变更或删除）。已保留原提交并转入待核查，禁止重新生成提交。`
+      : `推送已返回成功，但推送后核验远端分支失败：${postCheck.error ?? "remote unreachable"}`;
+    return {
+      outcome: postCheck.reachable ? "post_push_remote_changed" : "unknown",
+      remoteHeadSha: postCheck.headSha,
+      remoteReachable: postCheck.reachable,
+      reason: detail,
+    };
+  }
+  // Case 2: git push cleanly failed BEFORE writing (exitConfirmed, not timedOut, non-zero exit + pre-write ref rejection)
+  // AND post-check confirms a conflicting SHA occupies the branch -> safe pre-write branch conflict.
+  if (
+    pushRes.exitConfirmed &&
+    !pushRes.timedOut &&
+    pushRes.exitCode !== 0 &&
+    isPreWritePushRejection(pushRes.stderr) &&
+    postCheck.reachable &&
+    postCheck.exists &&
+    postCheck.headSha !== null &&
+    postCheck.headSha !== input.commitSha
+  ) {
     return {
       outcome: "branch_conflict",
       remoteHeadSha: postCheck.headSha,
       reason: `远端分支 ${input.targetRef} 已被其他提交占用（${postCheck.headSha.slice(0, 12)}），已拒绝覆盖。`,
+    };
+  }
+  // Case 3: push timed out or exit unconfirmed or non-pre-write failure, yet remote has a different SHA ->
+  // cannot prove zero write occurred; preserve original commit in needs_inspection.
+  if (postCheck.reachable && postCheck.exists && postCheck.headSha !== null && postCheck.headSha !== input.commitSha) {
+    return {
+      outcome: "post_push_remote_changed",
+      remoteHeadSha: postCheck.headSha,
+      remoteReachable: true,
+      reason: `推送结果未确认，且远端分支 ${input.targetRef} 当前指向其他提交（${postCheck.headSha.slice(0, 12)}，原提交 ${input.commitSha.slice(0, 12)}）。已保留原提交并转入待核查，禁止重新生成提交。`,
     };
   }
   const stderrSummary = redactText(pushRes.stderr.trim() || (pushRes.timedOut ? "git push 超时" : "git push 失败"));
@@ -943,8 +1524,6 @@ export async function pushCommitConditionalCreate(input: {
     outcome: "unknown",
     remoteHeadSha: postCheck.headSha,
     remoteReachable: postCheck.reachable,
-    reason: pushRes.ok
-      ? `推送命令返回成功但远端分支状态未确认：${postCheck.error ?? "目标分支未出现在 ls-remote 结果中"}`
-      : `推送未能确认完成：${stderrSummary}`,
+    reason: `推送未能确认完成：${stderrSummary}`,
   };
 }

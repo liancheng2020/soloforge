@@ -2,15 +2,16 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { evaluateCrossModelIndependence, resolveParticipantCanonicalFamily } from "../../src/crossModelIndependence.js";
 import { computeCandidateDigest, CURRENT_CANDIDATE_DIGEST_VERSION } from "../../src/reviewRunner.js";
 import { persistedIndependenceFacts } from "../../src/orchestration/v02cAuthorization.js";
 import { computeRequirementDigest } from "../../src/orchestration/taskPrimitives.js";
-import { redactUnknown, toRelativeEvidencePath } from "../../src/redaction.js";
+import { redactUnknown } from "../../src/redaction.js";
 import { RoleConfigService, type ProjectConfigurationContext } from "../../src/roleConfigService.js";
 import { RoleConfigStore, insertSnapshotRecord } from "../../src/roleConfigStore.js";
 import type { ConnectionView, RoleConfig } from "../../src/roleConfigTypes.js";
 import { SqliteStateStore } from "../../src/stateStore.js";
-import type { AgentRole, NumberedAcceptanceCriterion } from "../../src/types.js";
+import type { AdapterName, AgentRole, NumberedAcceptanceCriterion, RoleParticipantSummary } from "../../src/types.js";
 import { deriveV02BIndependenceOutcome } from "../../src/v02bContracts.js";
 import type { V02BDesignReport, V02BDeveloperReport, V02BReviewReport } from "../../src/v02bRunner.js";
 import type { V02BSealedTestPlan, V02BVerificationReport } from "../../src/v02bVerifier.js";
@@ -123,25 +124,42 @@ export async function createV05ATestWorkspace(options?: {
       allowedPaths: ["src/"],
     });
     projectId = project.id;
-    const connA = roleConfigService.createConnection(v05aConnectionPayload("conn-a", "codex"));
-    const connB = roleConfigService.createConnection(v05aConnectionPayload("conn-b", "claude_code"));
-    const roleOf = (conn: ConnectionView, model: string): RoleConfig => ({
-      tool: conn.tool,
+    const designerConn = roleConfigService.createConnection(v05aConnectionPayload("V05A Designer", "openai"));
+    const developerConn = roleConfigService.createConnection(v05aConnectionPayload("V05A Developer", "gateway"));
+    const testerConn = roleConfigService.createConnection(v05aConnectionPayload("V05A Tester", "deepseek"));
+    const reviewerConn = roleConfigService.createConnection(v05aConnectionPayload("V05A Reviewer", "openai"));
+    const roleOf = (
+      toolKind: RoleConfig["toolKind"],
+      conn: ConnectionView,
+      requestedModel: string,
+      expectedModelFamily: string,
+      permissionMode: RoleConfig["permissionMode"],
+      allowedTools: readonly string[],
+    ): RoleConfig => ({
+      toolKind,
       connectionId: conn.id,
-      model,
+      connectionVersion: conn.configVersion,
+      requestedModel,
+      expectedModelFamily,
+      strictModelVerification: true,
+      timeoutMs: 120_000,
       maxLaunches: 2,
-      timeoutSeconds: 120,
+      permissionMode,
+      allowedTools,
     });
-    roleConfigService.createTemplate({
+    const template = roleConfigService.createTemplate({
       name: "V05A 四角色独立模板",
       independencePolicy: "independent_session",
       roles: {
-        designer: roleOf(connA, "gpt-5-codex"),
-        developer: roleOf(connA, "gpt-5-codex"),
-        tester: roleOf(connB, "claude-sonnet-4-5"),
-        reviewer: roleOf(connB, "claude-sonnet-4-5"),
+        designer: roleOf("codex_cli", designerConn, "gpt-5.4", "gpt", "plan", ["Read"]),
+        developer: roleOf("claude_code_cli", developerConn, "claude-sonnet-4-6", "claude", "acceptEdits", ["Read", "Edit"]),
+        tester: roleOf("codex_cli", testerConn, "deepseek-reasoner", "deepseek", "plan", ["Read"]),
+        reviewer: roleOf("codex_cli", reviewerConn, "gpt-5.4", "gpt", "plan", ["Read"]),
       },
-      makeDefault: true,
+    });
+    roleConfigService.saveProjectBinding(project.id, {
+      templateId: template.id,
+      templateVersion: template.configVersion,
     });
   } finally {
     roleStore.close();
@@ -160,13 +178,29 @@ export async function createV05ATestWorkspace(options?: {
   };
 }
 
-async function buildRealPatchText(repoDir: string, baselineSha: string, nextGreetingSource: string): Promise<string> {
+async function buildRealPatchText(
+  repoDir: string,
+  baselineSha: string,
+  nextGreetingSource: string,
+  extraFiles?: Readonly<Record<string, string>>,
+): Promise<string> {
   const scratchDir = await mkdtemp(path.join(os.tmpdir(), "sf-v05a-patch-"));
   try {
     git(os.tmpdir(), "clone", "--no-hardlinks", "--no-checkout", "--", repoDir, scratchDir);
     git(scratchDir, "checkout", "--detach", baselineSha);
+    const touchedPaths = ["src/greeting.ts"];
     await writeFile(path.join(scratchDir, "src", "greeting.ts"), nextGreetingSource, "utf8");
-    return `${git(scratchDir, "diff", "--", "src/greeting.ts")}\n`;
+    if (extraFiles !== undefined) {
+      for (const [relPath, content] of Object.entries(extraFiles)) {
+        const absPath = path.join(scratchDir, ...relPath.split("/"));
+        await mkdir(path.dirname(absPath), { recursive: true });
+        await writeFile(absPath, content, "utf8");
+        touchedPaths.push(relPath);
+      }
+    }
+    touchedPaths.sort();
+    git(scratchDir, "add", "-f", "--", ...touchedPaths);
+    return `${git(scratchDir, "diff", "--cached", "--", ...touchedPaths)}\n`;
   } finally {
     await rm(scratchDir, { recursive: true, force: true });
   }
@@ -190,6 +224,7 @@ export async function seedSupervisedDeliveryTask(
     readonly requirement?: string;
     readonly baselineRef?: string;
     readonly nextGreetingSource?: string;
+    readonly extraFiles?: Readonly<Record<string, string>>;
     readonly approveReview?: boolean;
     readonly skipReview?: boolean;
     readonly risks?: readonly string[];
@@ -219,7 +254,7 @@ export async function seedSupervisedDeliveryTask(
   const frozenSummary = "为 greet 增加空白兜底并去除首尾空白。";
   const requirementDigest = computeRequirementDigest(frozenSummary, acceptanceCriteria);
   const resolvedBaselineSha = git(ws.userRepoDir, "rev-parse", "--verify", `${baselineRef}^{commit}`);
-  const patchText = await buildRealPatchText(ws.userRepoDir, resolvedBaselineSha, nextGreetingSource);
+  const patchText = await buildRealPatchText(ws.userRepoDir, resolvedBaselineSha, nextGreetingSource, options?.extraFiles);
 
   const workbenchStore = new WorkbenchStore(ws.dbPath);
   const projectService = new ProjectService(workbenchStore);
@@ -321,10 +356,10 @@ export async function seedSupervisedDeliveryTask(
         sourceMode: "real_cli",
         simulated: false,
         roles: {
-          designer: { toolKind: "codex", executionMode: "real_cli" },
-          developer: { toolKind: "codex", executionMode: "real_cli" },
-          tester: { toolKind: "claude_code", executionMode: "real_cli" },
-          reviewer: { toolKind: "claude_code", executionMode: "real_cli" },
+          designer: { toolKind: "codex_cli", executionMode: "real_cli" },
+          developer: { toolKind: "claude_code_cli", executionMode: "real_cli" },
+          tester: { toolKind: "codex_cli", executionMode: "real_cli" },
+          reviewer: { toolKind: "codex_cli", executionMode: "real_cli" },
         },
         allowedPaths: [...project.allowedPaths],
         forbiddenPaths: [...project.forbiddenPaths],
@@ -340,14 +375,16 @@ export async function seedSupervisedDeliveryTask(
         configSnapshot,
         evidenceDir: taskEvidenceDir,
         limits,
+        budgetPolicy: {
+          enforcementMode: "count_and_time",
+          countAndTimeLimitsAccepted: true,
+        },
       });
     });
 
     const lease = orchestrator.acquireWorkspaceLease({
       workspaceKey,
       taskId,
-      holderPid: process.pid,
-      ttlMs: 60_000,
     });
     if (!lease.acquired) throw new Error(`Failed to acquire lease for ${taskId}`);
     const leaseToken = lease.lease.leaseToken;
@@ -356,19 +393,107 @@ export async function seedSupervisedDeliveryTask(
     const protectedPaths = [...project.hardLimits.protectedPaths];
 
     const writeEvidenceJson = async (relPath: string, data: unknown): Promise<{ relPath: string; absPath: string; sha256: string }> => {
-      const absPath = path.join(taskEvidenceDir, relPath);
+      const normalizedRel = relPath.replace(/\\/g, "/");
+      const absPath = path.join(taskEvidenceDir, normalizedRel);
       await mkdir(path.dirname(absPath), { recursive: true });
       const raw = `${JSON.stringify(data, null, 2)}\n`;
       await writeFile(absPath, raw, "utf8");
       const digest = createHash("sha256").update(raw, "utf8").digest("hex");
-      return { relPath: toRelativeEvidencePath(taskEvidenceDir, absPath), absPath, sha256: digest };
+      return { relPath: normalizedRel, absPath, sha256: digest };
     };
     const writeEvidenceText = async (relPath: string, text: string): Promise<{ relPath: string; absPath: string; sha256: string }> => {
-      const absPath = path.join(taskEvidenceDir, relPath);
+      const normalizedRel = relPath.replace(/\\/g, "/");
+      const absPath = path.join(taskEvidenceDir, normalizedRel);
       await mkdir(path.dirname(absPath), { recursive: true });
       await writeFile(absPath, text, "utf8");
       const digest = createHash("sha256").update(text, "utf8").digest("hex");
-      return { relPath: toRelativeEvidencePath(taskEvidenceDir, absPath), absPath, sha256: digest };
+      return { relPath: normalizedRel, absPath, sha256: digest };
+    };
+
+    const participants: RoleParticipantSummary[] = [];
+    const recordRealRoleAttempt = (
+      role: AgentRole,
+      attemptId: string,
+      adapterName: AdapterName,
+      requestedModel: string,
+      expectedModelFamily: string,
+      durationMs: number,
+    ) => {
+      const model = {
+        requestedModel,
+        returnedModel: requestedModel,
+        verifiedUpstreamModel: requestedModel,
+        expectedModelFamily,
+        verificationStatus: "verified" as const,
+        verificationReason: "V05 test fixture verified direct model",
+      };
+      const participant: RoleParticipantSummary = {
+        role,
+        runId: attemptId,
+        adapterName,
+        cliVersion: "1.0.0-test",
+        executionMode: "real_cli",
+        isAi: true,
+        connectionName: `V05A ${role}`,
+        connectionProvider: adapterName === "claude_code_cli" ? "gateway" : "openai",
+        authType: "api_key",
+        billingMode: "subscription_quota",
+        model,
+        canonicalModelFamily: resolveParticipantCanonicalFamily(model),
+        usage: {
+          cliLaunchCount: 1,
+          conversationTurns: 1,
+          apiRequestCount: 1,
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          totalTokens: 150,
+          source: "cli_reported",
+        },
+        cost: {
+          totalUsd: null,
+          currency: "USD",
+          source: "cli_reported",
+          billingMode: "subscription_quota",
+          cliReportedUsd: null,
+          budgetCapUsd: null,
+          hardCapEnforced: false,
+        },
+        durationMs,
+      };
+      participants.push(participant);
+      stateStore.updateAttempt({
+        attemptId,
+        cliVersion: participant.cliVersion,
+        requestedModel: model.requestedModel,
+        returnedModel: model.returnedModel,
+        verifiedUpstreamModel: model.verifiedUpstreamModel,
+        modelVerificationStatus: model.verificationStatus,
+        usageSource: participant.usage.source,
+        billingMode: "subscription_quota",
+        cliLaunchCount: participant.usage.cliLaunchCount,
+        totalTokens: participant.usage.totalTokens,
+        costUsd: null,
+        artifactRefs: { participant: JSON.stringify(participant) },
+      });
+      return {
+        cliVersion: participant.cliVersion,
+        requestedModel: model.requestedModel,
+        returnedModel: model.returnedModel,
+        verifiedUpstreamModel: model.verifiedUpstreamModel,
+        modelVerificationStatus: model.verificationStatus,
+        cliLaunchCount: 1,
+        modelApiRequests: 1,
+        inputTokens: 100,
+        outputTokens: 50,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        totalTokens: 150,
+        costUsd: null,
+        usageSource: "cli_reported" as const,
+        billingMode: "subscription_quota" as const,
+      };
     };
 
     // 1. Design stage
@@ -376,12 +501,13 @@ export async function seedSupervisedDeliveryTask(
     const designStart = orchestrator.startAttempt({
       taskId,
       nodeId: designNode.nodeId,
-      executorKind: "codex",
+      executorKind: "codex_cli",
       executionMode: "real_cli",
       workspaceLeaseToken: leaseToken,
-      requestedModel: "gpt-5-codex",
+      requestedModel: "gpt-5.4",
     });
     if (!designStart.started) throw new Error(`design start failed: ${designStart.reason}`);
+    const designTelemetry = recordRealRoleAttempt("designer", designStart.attempt.attemptId, "codex_cli", "gpt-5.4", "gpt", 120);
     const designId = `design-${taskId.slice(-8)}`;
     const designReport: V02BDesignReport = {
       schemaVersion: "v02b-design-report.1",
@@ -421,7 +547,7 @@ export async function seedSupervisedDeliveryTask(
         summary: { designId, status: "passed" },
       },
       resultSummary: "需求冻结完成",
-      telemetry: { requestedModel: "gpt-5-codex", cliLaunchCount: 1, modelApiRequests: 1, costUsd: null, usageSource: "cli_reported", billingMode: "subscription_quota" },
+      telemetry: designTelemetry,
     });
 
     // 2. Test plan stage
@@ -429,12 +555,13 @@ export async function seedSupervisedDeliveryTask(
     const planStart = orchestrator.startAttempt({
       taskId,
       nodeId: testPlanNode.nodeId,
-      executorKind: "claude_code",
+      executorKind: "codex_cli",
       executionMode: "real_cli",
       workspaceLeaseToken: leaseToken,
-      requestedModel: "claude-sonnet-4-5",
+      requestedModel: "deepseek-reasoner",
     });
     if (!planStart.started) throw new Error(`test_plan start failed: ${planStart.reason}`);
+    const planTelemetry = recordRealRoleAttempt("tester", planStart.attempt.attemptId, "codex_cli", "deepseek-reasoner", "deepseek", 140);
     const planVersion = "plan-r1-v1";
     const casesFile = await writeEvidenceText("test-plan/independent-cases.mjs", "export const cases = ['TC-1', 'TC-2'];\n");
     const testerSessionId = `sess-tester-${taskId.slice(-8)}`;
@@ -479,7 +606,7 @@ export async function seedSupervisedDeliveryTask(
       previousPlanVersion: null,
       changeReason: "初始封存独立测试方案",
       resultSummary: "独立测试方案已封存",
-      telemetry: { requestedModel: "claude-sonnet-4-5", cliLaunchCount: 1, modelApiRequests: 1, costUsd: null, usageSource: "cli_reported", billingMode: "subscription_quota" },
+      telemetry: planTelemetry,
     });
 
     // 3. Develop stage
@@ -487,22 +614,30 @@ export async function seedSupervisedDeliveryTask(
     const devStart = orchestrator.startAttempt({
       taskId,
       nodeId: devNode.nodeId,
-      executorKind: "codex",
+      executorKind: "claude_code_cli",
       executionMode: "real_cli",
       workspaceLeaseToken: leaseToken,
-      requestedModel: "gpt-5-codex",
+      requestedModel: "claude-sonnet-4-6",
     });
     if (!devStart.started) throw new Error(`develop start failed: ${devStart.reason}`);
+    const devTelemetry = recordRealRoleAttempt("developer", devStart.attempt.attemptId, "claude_code_cli", "claude-sonnet-4-6", "claude", 180);
     const diffFile = await writeEvidenceText("candidates/r1/workspace.diff", patchText);
-    const snapshotSha256 = sha256(canonicalJson({ files: { "src/greeting.ts": sha256(nextGreetingSource) } }));
+    const snapshotFiles: Record<string, string> = { "src/greeting.ts": sha256(nextGreetingSource) };
+    if (options?.extraFiles !== undefined) {
+      for (const [relPath, content] of Object.entries(options.extraFiles)) {
+        snapshotFiles[relPath] = sha256(content);
+      }
+    }
+    const snapshotSha256 = sha256(canonicalJson({ files: snapshotFiles }));
     const developerRunId = `run-dev-${taskId.slice(-8)}-r1`;
     const developerSessionId = `sess-dev-${taskId.slice(-8)}`;
-    const changedFiles = ["src/greeting.ts"];
+    const changedFiles = Object.keys(snapshotFiles).sort();
     const candidateDigest = computeCandidateDigest({
-      baselineRef,
-      diffSha256: diffFile.sha256,
-      snapshotSha256,
-      changedFiles,
+      developerRunId,
+      allowedPaths,
+      diffText: patchText,
+      requirementSummary: frozenSummary,
+      acceptanceCriteria,
     });
     const candidateId = `cand-${taskId.slice(-8)}-r1`;
     const devReport: V02BDeveloperReport = {
@@ -555,7 +690,7 @@ export async function seedSupervisedDeliveryTask(
       diffSha256: diffFile.sha256,
       changedFiles,
       resultSummary: "候选代码补丁已封存",
-      telemetry: { requestedModel: "gpt-5-codex", cliLaunchCount: 1, modelApiRequests: 1, costUsd: null, usageSource: "cli_reported", billingMode: "subscription_quota" },
+      telemetry: devTelemetry,
     });
 
     // 4. Programmatic verify stage
@@ -661,7 +796,7 @@ export async function seedSupervisedDeliveryTask(
       developerCanonicalFamily: null as string | null,
       reviewerCanonicalFamily: null as string | null,
       failureCode: fallbackOutcome.failureCode,
-      reason: fallbackOutcome.reason,
+      reason: fallbackOutcome.passed ? "independent_session verified" : (fallbackOutcome.failureCode ?? "independence_failed"),
     };
 
     if (!skipReview) {
@@ -669,14 +804,16 @@ export async function seedSupervisedDeliveryTask(
       const reviewStart = orchestrator.startAttempt({
         taskId,
         nodeId: reviewNode.nodeId,
-        executorKind: "claude_code",
+        executorKind: "codex_cli",
         executionMode: "real_cli",
         workspaceLeaseToken: leaseToken,
-        requestedModel: "claude-sonnet-4-5",
+        requestedModel: "gpt-5.4",
       });
       if (!reviewStart.started) throw new Error(`review start failed: ${reviewStart.reason}`);
+      const reviewTelemetry = recordRealRoleAttempt("reviewer", reviewStart.attempt.attemptId, "codex_cli", "gpt-5.4", "gpt", 110);
       const persistedDevAttempt = stateStore.listAttempts(taskId).find((a) => a.attemptId === devStart.attempt.attemptId)!;
-      const persistedFactsRes = persistedIndependenceFacts(stateStore.getTask(taskId)!, persistedDevAttempt, reviewStart.attempt);
+      const persistedReviewAttempt = stateStore.listAttempts(taskId).find((a) => a.attemptId === reviewStart.attempt.attemptId)!;
+      const persistedFactsRes = persistedIndependenceFacts(stateStore.getTask(taskId)!, persistedDevAttempt, persistedReviewAttempt);
       if (!persistedFactsRes.ok) {
         throw new Error(`persistedIndependenceFacts failed: ${persistedFactsRes.reason}`);
       }
@@ -695,7 +832,7 @@ export async function seedSupervisedDeliveryTask(
         developerCanonicalFamily: persistedFactsRes.facts.developerCanonicalFamily,
         reviewerCanonicalFamily: persistedFactsRes.facts.reviewerCanonicalFamily,
         failureCode: derived.failureCode,
-        reason: derived.reason,
+        reason: derived.passed ? "independent_session verified" : (derived.failureCode ?? "independence_failed"),
       };
       const reviewReport: V02BReviewReport & { readonly risks?: readonly string[] } = {
         schemaVersion: "v02b-review-report.1",
@@ -753,7 +890,7 @@ export async function seedSupervisedDeliveryTask(
         reportRelPath: reviewFile.relPath,
         reportSha256: reviewFile.sha256,
         disposition: approveReview ? "approve" : "implementation_defect",
-        telemetry: { requestedModel: "claude-sonnet-4-5", cliLaunchCount: 1, modelApiRequests: 1, costUsd: null, usageSource: "cli_reported", billingMode: "subscription_quota" },
+        telemetry: reviewTelemetry,
       });
     }
 
@@ -764,6 +901,12 @@ export async function seedSupervisedDeliveryTask(
     const traces = orchestrator.getCandidateTraces(taskId);
     const hardChecks = orchestrator.getHardChecksForCandidate(taskId, candidateId);
     const taskSnap = stateStore.getTask(taskId)!;
+    const devParticipant = participants.find((p) => p.role === "developer");
+    const revParticipant = participants.find((p) => p.role === "reviewer");
+    const reportIndependence =
+      devParticipant !== undefined && revParticipant !== undefined
+        ? evaluateCrossModelIndependence(devParticipant, revParticipant, "independent_session")
+        : null;
     const collabReport: V02CFourRoleReport = {
       schemaVersion: "v02c-four-role-report.1",
       workflowMode: "four_role_v02c",
@@ -784,7 +927,8 @@ export async function seedSupervisedDeliveryTask(
       finishedAt: now,
       durationMs: 600,
       requestedIndependencePolicy: "independent_session",
-      independence: fullIndependence,
+      independence: reportIndependence,
+      participants,
       requirementVersion: 1,
       baselineRef,
       designReportPath: designFile.relPath,
@@ -802,7 +946,7 @@ export async function seedSupervisedDeliveryTask(
       disagreements: [],
       decisions: [],
       pendingDecisionId: null,
-      planRevisions: [...stateStore.listPlanRevisions(taskId)],
+      planRevisions: [...stateStore.listV02CPlanRevisions(taskId)],
       supplementRecords: [],
       failureObservations: [],
       developerReworkRounds: usage.developerReworkRounds,
