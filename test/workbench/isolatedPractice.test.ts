@@ -25,8 +25,8 @@ import {
   V03C_ISOLATED_PROJECT_MODE, V03C_LOCAL_TOOLCHAIN_ID, generateIsolatedPracticeTestPlan,
   resolveIsolatedPersistenceMode, reviewIsolatedPracticeCandidate, runIsolatedPracticeDevelop,
   runIsolatedPracticeVerification, safeWriteIsolatedFile, type V03CIsolatedProjectConfig,
-} from "../../src/v03cIsolatedPractice.js";
-import { parseOriginal } from "../../src/scenarios/feedrelay/intent.js";
+} from "../../src/isolatedPractice.js";
+import { parseOriginal } from "../../src/scenarios/isolatedPractice/intent.js";
 import {
   captureWorkspaceSnapshot, computeWorkspaceDiff, computeWorkspaceSnapshotDigest,
 } from "../../src/workspace/workspaceDiff.js";

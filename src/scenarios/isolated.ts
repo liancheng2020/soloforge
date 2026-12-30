@@ -1,12 +1,12 @@
 import {
   readRegisteredProjectFromDb, verifyIsolatedSourceRepository, type V03CIsolatedProjectConfig,
 } from "../workspace/isolatedWorkspace.js";
-import { buildIsolatedStageDecisionOptions, runIsolatedPracticeDesign } from "./feedrelay/design.js";
-import { resolveIsolatedPersistenceMode } from "./feedrelay/intent.js";
-import { generateIsolatedPracticeTestPlan } from "./feedrelay/testPlan.js";
-import { runIsolatedPracticeDevelop } from "./feedrelay/developer.js";
-import { runIsolatedPracticeVerification } from "./feedrelay/verification.js";
-import { reviewIsolatedPracticeCandidate, deriveIsolatedCommitMessage } from "./feedrelay/review.js";
+import { buildIsolatedStageDecisionOptions, runIsolatedPracticeDesign } from "./isolatedPractice/design.js";
+import { resolveIsolatedPersistenceMode } from "./isolatedPractice/intent.js";
+import { generateIsolatedPracticeTestPlan } from "./isolatedPractice/testPlan.js";
+import { runIsolatedPracticeDevelop } from "./isolatedPractice/developer.js";
+import { runIsolatedPracticeVerification } from "./isolatedPractice/verification.js";
+import { reviewIsolatedPracticeCandidate, deriveIsolatedCommitMessage } from "./isolatedPractice/review.js";
 
 // Single registration point for the offline isolated-project workflow.
 export const isolatedScenario = {
