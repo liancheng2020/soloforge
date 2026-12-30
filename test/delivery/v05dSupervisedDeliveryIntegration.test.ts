@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, mkdir, mkdtemp, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -44,12 +44,21 @@ interface V05DWorkspace {
   cleanup(): Promise<void>;
 }
 
+const pythonChecks = [
+  "import unittest",
+  "from pathlib import Path",
+  "class Greeting(unittest.TestCase):",
+  "    def test_greet(self):",
+  "        self.assertIn('export function greet', Path('src/greeting.mjs').read_text())",
+  "",
+].join("\n");
+
 async function createV05DWorkspace(options?: {
   readonly withDirtyUserRepo?: boolean;
   readonly projectName?: string;
   readonly remoteUrlOverride?: string;
   readonly skipTestCommand?: boolean;
-  readonly testChanges?: boolean;
+  readonly testChanges?: "node" | "node-glob" | "unittest";
 }): Promise<V05DWorkspace> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "sf-v05d-"));
   const bareRemoteDir = path.join(rootDir, "remote.git");
@@ -85,6 +94,18 @@ async function createV05DWorkspace(options?: {
     ].join("\n"),
     "utf8",
   );
+  if (options?.testChanges === "node-glob") {
+    await mkdir(path.join(userRepoDir, "checks"));
+    for (const file of ["greeting.mjs", "other.mjs"]) {
+      await copyFile(path.join(userRepoDir, "test/greeting.test.mjs"), path.join(userRepoDir, "checks", file));
+    }
+    git(userRepoDir, "add", "checks");
+  } else if (options?.testChanges === "unittest") {
+    await mkdir(path.join(userRepoDir, "checks"));
+    await writeFile(path.join(userRepoDir, "checks/testGreeting.py"), pythonChecks);
+    await writeFile(path.join(userRepoDir, "checks/testOther.py"), pythonChecks);
+    git(userRepoDir, "add", "checks");
+  }
   git(userRepoDir, "add", "README.md", "src/greeting.mjs", "test/greeting.test.mjs");
   git(userRepoDir, "commit", "-m", "init: baseline greeting module and unit test");
   git(userRepoDir, "remote", "add", "origin", options?.remoteUrlOverride ?? bareRemoteDir);
@@ -113,10 +134,14 @@ async function createV05DWorkspace(options?: {
     const project = await projectService.create({
       path: userRepoDir,
       name: options?.projectName ?? "V05D 受控交付演练项目",
-      allowedPaths: options?.testChanges ? ["src/", "test/"] : ["src/"],
+      allowedPaths: options?.testChanges ? ["src/", "test/", "checks/"] : ["src/"],
       commands: {
         typecheck: null,
-        test: options?.skipTestCommand ? null : "node --test test/greeting.test.mjs",
+        test: options?.skipTestCommand ? null : {
+          node: "node --test test/greeting.test.mjs",
+          "node-glob": "node --test --test-reporter=tap checks/./*.mjs",
+          unittest: "python3 -B -m unittest discover -s checks",
+        }[options?.testChanges ?? "node"],
         build: null,
       },
     });
@@ -912,60 +937,89 @@ describe("V05-D Workbench Supervised Delivery Closed Loop Integration", () => {
     } finally { await remoteServer.close(); }
   });
 
-  it("V10-A rejects empty or skipped project tests and unreviewed scope changes after restart", async t => {
-    const ws = await createV05DWorkspace({ testChanges: true });
-    t.after(() => ws.cleanup());
-    const base = createGreetingRoleProvider();
-    const bodies = {
-      empty: "// no tests",
-      skipped: "import {test} from 'node:test'; test.skip('greets non-empty name', () => {});",
-      weakened: "import {test} from 'node:test'; test('greets non-empty name', () => {});",
-    };
-    let body = bodies.empty;
-    const roleProvider: ProjectProfileOfflineRoleProvider = {
-      ...base,
-      develop: async ctx => {
-        await base.develop(ctx);
-        await writeFile(path.join(ctx.workspaceDir, "test/greeting.test.mjs"), body);
-      },
-    };
-    const start = () => startWorkbenchServer({
-      port: 0, quiet: true, dbPath: ws.dbPath, evidenceBaseDir: ws.evidenceBaseDir, webDistDir: WEB_DIST_DIR,
-      delivery: { mode: "local_bare_test_remote", allowedBareRemoteRoot: ws.rootDir },
-      supervisedDelivery: { enabled: true, allowedProjectIds: [ws.projectId], scriptProjectIds: [ws.projectId],
-        execution: { kind: "fake_cli", roleProvider } },
+  for (const runner of ["node", "node-glob", "unittest"] as const) {
+    it("V10-A rechecks " + runner + " test evidence and coverage approval after restart", async t => {
+      const ws = await createV05DWorkspace({ testChanges: runner });
+      t.after(() => ws.cleanup());
+      const base = createGreetingRoleProvider();
+      const bodies = {
+        empty: "// no tests",
+        skipped: "import {test} from 'node:test'; test.skip('greets non-empty name', () => {});",
+        weakened: "import {test} from 'node:test'; test('greets non-empty name', () => {});",
+      };
+      const cases = runner === "node" ? Object.keys(bodies) : ["weakened", "removed", "renamed", "stale", "approved"];
+      if (runner === "node-glob") cases.push("unchanged");
+      const sourcePath = runner === "node-glob" ? "checks/greeting.mjs" : "checks/testGreeting.py";
+      const reviewed = new Map<string, readonly string[]>();
+      let mode = "";
+      const roleProvider: ProjectProfileOfflineRoleProvider = {
+        ...base,
+        develop: async ctx => {
+          await base.develop(ctx);
+          if (runner === "node") {
+            const source = Object.entries(bodies).find(([key]) => key === mode)?.[1];
+            assert.ok(source);
+            return writeFile(path.join(ctx.workspaceDir, "test/greeting.test.mjs"), source);
+          }
+          if (mode === "unchanged") return;
+          const file = path.join(ctx.workspaceDir, sourcePath);
+          if (mode === "removed") return rm(file);
+          if (mode === "renamed") return rename(file, path.join(ctx.workspaceDir, "checks/ignored.py"));
+          if (mode === "weakened") {
+            return writeFile(file, runner === "node-glob" ? bodies.weakened : pythonChecks.replace(/self\.assertIn.+/, "pass"));
+          }
+          return appendFile(file, (runner === "node-glob" ? "//" : "#") + " kept existing assertion\n");
+        },
+        review: ctx => {
+          const review = base.review(ctx);
+          if (ctx.testScope) reviewed.set(mode, ctx.testScope.files);
+          if (!ctx.testScope || (mode !== "stale" && mode !== "approved")) return review;
+          return { ...review, testScopeReview: {
+            ...ctx.testScope, verdict: "coverage_preserved", evidence: "Only a comment was added.",
+            candidateDigest: mode === "stale" ? "0".repeat(64) : ctx.testScope.candidateDigest,
+          } };
+        },
+      };
+      const start = () => startWorkbenchServer({
+        port: 0, quiet: true, dbPath: ws.dbPath, evidenceBaseDir: ws.evidenceBaseDir, webDistDir: WEB_DIST_DIR,
+        delivery: { mode: "local_bare_test_remote", allowedBareRemoteRoot: ws.rootDir },
+        supervisedDelivery: { enabled: true, allowedProjectIds: [ws.projectId], scriptProjectIds: [ws.projectId],
+          execution: { kind: "fake_cli", roleProvider } },
+      });
+      let server = await start();
+      const ids = new Map<string, string>();
+      try {
+        const cookie = await bootstrapSession(server.url);
+        for (const key of cases) {
+          mode = key;
+          const { task } = await previewAndCreateTask(server.url, cookie, {
+            projectId: ws.projectId, title: "测试范围", requirement: "修复空白输入并保留已有断言",
+            executionMode: "supervised_delivery", idempotencyKey: "test-scope-" + key,
+          });
+          await waitForTaskStatus(server.url, cookie, task.taskId, ["ready_for_delivery", "blocked", "failed", "needs_inspection"]);
+          ids.set(key, task.taskId);
+        }
+      } finally { await server.close(); }
+      server = await start();
+      try {
+        const cookie = await bootstrapSession(server.url);
+        for (const [key, id] of ids) {
+          const task = await waitForTaskStatus(server.url, cookie, id, ["ready_for_delivery", "blocked", "failed", "needs_inspection"]);
+          const res = await apiJson(server.url, "/api/tasks/" + id + "/delivery/preview", {
+            method: "POST", cookie, body: { targetBranch: "soloforge/v05d-greeting-loop", commitMessage: "feat(v05d): 为问候函数补齐空白输入回退逻辑" },
+          });
+          assert.equal(res.status, 200);
+          const preview = res.json["delivery"] as DeliveryPreviewView;
+          if (runner !== "node") assert.deepEqual(reviewed.get(key), key === "unchanged" ? undefined : [sourcePath], key);
+          const allowed = key === "approved" || key === "unchanged";
+          assert.equal(task.status === "ready_for_delivery", allowed, key);
+          assert.equal(task.result.realDeliveryAuthorized, allowed, key);
+          assert.equal(preview.canDeliver, allowed, key);
+        }
+        assert.equal(listBareRemoteBranches(ws.bareRemoteDir).size, 1);
+      } finally { await server.close(); }
     });
-    let server = await start();
-    const ids = new Map<string, string>();
-    try {
-      const cookie = await bootstrapSession(server.url);
-      for (const [key, source] of Object.entries(bodies)) {
-        body = source;
-        const { task } = await previewAndCreateTask(server.url, cookie, {
-          projectId: ws.projectId, title: "测试范围", requirement: "修复空白输入并保留已有断言",
-          executionMode: "supervised_delivery", idempotencyKey: "test-scope-" + key,
-        });
-        await waitForTaskStatus(server.url, cookie, task.taskId, ["ready_for_delivery", "blocked", "failed", "needs_inspection"]);
-        ids.set(key, task.taskId);
-      }
-    } finally { await server.close(); }
-    server = await start();
-    try {
-      const cookie = await bootstrapSession(server.url);
-      const allowed: string[] = [];
-      for (const [key, id] of ids) {
-        const task = await waitForTaskStatus(server.url, cookie, id, ["ready_for_delivery", "blocked", "failed", "needs_inspection"]);
-        const res = await apiJson(server.url, "/api/tasks/" + id + "/delivery/preview", {
-          method: "POST", cookie, body: { targetBranch: "soloforge/v05d-greeting-loop", commitMessage: "feat(v05d): 为问候函数补齐空白输入回退逻辑" },
-        });
-        assert.equal(res.status, 200);
-        const preview = res.json["delivery"] as DeliveryPreviewView;
-        if (task.status === "ready_for_delivery" || task.result.realDeliveryAuthorized || preview.canDeliver) allowed.push(key);
-      }
-      assert.deepEqual(allowed, []);
-      assert.equal(listBareRemoteBranches(ws.bareRemoteDir).size, 1);
-    } finally { await server.close(); }
-  });
+  }
 
   it("T10: revocation after design stops dispatch, verdict-only approval never authorizes delivery", async t => {
     const ws = await createV05DWorkspace();
