@@ -1,0 +1,60 @@
+{
+  "role": "tester",
+  "tool": {
+    "kind": "codex_cli",
+    "executable": "codex",
+    "minVersion": "0.100.0"
+  },
+  "connection": {
+    "name": "codex-deepseek-tester",
+    "provider": "deepseek_official",
+    "protocol": "openai_responses_compatible",
+    "baseUrl": "https://api.deepseek.com",
+    "authType": "api_key_env",
+    "credentialEnvVar": "DEEPSEEK_API_KEY",
+    "providerConfig": {
+      "id": "deepseek",
+      "displayName": "DeepSeek",
+      "wireApi": "responses",
+      "envKey": "DEEPSEEK_API_KEY",
+      "requiresOpenAiAuth": false
+    },
+    "billingMode": "api_pay_as_you_go",
+    "viaGateway": false,
+    "gatewayName": null,
+    "declaredUpstream": "DeepSeek Official",
+    "trustsUpstreamModelHeader": false,
+    "sessionHomeEnvVar": null
+  },
+  "model": {
+    "requestedModel": "deepseek-chat",
+    "expectedModelFamily": "deepseek",
+    "strictModelVerification": true,
+    "trustedAliasTarget": null
+  },
+  "policy": {
+    "allowRealExecution": false,
+    "allowSendRepoContent": false,
+    "workspaceMode": "disposable_temp_fixture",
+    "permissionMode": "plan",
+    "allowedTools": [
+      "Read"
+    ],
+    "disallowedTools": [
+      "Edit",
+      "Write",
+      "Bash",
+      "PowerShell",
+      "WebFetch",
+      "WebSearch",
+      "NotebookEdit"
+    ],
+    "isolationMode": "supervised_degraded",
+    "timeoutMs": 120000,
+    "killGraceMs": 500,
+    "confirmExitTimeoutMs": 2000,
+    "maxOutputBytes": 524288,
+    "maxBudgetUsd": 0.4,
+    "maxCliLaunches": 1
+  }
+}

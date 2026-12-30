@@ -12,8 +12,6 @@ import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/work
 
 const CURRENT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(CURRENT_DIR, "..", "..");
-const SHOTS = path.join(REPO_ROOT, "docs", "screenshots", "v03a1");
-const UPDATE_SCREENSHOTS = process.env["UPDATE_SOLOFORGE_SCREENSHOTS"] === "1";
 
 function browserExecutable(): { readonly path: string | null; readonly reason: string } {
   const configured = process.env["SOLOFORGE_BROWSER_PATH"] ?? process.env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"];
@@ -33,7 +31,7 @@ function browserExecutable(): { readonly path: string | null; readonly reason: s
   return { path: null, reason: "未找到可执行的 Chromium/Chrome；请设置 SOLOFORGE_BROWSER_PATH。浏览器交互验证存在环境缺口，未以静态断言替代。" };
 }
 
-const takeScreenshot = screenshotWriter(UPDATE_SCREENSHOTS ? SHOTS : null, "browser-screenshots", false);
+const takeScreenshot = screenshotWriter(null, "browser-screenshots", false);
 
 async function createBrowserRepo(repo: string, packageName: string): Promise<void> {
   await mkdir(repo, { recursive: true });

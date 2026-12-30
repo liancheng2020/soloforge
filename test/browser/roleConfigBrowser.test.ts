@@ -13,11 +13,9 @@ import {
 
 const TEST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
-const SHOTS = path.join(REPO_ROOT, "docs", "screenshots", "v03a2");
-const UPDATE_SCREENSHOTS = process.env["UPDATE_SOLOFORGE_SCREENSHOTS"] === "1";
 
 
-const takeScreenshot = screenshotWriter(UPDATE_SCREENSHOTS ? SHOTS : null, "role-config-screenshots", true);
+const takeScreenshot = screenshotWriter(null, "role-config-screenshots", true);
 
 async function createRepo(dir: string, name: string): Promise<string> {
   await mkdir(dir, { recursive: true });

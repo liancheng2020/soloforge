@@ -148,7 +148,7 @@ describe("V02-A Secondary Re-verification Fixes (P1-A/B/C & P2-A/B/C)", () => {
       const evidenceDir = path.join(tmpDir, "runs");
       const dbPath = path.join(tmpDir, "state.sqlite");
       const base = await loadExecutionProfileFromFile(path.join(
-        REPO_ROOT, "docs", "examples", "v01b2-real-execution-config.example.json",
+        REPO_ROOT, "test", "fixtures", "examples", "v01b2-real-execution-config.example.json",
       ));
       const originalEndpoint = "https://original-gateway.invalid/anthropic";
       const changedEndpoint = "https://original-gateway.invalid/other-route";

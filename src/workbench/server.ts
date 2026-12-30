@@ -619,7 +619,7 @@ export async function startWorkbenchServer(options: ServerOptions = {}): Promise
         const url = new URL(req.url ?? "/", `http://${rawHost}`);
         const method = req.method ?? "GET";
         if (url.pathname === "/api/health" && method === "GET") {
-          sendJson(res, 200, { status: "ok", service: "soloforge-workbench", version: "0.1.0", uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), loopbackOnly: true });
+          sendJson(res, 200, { status: "ok", service: "soloforge-workbench", version: "1.0.0", uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000), loopbackOnly: true });
           return;
         }
         if (url.pathname === "/api/session/bootstrap" && method === "GET") {

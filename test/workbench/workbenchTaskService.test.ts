@@ -208,7 +208,7 @@ function createBody(preview: Awaited<ReturnType<WorkbenchTaskService["preview"]>
 async function runCrashWorker(
   args: { readonly db: string; readonly evidenceDir: string; readonly body: Record<string, unknown>; readonly key: string; readonly mode?: "crash" },
 ): Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null; readonly stdout: string; readonly stderr: string }> {
-  const worker = path.resolve(process.cwd(), "dist", "test", "v03b1CrashWorker.js");
+  const worker = path.resolve(process.cwd(), "dist", "test", "crashWorker.js");
   return await new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [
       worker,

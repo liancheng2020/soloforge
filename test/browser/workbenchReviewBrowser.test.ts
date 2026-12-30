@@ -27,11 +27,9 @@ import { V03B1_EXECUTION_MODE, V03B1_TASK_SCHEMA } from "../../src/workbench/tas
 
 const TEST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
-const SHOTS = path.join(REPO_ROOT, "docs", "screenshots", "v03b2");
-const UPDATE_SCREENSHOTS = process.env["UPDATE_SOLOFORGE_SCREENSHOTS"] === "1";
 
 
-const takeScreenshot = screenshotWriter(UPDATE_SCREENSHOTS ? SHOTS : null, "review-screenshots", true);
+const takeScreenshot = screenshotWriter(null, "review-screenshots", true);
 
 async function createRepo(dir: string, name: string): Promise<string> {
   await mkdir(dir, { recursive: true });

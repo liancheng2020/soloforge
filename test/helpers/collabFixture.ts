@@ -6,37 +6,43 @@ export const FAKE_CODEX_SCRIPT = path.resolve(process.cwd(), "dist", "test", "fa
 export const CLI_SCRIPT = path.resolve(process.cwd(), "dist", "src", "cli.js");
 export const CODEX_DESIGNER_EXAMPLE_CONFIG = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c1-codex-designer-config.example.json",
 );
 export const CODEX_DESIGNER_CHATGPT_CONFIG = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c2-codex-designer-chatgpt-config.example.json",
 );
 export const CLAUDE_DEV_EXAMPLE_CONFIG = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01b2-real-execution-config.example.json",
 );
 export const CODEX_REVIEWER_EXAMPLE_CONFIG = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c1-codex-reviewer-config.example.json",
 );
 export const CODEX_REVIEWER_DEEPSEEK_CONFIG = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c2-codex-reviewer-deepseek-config.example.json",
 );
 export const COLLAB_EXAMPLE_REPORT = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c2-sanitized-collab-report.example.json",
 );

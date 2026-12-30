@@ -406,6 +406,6 @@ onMounted(loadProjects);
     </main>
 
     <main v-else class="page"><RoleSettings /></main>
-    <footer><span>SoloForge v0.1.0 · 任务创建与追踪</span><span>仅监听 127.0.0.1 · 同源会话保护 · 不修改登记仓库原工作区</span></footer>
+    <footer><span>SoloForge v1.0.0 · 任务创建与追踪</span><span>仅监听 127.0.0.1 · 同源会话保护 · 不修改登记仓库原工作区</span></footer>
   </div>
 </template>

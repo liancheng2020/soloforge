@@ -6,8 +6,8 @@ import path from "node:path";
 const browserOnly = process.argv.includes("--web");
 // These integration suites exercise Chromium alongside process and repository checks.
 const mixedBrowserSuites = new Set([
-  "v03cIsolatedPractice.test.ts", "v04aBackgroundRecovery.test.ts",
-  "v04b1FourRoleDecision.test.ts", "v05cSecondRepoReuse.test.ts",
+  "isolatedPractice.test.ts", "backgroundRecovery.test.ts",
+  "decisionWorkflow.test.ts", "secondRepoReuse.test.ts",
 ]);
 const files = readdirSync("test", { recursive: true, withFileTypes: true })
   .filter(entry => entry.isFile() && entry.name.endsWith(".test.ts"))

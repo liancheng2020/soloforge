@@ -16,11 +16,9 @@ import { ProjectService, WorkbenchStore, startWorkbenchServer } from "../../src/
 
 const TEST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
-const SHOTS = path.join(REPO_ROOT, "docs", "screenshots", "v03b3");
-const UPDATE_SCREENSHOTS = process.env["UPDATE_SOLOFORGE_SCREENSHOTS"] === "1";
 
 
-const takeScreenshot = screenshotWriter(UPDATE_SCREENSHOTS ? SHOTS : null, "controls-screenshots", true);
+const takeScreenshot = screenshotWriter(null, "controls-screenshots", true);
 
 async function createRepo(dir: string, name: string): Promise<string> {
   await mkdir(dir, { recursive: true });

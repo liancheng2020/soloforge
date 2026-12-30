@@ -1,8 +1,8 @@
 {
   "name": "soloforge",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "Local CLI for supervised coding, reproducible fixture verification and independent review",
+  "description": "受监督的个人开发工作台，提供可追溯验证与受控交付",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"
@@ -12,9 +12,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && vue-tsc -p web/tsconfig.json --noEmit",
     "test": "npm run build && node scripts/test.mjs",
     "demo": "npm run build && node dist/src/cli.js demo",
-    "demo:v02a": "npm run build && node dist/src/cli.js task demo",
-    "demo:v02b": "npm run build && node dist/src/cli.js task demo-v02b",
-    "demo:v02c": "npm run build && node dist/src/cli.js task demo-v02c",
     "preflight": "npm run build && node dist/src/cli.js preflight",
     "soloforge": "node dist/src/cli.js",
     "build:backend": "tsc -p tsconfig.json",

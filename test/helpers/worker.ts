@@ -11,7 +11,7 @@ import { jsonRequest, record } from "./http.js";
 const TEST_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO_ROOT = path.resolve(TEST_DIR, "..", "..");
 const WEB_DIST_DIR = path.join(REPO_ROOT, "web", "dist");
-const WORKER_SCRIPT = path.join(TEST_DIR, "v04aServerWorker.js");
+const WORKER_SCRIPT = path.join(TEST_DIR, "serverWorker.js");
 
 export interface WorkerInfo {
   readonly child: ChildProcess;

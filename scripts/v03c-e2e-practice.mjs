@@ -412,7 +412,7 @@ async function main() {
     assert.ok(replayBDir !== null);
     const testFileContent = await readFile(path.join(replayBDir, "test", "uncertain-filter.test.ts"), "utf8");
     assert.match(testFileContent, /from '\.\.[\/]web[\/]uncertain-filter\.js'/);
-    const { verifyGeneratedCompanion } = await requireDistModule("dist/test/v03cCompanion.js");
+    const { verifyGeneratedCompanion } = await requireDistModule("dist/test/isolatedPracticeCompanion.js");
     const companionTestsPassed = await verifyGeneratedCompanion(replayBDir);
 
     const isoHeadAfter = git(isoRepoDir, "rev-parse", "HEAD");

@@ -26,7 +26,8 @@ const COLLAB_RUNNER_MODULE = path.join(DIST_ROOT, "src", "orchestration/collabRu
 const EXEC_CONFIG_MODULE = path.join(DIST_ROOT, "src", "config/executionConfig.js");
 const CODEX_DESIGNER_EXAMPLE = path.join(
   REPO_ROOT,
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c1-codex-designer-config.example.json",
 );

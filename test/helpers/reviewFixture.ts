@@ -7,25 +7,29 @@ export const FAKE_CODEX_SCRIPT = path.resolve(process.cwd(), "dist", "test", "fa
 export const CLI_SCRIPT = path.resolve(process.cwd(), "dist", "src", "cli.js");
 export const CODEX_EXAMPLE_CONFIG = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c1-codex-reviewer-config.example.json",
 );
 export const CODEX_DESIGNER_EXAMPLE_CONFIG = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c1-codex-designer-config.example.json",
 );
 export const REVIEW_EXAMPLE_REPORT = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c1-sanitized-review-report.example.json",
 );
 export const DESIGN_EXAMPLE_REPORT = path.resolve(
   process.cwd(),
-  "docs",
+  "test",
+  "fixtures",
   "examples",
   "v01c1-sanitized-design-report.example.json",
 );
