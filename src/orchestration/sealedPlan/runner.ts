@@ -1,3 +1,4 @@
+import type { TestScopeReview } from "../../verification/testScope.js";
 import { makeId } from "../taskPrimitives.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -142,6 +143,7 @@ export interface V02BReviewCriterionResult {
 }
 
 export interface V02BReviewReport {
+  readonly testScopeReview?: TestScopeReview;
   readonly schemaVersion: "v02b-review-report.1";
   readonly simulated: boolean;
   readonly executionMode: "mock" | "fake_cli" | "real_cli";

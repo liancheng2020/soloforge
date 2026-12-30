@@ -1,3 +1,4 @@
+import { changedTestScope, readTestScopeReview } from "../../verification/testScope.js";
 import path from "node:path";
 import type { CandidateRecord, RequirementVersionRecord } from "../../storage/stateTypes.js";
 import {
@@ -658,6 +659,7 @@ export function validateV02BReviewReportContent(
     readonly expectedIndependencePolicy: IndependencePolicy;
     readonly actualIndependenceFacts: V02BIndependenceFacts;
     readonly claimedDeliveryEligible: boolean;
+    readonly projectTestCommand?: string | null | undefined;
   },
 ): V02BCheckResult & { readonly deliveryEligible?: boolean } {
   const { candidate, frozenReq } = params;
@@ -813,6 +815,12 @@ export function validateV02BReviewReportContent(
     }
   } else if (status === "passed" || verdict === "approve") {
     return fail("candidate_evidence_mismatch", "Review report status passed/verdict approve contradicts deliveryEligible=false.");
+  }
+  if (deliveryEligible && params.projectTestCommand !== undefined) {
+    const scope = changedTestScope(candidate, params.expectedPlanVersion, params.projectTestCommand);
+    if (scope && !readTestScopeReview(parsed["testScopeReview"], scope)) {
+      return fail("candidate_evidence_mismatch", "Missing or stale approval of test scope for this candidate and plan.");
+    }
   }
   if (params.claimedDeliveryEligible && !deliveryEligible) {
     return fail("candidate_evidence_mismatch", "Review outcome claims delivery but the report on disk is not delivery eligible.");

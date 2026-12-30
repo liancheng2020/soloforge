@@ -183,7 +183,9 @@ export function buildPythonQuotaGuardRoleProvider(): ProjectProfileOfflineRolePr
         "utf8",
       );
     },
-    review: ({ verificationReport, profileEvidence }) => ({
+    review: ({ verificationReport, profileEvidence, testScope }) => ({
+      ...(testScope ? { testScopeReview: { ...testScope, verdict: "coverage_preserved" as const,
+        evidence: "新增查询失败用例并保留原有额度告警断言，核对独立用例和项目测试。" } } : {}),
       disposition: verificationReport.passed && profileEvidence.passed ? "approve" : "implementation_defect",
       suggestedCommitMessage: "fix: 查询失败时保留额度告警等级",
     }),

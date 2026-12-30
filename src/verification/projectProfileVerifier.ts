@@ -1,3 +1,5 @@
+import { hasPassingProjectTests, readProjectTestResults, type ProjectTestResults } from "./projectTestResults.js";
+import type { TestScope, TestScopeReview } from "./testScope.js";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -266,6 +268,7 @@ export type ProfileCommandSlot = "typecheck" | "build" | "test";
 export type ProfileIntegrityStep = ProfileCommandSlot | "independent_cases";
 
 export interface ProfileCommandExecutionRecord {
+  readonly testResults?: ProjectTestResults | null;
   readonly slot: ProfileCommandSlot;
   readonly command: string;
   readonly executable: string;
@@ -496,6 +499,10 @@ export function validateProfileVerificationEvidenceContent(
           !stringArraysEqual(cmd.args, plan.parsed.args)) {
         return fail("candidate_evidence_mismatch", "Profile command differs from frozen slot " + slot);
       }
+      // Historical reports remain readable, but an exit code alone cannot grant a new approval.
+      if (slot === "test" && !hasPassingProjectTests(cmd.testResults, cmd.args)) {
+        return fail("programmatic_verification_failed", "Missing or inconsistent project test results. Run verification again.");
+      }
       if (!cmd.passed || cmd.postCommandMutation || !cmd.exitConfirmed || cmd.exitCode !== 0 ||
           cmd.timedOut || cmd.error !== null || cmd.signal !== null ||
           !Number.isFinite(cmd.durationMs) || cmd.durationMs < 0) {
@@ -570,29 +577,22 @@ export interface ProjectProfileOfflineRoleProvider {
     readonly candidate: CandidateRecord;
     readonly diffText: string;
     readonly verificationReport: V02BVerificationReport;
+    readonly testScope: TestScope | null;
     readonly profileEvidence: ProjectProfileVerificationEvidence;
     readonly hardChecks: readonly V02CHardCheckResult[];
-  }) =>
-    | Promise<{
-        readonly disposition: "approve" | "implementation_defect" | "insufficient_evidence";
-        readonly criteriaResults?: readonly {
-          readonly id: string;
-          readonly status: "pass" | "fail" | "insufficient_evidence";
-          readonly evidence: string;
-        }[];
-        readonly summary?: string;
-        readonly suggestedCommitMessage?: string;
-      }>
-    | {
-        readonly disposition: "approve" | "implementation_defect" | "insufficient_evidence";
-        readonly criteriaResults?: readonly {
-          readonly id: string;
-          readonly status: "pass" | "fail" | "insufficient_evidence";
-          readonly evidence: string;
-        }[];
-        readonly summary?: string;
-        readonly suggestedCommitMessage?: string;
-      };
+  }) => Promise<ProjectProfileReview> | ProjectProfileReview;
+}
+
+export interface ProjectProfileReview {
+  readonly testScopeReview?: TestScopeReview;
+  readonly disposition: "approve" | "implementation_defect" | "insufficient_evidence";
+  readonly criteriaResults?: readonly {
+    readonly id: string;
+    readonly status: "pass" | "fail" | "insufficient_evidence";
+    readonly evidence: string;
+  }[];
+  readonly summary?: string;
+  readonly suggestedCommitMessage?: string;
 }
 
 export interface ProjectProfileRunInput {
@@ -1370,6 +1370,7 @@ export async function runProjectProfileVerification(
       PYTHONDONTWRITEBYTECODE: "1",
     };
 
+    let testDiscoveryError: string | null = null;
     let profileCommandsOk = commandSlots.some((slot) => params.project.commands[slot] !== null);
     let profileCommandError: string | null = profileCommandsOk ? null : "No project profile commands configured.";
     let profileFailureCode: FailureCode | null = null;
@@ -1424,11 +1425,18 @@ export async function runProjectProfileVerification(
       if (execRes.stderr.trim().length > 0) stderrLines.push(`[profile:${slot}] ${execRes.stderr.trimEnd()}`);
 
       const integrityCheck = await verifyWorkspaceUntouched(slot);
-      const stepPassed = cmdPassed && integrityCheck.ok;
+      const testResults = slot === "test" ? readProjectTestResults(parsed.parsed, execRes) : null;
+      if (slot === "test" && cmdPassed && !hasPassingProjectTests(testResults, parsed.parsed.args)) {
+        testDiscoveryError = testResults === null
+          ? "Project test results are missing, truncated or unsupported."
+          : "Project test run did not establish a passing suite (discovered=" + testResults.discovered +
+            ", passed=" + testResults.passed + ", skipped=" + testResults.skipped + ").";
+      }
+      const stepPassed = cmdPassed && integrityCheck.ok && testDiscoveryError === null;
       const stepError = !integrityCheck.ok
         ? `Command mutated candidate workspace (${integrityCheck.reasons.join(", ")})`
         : cmdPassed
-          ? null
+          ? testDiscoveryError
           : execRes.summary.timedOut
             ? `Command timed out after ${commandTimeoutMs}ms`
             : `Command exited with code ${String(execRes.summary.exitCode)}`;
@@ -1438,6 +1446,7 @@ export async function runProjectProfileVerification(
         command: rawCmd,
         executable: parsed.parsed.executable,
         args: parsed.parsed.args,
+        ...(slot === "test" ? { testResults } : {}),
         passed: stepPassed,
         postCommandMutation: !integrityCheck.ok,
         exitConfirmed: execRes.summary.exitConfirmed,
@@ -1551,6 +1560,12 @@ export async function runProjectProfileVerification(
 
     const cleanReplayVerified = !postCommandMutationDetected;
     const allCasesPassed = cases.length === plan.expectedCases.length && cases.every((item) => item.passed);
+    // Still run sealed independent cases on a clean, normally exited workspace.
+    if (testDiscoveryError !== null) {
+      profileCommandsOk = false;
+      profileCommandError = testDiscoveryError;
+      profileFailureCode = "programmatic_verification_failed";
+    }
     const overallPassed =
       profileCommandsOk &&
       casesError === null &&

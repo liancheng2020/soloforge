@@ -1301,6 +1301,7 @@ function validateRegisteredEvidenceUncached(
         return emptyFailure("independence_facts_invalid", independenceCheck.reason, disk, supersededByRequirementUpgrade);
       }
       const checked = validateV02BReviewReportContent(parsed, {
+        projectTestCommand: parseProjectProfileBinding(task.configSnapshot)?.commands.test,
         sourceMode: task.configSnapshot["sourceMode"],
         taskId: task.taskId,
         candidate,

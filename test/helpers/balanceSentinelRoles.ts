@@ -503,7 +503,9 @@ export function buildBalanceSentinelRoleProvider(options?: {
         await writeFile(path.join(workspaceDir, "README.md"), "# Tampered forbidden path\n", "utf8");
       }
     },
-    review: ({ verificationReport, profileEvidence }) => ({
+    review: ({ verificationReport, profileEvidence, testScope }) => ({
+      ...(testScope ? { testScopeReview: { ...testScope, verdict: "coverage_preserved" as const,
+        evidence: "新增查询失败及重启恢复验证脚本，原有独立验证与基线检查保留。" } } : {}),
       disposition: verificationReport.passed && profileEvidence.passed ? "approve" : "implementation_defect",
       suggestedCommitMessage: "test: 补齐查询失败和重启恢复回归",
     }),

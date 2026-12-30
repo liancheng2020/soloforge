@@ -49,6 +49,7 @@ async function createV05DWorkspace(options?: {
   readonly projectName?: string;
   readonly remoteUrlOverride?: string;
   readonly skipTestCommand?: boolean;
+  readonly testChanges?: boolean;
 }): Promise<V05DWorkspace> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), "sf-v05d-"));
   const bareRemoteDir = path.join(rootDir, "remote.git");
@@ -112,7 +113,7 @@ async function createV05DWorkspace(options?: {
     const project = await projectService.create({
       path: userRepoDir,
       name: options?.projectName ?? "V05D 受控交付演练项目",
-      allowedPaths: ["src/"],
+      allowedPaths: options?.testChanges ? ["src/", "test/"] : ["src/"],
       commands: {
         typecheck: null,
         test: options?.skipTestCommand ? null : "node --test test/greeting.test.mjs",
@@ -909,6 +910,61 @@ describe("V05-D Workbench Supervised Delivery Closed Loop Integration", () => {
       assert.equal(denied.execution.realDeliveryAuthorized, false);
       assert.ok(denied.checks.blockers.some(b => b.includes("fake_cli_local_bare_policy_required")));
     } finally { await remoteServer.close(); }
+  });
+
+  it("V10-A rejects empty or skipped project tests and unreviewed scope changes after restart", async t => {
+    const ws = await createV05DWorkspace({ testChanges: true });
+    t.after(() => ws.cleanup());
+    const base = createGreetingRoleProvider();
+    const bodies = {
+      empty: "// no tests",
+      skipped: "import {test} from 'node:test'; test.skip('greets non-empty name', () => {});",
+      weakened: "import {test} from 'node:test'; test('greets non-empty name', () => {});",
+    };
+    let body = bodies.empty;
+    const roleProvider: ProjectProfileOfflineRoleProvider = {
+      ...base,
+      develop: async ctx => {
+        await base.develop(ctx);
+        await writeFile(path.join(ctx.workspaceDir, "test/greeting.test.mjs"), body);
+      },
+    };
+    const start = () => startWorkbenchServer({
+      port: 0, quiet: true, dbPath: ws.dbPath, evidenceBaseDir: ws.evidenceBaseDir, webDistDir: WEB_DIST_DIR,
+      delivery: { mode: "local_bare_test_remote", allowedBareRemoteRoot: ws.rootDir },
+      supervisedDelivery: { enabled: true, allowedProjectIds: [ws.projectId], scriptProjectIds: [ws.projectId],
+        execution: { kind: "fake_cli", roleProvider } },
+    });
+    let server = await start();
+    const ids = new Map<string, string>();
+    try {
+      const cookie = await bootstrapSession(server.url);
+      for (const [key, source] of Object.entries(bodies)) {
+        body = source;
+        const { task } = await previewAndCreateTask(server.url, cookie, {
+          projectId: ws.projectId, title: "测试范围", requirement: "修复空白输入并保留已有断言",
+          executionMode: "supervised_delivery", idempotencyKey: "test-scope-" + key,
+        });
+        await waitForTaskStatus(server.url, cookie, task.taskId, ["ready_for_delivery", "blocked", "failed", "needs_inspection"]);
+        ids.set(key, task.taskId);
+      }
+    } finally { await server.close(); }
+    server = await start();
+    try {
+      const cookie = await bootstrapSession(server.url);
+      const allowed: string[] = [];
+      for (const [key, id] of ids) {
+        const task = await waitForTaskStatus(server.url, cookie, id, ["ready_for_delivery", "blocked", "failed", "needs_inspection"]);
+        const res = await apiJson(server.url, "/api/tasks/" + id + "/delivery/preview", {
+          method: "POST", cookie, body: { targetBranch: "soloforge/v05d-greeting-loop", commitMessage: "feat(v05d): 为问候函数补齐空白输入回退逻辑" },
+        });
+        assert.equal(res.status, 200);
+        const preview = res.json["delivery"] as DeliveryPreviewView;
+        if (task.status === "ready_for_delivery" || task.result.realDeliveryAuthorized || preview.canDeliver) allowed.push(key);
+      }
+      assert.deepEqual(allowed, []);
+      assert.equal(listBareRemoteBranches(ws.bareRemoteDir).size, 1);
+    } finally { await server.close(); }
   });
 
   it("T10: revocation after design stops dispatch, verdict-only approval never authorizes delivery", async t => {

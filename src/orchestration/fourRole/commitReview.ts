@@ -1,3 +1,4 @@
+import { parseProjectProfileBinding } from "../../verification/projectProfileVerifier.js";
 import { MOCK_TELEMETRY, type V02CWorkflowAction, type V02CReviewCommitInput } from "./attemptContracts.js";
 import { canTransitionCandidate } from "../../storage/stateTypes.js";
 import {
@@ -146,6 +147,7 @@ export function commitReviewInTx(flow: CommitContext, input: V02CReviewCommitInp
   if (!parsedReview.ok) throw new Error(`Completion rejected: ${parsedReview.reason}`);
   const claimedDelivery = disposition === "approve";
   const reviewCheck = validateV02BReviewReportContent(parsedReview.record, {
+    projectTestCommand: parseProjectProfileBinding(task.configSnapshot)?.commands.test,
     sourceMode: task.configSnapshot["sourceMode"],
     taskId: task.taskId,
     candidate: storedCandidate,

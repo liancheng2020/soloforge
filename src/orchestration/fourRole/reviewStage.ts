@@ -1,3 +1,4 @@
+import { changedTestScope, readTestScopeReview } from "../../verification/testScope.js";
 import { computeBufferSha256, makeId } from "../taskPrimitives.js";
 import { parseReview, participantHistory, RoleFailure } from "../../roles/executor.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -10,7 +11,7 @@ import type { V02BVerificationReport } from "../../verification/planVerifier.js"
 import { buildV02CAmbiguityOptions, sortEvidenceByExecutionOrder } from "./policies.js";
 import type { V02CRunResult } from "./types.js";
 import { isRecord } from "../../types.js";
-import { validateProfileVerificationEvidenceContent } from "../../verification/projectProfileVerifier.js";
+import { validateProfileVerificationEvidenceContent, type ProjectProfileReview } from "../../verification/projectProfileVerifier.js";
 import { isolatedScenario } from "../../scenarios/isolated.js";
 
 import { assertSupervisedAuthorization, type StageContext } from "./stageContext.js";
@@ -77,16 +78,10 @@ export async function reviewStage({
   const triggerSupplement = planRevision === 1 && (
     effectiveScenario === "supplement_defect" || effectiveScenario === "supplement_correct"
   );
-  let profileReviewOverride: {
-    readonly disposition: "approve" | "implementation_defect" | "insufficient_evidence";
-    readonly criteriaResults?: readonly {
-      readonly id: string;
-      readonly status: "pass" | "fail" | "insufficient_evidence";
-      readonly evidence: string;
-    }[];
-    readonly summary?: string;
-    readonly suggestedCommitMessage?: string;
-  } | null = null;
+  const testScope = projectProfileBinding === null ? null :
+    changedTestScope(candidate, planArtifacts.plan.verificationPlanVersion, projectProfileBinding.commands.test);
+  let profileReviewOverride: ProjectProfileReview | null = null;
+  let rawScopeReview: unknown;
   if (projectProfileBinding !== null) {
     const profileEv = store
       .listEvidences(activeTaskId)
@@ -144,6 +139,7 @@ export async function reviewStage({
         candidate,
         diffText: boundCandidateDiff,
         verificationReport: verReport,
+        testScope,
         profileEvidence: profileCheck.evidence,
         hardChecks: orchestrator.getHardChecksForCandidate(activeTaskId, candidate.candidateId),
       }));
@@ -158,6 +154,7 @@ export async function reviewStage({
         reviewTelemetry = fakeRec.telemetry;
       }
       profileReviewOverride = decision;
+      rawScopeReview = decision.testScopeReview;
     } else if (runtime !== undefined) {
       const reviewedProf = await runRole({
         requirement: req.rawRequirement,
@@ -166,6 +163,7 @@ export async function reviewStage({
         diff: boundCandidateDiff,
         candidateDigest: candidate.candidateDigest,
         cases: verReport.cases,
+        testScope,
         profileEvidence: profileCheck.evidence,
         hardChecks: orchestrator.getHardChecksForCandidate(activeTaskId, candidate.candidateId),
         resolvedDecisions,
@@ -178,6 +176,7 @@ export async function reviewStage({
       }
       const rawCriteria = reviewedProf.data["criteria"];
       const rawSummary = reviewedProf.data["summary"];
+      rawScopeReview = reviewedProf.data["testScopeReview"];
       profileReviewOverride = {
         disposition: verdict,
         ...(typeof rawSummary === "string" && rawSummary.trim().length > 0 ? { summary: rawSummary.trim() } : {}),
@@ -212,6 +211,11 @@ export async function reviewStage({
         expected.size !== 0) {
       throw new RoleFailure("corrupted_output", "受控审查缺少完整、唯一且带证据的逐项判定。");
     }
+  }
+  const scopeReview = testScope && profileReviewOverride?.disposition === "approve"
+    ? readTestScopeReview(rawScopeReview, testScope) : null;
+  if (testScope && profileReviewOverride?.disposition === "approve" && !scopeReview) {
+    throw new RoleFailure("corrupted_output", "测试范围发生变化，审查缺少绑定当前候选、测试计划和文件的覆盖判定。");
   }
   const independence = evaluateCrossModelIndependence(devParticipant, revParticipant, effectiveIndependencePolicy);
   const isoReviewAudit = isolatedProjectConfig !== null
@@ -292,6 +296,7 @@ export async function reviewStage({
           (isolatedProjectConfig !== null ? isolatedScenario.suggestCommit(req.rawRequirement) : undefined))
       : undefined;
   const reviewReport: V02BReviewReport = {
+    ...(scopeReview && deliveryEligible ? { testScopeReview: scopeReview } : {}),
     schemaVersion: "v02b-review-report.1", ...source, role: "reviewer", reviewId, reviewerSessionId, developerSessionId: devReport.developerSessionId, testerSessionId: planArtifacts.plan.testerSessionId, taskId: activeTaskId, requirementVersion: node.requirementVersion, round: candidate.round, candidateId: candidate.candidateId, candidateDigest: candidate.candidateDigest, candidateDigestVersion: CURRENT_CANDIDATE_DIGEST_VERSION, nodeId: node.nodeId, attemptId: attempt.attemptId, diffSha256: candidate.diffSha256, snapshotSha256: candidate.snapshotSha256, developerRunId: candidate.sourceRunId, frozenDesignId: req.sourceDesignId, frozenRequirementSummary: req.frozenRequirementSummary, verificationPlanVersion: planArtifacts.plan.verificationPlanVersion, verificationReportPath: verEv.filePath, createdAt: new Date(clock.now()).toISOString(), status: reviewStatus, verdict: reviewVerdict, deliveryEligible, failureCode: reviewFailureCode, independence, criteriaResults, protectedPathsVerifiedUntouched: verReport.protectedPathsUntouched, summary: reviewSummary, ...(suggestedCommitMsg !== undefined ? { suggestedCommitMessage: suggestedCommitMsg } : {}), isolationProof: { freshSession: reviewerSessionId !== devReport.developerSessionId && reviewerSessionId !== planArtifacts.plan.testerSessionId, readOnly: true, modifiedBusinessCode: false, reliedOnlyOnVerifiedArtifacts: true },
   };
   const reviewJson = `${JSON.stringify(reviewReport, null, 2)}\n`;

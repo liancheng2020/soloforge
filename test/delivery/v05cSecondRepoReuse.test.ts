@@ -1,3 +1,4 @@
+import { isRecord } from "../../src/types.js";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -993,7 +994,10 @@ describe("V05-C second repository reuse, profile binding, integrity, and offline
         commands: pyProj.commands, expectedPassed: true,
       };
       assert.equal(validateProfileVerificationEvidenceContent(proof, expected).ok, true);
+      assert.ok(test.testResults && test.testResults.passed > 0);
       for (const profileCommands of [
+        [build, { ...test, testResults: { ...test.testResults, skipped: 100 } }],
+        [build, { ...test, testResults: { ...test.testResults, passed: 0 } }],
         [], [build], [test, build], [build, build], [build, { ...test, command: "node wrong.mjs" }],
         [build, { ...test, executable: "other" }], [build, { ...test, args: [] }],
         ...[{exitCode: 1}, {exitCode: null}, {timedOut: true}, {signal: "SIGTERM"}, {exitConfirmed: false},
@@ -1015,7 +1019,30 @@ describe("V05-C second repository reuse, profile binding, integrity, and offline
         const original = await hCommand.deliverer.preview(commandRun.taskId);
         assert.equal(original.canDeliver, true);
         const orch = new V02COrchestrator(hCommand.stateStore, commandRun.taskEvidenceDir);
-        for (const profileCommands of [[], [build, { ...test, exitCode: 1 }]]) {
+        const review = hCommand.stateStore.listEvidences(commandRun.taskId).find(e => e.evidenceType === "review_report");
+        assert.ok(review);
+        const reviewPath = path.join(commandRun.taskEvidenceDir, review.filePath);
+        const originalReview = await readFile(reviewPath, "utf8");
+        const data: unknown = JSON.parse(originalReview);
+        assert.ok(isRecord(data) && isRecord(data["testScopeReview"]));
+        const scopeReview = data["testScopeReview"];
+        assert.deepEqual(scopeReview["files"], ["tests/test_query_failure.py"]);
+        const replaceReview = async (bytes: string) => {
+          await writeFile(reviewPath, bytes);
+          hCommand.stateStore.runInTransactionWithConnection(conn => {
+            conn.prepare("UPDATE evidences SET content_sha256 = ? WHERE task_id = ? AND evidence_type = 'review_report'")
+              .run(sha256Text(bytes), commandRun.taskId);
+          });
+        };
+        for (const modified of [undefined, { ...scopeReview, verificationPlanVersion: "stale" },
+          { ...scopeReview, candidateDigest: "0".repeat(64) }]) {
+          await replaceReview(JSON.stringify({ ...data, testScopeReview: modified }));
+          assert.equal(orch.verifyCandidateAuthorization(commandRun.taskId, commandRun.candidateId).authorized, false);
+          assert.equal((await hCommand.deliverer.preview(commandRun.taskId)).canDeliver, false);
+        }
+        await replaceReview(originalReview);
+        assert.equal(orch.verifyCandidateAuthorization(commandRun.taskId, commandRun.candidateId).authorized, true);
+        for (const profileCommands of [[], [build, { ...test, exitCode: 1 }], [build, { ...test, testResults: undefined }]]) {
           const bytes = JSON.stringify({ ...proof, profileCommands });
           await writeFile(commandRun.profileEvidenceAbsPath, bytes);
           hCommand.stateStore.runInTransactionWithConnection((conn) => {

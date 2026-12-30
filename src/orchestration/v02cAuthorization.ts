@@ -434,6 +434,7 @@ export function authorizeCurrentCandidate(
   const independence = persistedIndependenceFacts(task, developerAttempt, reviewAttempt);
   if (!independence.ok) return deny("candidate_evidence_mismatch", independence.reason);
   const reviewCheck = validateV02BReviewReportContent(parsedReview.record, {
+    projectTestCommand: projectProfile?.commands.test,
     sourceMode: task.configSnapshot["sourceMode"],
     taskId,
     candidate,
