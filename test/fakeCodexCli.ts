@@ -210,6 +210,10 @@ if (argv.includes("--version")) {
   }
 } else {
   const mode = process.env["FAKE_CODEX_MODE"] ?? "approve";
+  if (mode === "subscription-limit-curly") {
+    process.stderr.write("You’ve hit your usage limit. Please try again at 6:02 AM.\n");
+    process.exit(1);
+  }
   if (mode === "subscription-limit") {
     process.stderr.write("You have hit your usage limit. Please try again at 1:01 AM.\n");
     process.exit(1);

@@ -272,8 +272,8 @@ async function main() {
     await page.locator("#task-title").fill("FeedRelay 投递记录增加只看结果不确定筛选");
     await page.locator("#task-requirement").fill(TARGET_REQUIREMENT);
     await page.locator("#task-constraints").fill("仅修改 web/** 与 test/**，不改动 server/**，不执行目标仓库脚本。");
-    await page.getByRole("button", { name: "检查项目、配置与预算" }).click();
-    await page.locator(".preview-panel").waitFor({ timeout: 20_000 });
+    const { previewIsolatedPractice } = await requireDistModule("dist/test/helpers/browser.js");
+    await previewIsolatedPractice(page);
     const previewText = await page.locator(".preview-panel").innerText();
     assert.match(previewText, /隔离项目演练/);
     assert.match(previewText, new RegExp(baselineSha.slice(0, 10)));

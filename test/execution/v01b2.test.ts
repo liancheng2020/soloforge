@@ -6,7 +6,8 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ClaudeCodeAdapter, parseClaudeCodeJsonOutput } from "../../src/adapters/claudeCodeAdapter.js";
 import {
-  applyExecutionProfileOverrides, createDefaultMockProfile, loadExecutionProfileFromFile,
+  applyExecutionProfileOverrides, createDefaultMockProfile, inspectCredentialReference, loadExecutionProfileFromFile,
+  resolveCredentialValueForIsolatedChild,
   validateExecutionProfile, type ExecutionProfile,
 } from "../../src/config/executionConfig.js";
 import { executeProcess } from "../../src/adapters/processExecutor.js";
@@ -83,6 +84,45 @@ function makeAuthTokenGatewayProfile(overrides?: {
 }
 
 describe("V01-B2 Real Execution Preparation, Gateway Auth & Disclosure", () => {
+  it("blocks malformed header credentials before dispatch and on direct execution without disclosing values", async () => {
+    const profile = makeAuthTokenGatewayProfile();
+    const key = "SOLOFORGE_TEST_GATEWAY_AUTH_TOKEN";
+    const marker = "offline-marker-123";
+    const pasted = `\x1b[200~${marker}\x1b[201~`;
+    for (const authType of ["auth_token_env", "api_key_env"] as const) {
+      const connection = { ...profile.connection, authType };
+      for (const value of [pasted, `${marker}\x7f`, `\t${marker}`, `${marker}\r\n`, `${marker}\x00`,
+        `${marker}\u200b`, `${marker} 中文`, `Bearer ${marker}`]) {
+        const env = { [key]: value };
+        const check = inspectCredentialReference(connection, env);
+        assert.equal(check.present, true);
+        assert.equal(check.valid, false);
+        assert.equal(JSON.stringify(check).includes(marker), false);
+        assert.equal(resolveCredentialValueForIsolatedChild(connection, env), null);
+      }
+      const valid = { [key]: "  Demo+token/abc==  " };
+      assert.equal(inspectCredentialReference(connection, valid).valid, true);
+      assert.equal(resolveCredentialValueForIsolatedChild(connection, valid), "Demo+token/abc==");
+    }
+    await withTempDir(async root => {
+      const envSource = { PATH: process.env["PATH"] ?? "", [key]: pasted,
+        SOLOFORGE_TEST_GATEWAY_BASE_URL: "https://gateway.example.invalid" };
+      const internalHooks = { fakeCliInvocation: { executable: process.execPath, prefixArgs: [FAKE_CLAUDE_SCRIPT] } };
+      const pre = await runAdapterPreflight(profile, { envSource, internalHooks, evidenceBaseDir: root });
+      assert.equal(pre.status, "config_missing");
+      assert.ok(pre.issues.some(i => i.code === "invalid_credential_env"));
+      assert.equal(JSON.stringify(pre).includes(marker), false);
+      const result = await new ClaudeCodeAdapter().execute({
+        runId: "invalid-header", workspaceDir: root, isolatedConfigDir: root, taskPrompt: "Check fixture",
+        allowedPaths: ["src/tags.mjs"], profile, explicitRealExecutionAuthorized: true, envSource, internalHooks,
+      });
+      assert.equal(result.outcome, "failed");
+      assert.equal(result.usage.cliLaunchCount, 0);
+      assert.equal(result.processResult.summary.pid, null);
+      assert.equal(JSON.stringify(result).includes(marker), false);
+    });
+  });
+
   it("validates connection.baseUrlEnvVar and blocks missing or invalid gateway endpoint env values without leaking URLs", async () => {
     const baseProfile = makeAuthTokenGatewayProfile();
     assert.equal(validateExecutionProfile(baseProfile).valid, true);

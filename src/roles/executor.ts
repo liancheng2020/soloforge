@@ -218,7 +218,7 @@ export async function prepareRoles(options: ExternalOptions, independencePolicy:
           : role === "designer"
             ? 'Freeze the project requirement scope and return {"summary":"...", "criteria":[{"id":"AC-1","title":"...","description":"...","verificationMethod":"..."}]}.'
             : role === "tester"
-              ? 'Design independent verification cases covering every frozen criterion. Provide a Node.js ES module that reads the candidate from process.env.SOLOFORGE_CLEAN_REPO_DIR and prints only JSON {"cases":[{"caseId":"...","criterionId":"...","name":"...","passed":true,"minimalRepro":"...","expected":"...","actual":"...","message":null}]} with measured values and matching case IDs. Return {"casesScriptSource":"...","expectedCases":[{"caseId":"...","criterionId":"...","title":"...","expectedBehavior":"..."}]}.'
+              ? 'Design independent verification cases covering every frozen criterion. Provide a Node.js ES module that reads the candidate from process.env.SOLOFORGE_CLEAN_REPO_DIR and prints only JSON {"cases":[{"caseId":"...","criterionId":"...","name":"...","passed":true,"minimalRepro":"...","expected":"...","actual":"...","message":null}]} with measured values. Use strings for expected and actual (JSON.stringify structured values), a boolean for passed, and null or a string for message. Match every caseId and criterionId in expectedCases exactly once. Exit 0 only when all cases pass, otherwise exit nonzero. Return {"casesScriptSource":"...","expectedCases":[{"caseId":"...","criterionId":"...","title":"...","expectedBehavior":"..."}]}.'
               : 'Independently review the diff, programmatic verification report, and profile verification evidence. Include every frozen criterion exactly once with concrete evidence. Return {"verdict":"approve|implementation_defect|insufficient_evidence","summary":"...","criteria":[{"id":"AC-1","status":"pass|fail|insufficient_evidence","evidence":"..."}]}.'
         : instructions[role];
       const taskPrompt = [
@@ -268,9 +268,13 @@ export async function prepareRoles(options: ExternalOptions, independencePolicy:
         // Codex can report subscription exhaustion as plain stderr without an HTTP status.
         const subscriptionLimit = profile.tool.kind === "codex_cli" && output.outcome === "failed" &&
           participant.billingMode === "subscription_quota" &&
-          /\byou(?:'ve| have)? hit your usage limit\b|\busage_limit_reached\b/i.test(reason);
-        const code = output.outcome === "timed_out" ? "stage_timeout"
-          : status === 401 ? "authentication_failed" : subscriptionLimit ? "subscription_limit"
+          /\byou(?:['’]ve| have)? hit your usage limit\b|\busage_limit_reached\b/i.test(reason);
+        // A CLI retry loop can outlive the stage after an explicit 401. Preserve
+        // the timeout in the adapter diagnostics and report the actionable cause.
+        const timeout = output.outcome === "timed_out";
+        const authFailed = status === 401 && (!timeout || output.diagnostics?.hasModelResponseEvent === false);
+        const code = authFailed ? "authentication_failed" : timeout ? "stage_timeout"
+          : subscriptionLimit ? "subscription_limit"
           : status === 429 ? "rate_limited"
           : output.outcome === "completed" ? "permission_denied" : output.outcome;
         const confirmedNotStarted = proc.exitConfirmed && output.usage.cliLaunchCount === 0;

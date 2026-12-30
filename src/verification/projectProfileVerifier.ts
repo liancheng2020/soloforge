@@ -16,7 +16,7 @@ import {
   type RunStatus,
 } from "../types.js";
 import {
-  deriveV02BMinimalFailureHandoff,
+  deriveV02BMinimalFailureHandoff, parseVerificationCaseResult,
   validateV02BCasesAgainstPlan,
   validateV02BSealedTestPlanContent,
 } from "../orchestration/sealedPlan/contracts.js";
@@ -778,7 +778,27 @@ async function computeCandidateTreeShaInCleanRepo(
   return treeSha;
 }
 
-function parseIndependentCasesOutput(stdout: string): {
+// Only script stdout accepts structured measurements. Sealed reports retain the
+// original string contract, so later evidence checks never coerce stored data.
+function validMeasurementTree(value: unknown, depth = 0): boolean {
+  if (depth > 32) return false;
+  if (Array.isArray(value)) return value.every(item => validMeasurementTree(item, depth + 1));
+  if (isRecord(value)) {
+    return Object.entries(value).every(([key, item]) =>
+      key !== "__proto__" && validMeasurementTree(item, depth + 1));
+  }
+  return value === null || typeof value === "string" || typeof value === "boolean" || Number.isFinite(value);
+}
+
+function measurementText(value: unknown): string | null {
+  if (typeof value === "string") return redactText(value);
+  if ((!isRecord(value) && !Array.isArray(value)) || !Object.keys(value).length || !validMeasurementTree(value)) {
+    return null;
+  }
+  return JSON.stringify(redactUnknown(value));
+}
+
+export function parseIndependentCasesOutput(stdout: string): {
   readonly ok: boolean;
   readonly cases: readonly V02BVerificationCaseResult[];
   readonly telemetry: Readonly<Record<string, unknown>> | null;
@@ -803,37 +823,22 @@ function parseIndependentCasesOutput(stdout: string): {
     if (!isRecord(raw)) {
       return { ok: false, cases: [], telemetry: null, error: "Independent verification case entry must be an object." };
     }
-    const caseId = raw["caseId"];
-    const criterionId = raw["criterionId"];
-    const name = raw["name"];
-    const passed = raw["passed"];
-    const minimalRepro = raw["minimalRepro"];
-    const expected = raw["expected"];
-    const actual = raw["actual"];
-    const message = raw["message"];
-    if (
-      typeof caseId !== "string" ||
-      caseId.trim().length === 0 ||
-      typeof criterionId !== "string" ||
-      criterionId.trim().length === 0 ||
-      typeof name !== "string" ||
-      typeof passed !== "boolean" ||
-      typeof minimalRepro !== "string" ||
-      typeof expected !== "string" ||
-      typeof actual !== "string" ||
-      (message !== null && typeof message !== "string")
-    ) {
+    const expected = measurementText(raw["expected"]);
+    const actual = measurementText(raw["actual"]);
+    if (expected === null || actual === null) {
+      const field = expected === null ? "expected" : "actual";
+      return { ok: false, cases: [], telemetry: null,
+        error: `Independent verification case ${cases.length + 1}: ${field} must be a string or non-empty JSON object/array within the nesting limit.` };
+    }
+    const item = parseVerificationCaseResult({ ...raw, expected, actual });
+    if (!item) {
       return { ok: false, cases: [], telemetry: null, error: "Independent verification case entry has malformed fields." };
     }
     cases.push({
-      caseId,
-      criterionId,
-      name,
-      passed,
-      minimalRepro: redactText(minimalRepro),
-      expected: redactText(expected),
-      actual: redactText(actual),
-      message: message === null ? null : redactText(message),
+      ...item,
+      name: redactText(item.name),
+      minimalRepro: redactText(item.minimalRepro),
+      message: item.message === null ? null : redactText(item.message),
     });
   }
   const rawTelemetry = parsed["telemetry"];
@@ -1489,7 +1494,14 @@ export async function runProjectProfileVerification(
       casesExitCode = casesRes.summary.exitCode;
       casesSignal = casesRes.summary.signal;
       stdoutLines.push("[independent-cases] executed");
-      if (casesRes.stdout.trim().length > 0) stdoutLines.push(casesRes.stdout.trimEnd());
+      // Preserve diagnostic output on rejection too. Redact JSON before mixing it with command logs.
+      if (casesRes.stdout.trim()) {
+        try {
+          stdoutLines.push(redactText(casesRes.stdout.trimEnd()));
+        } catch {
+          stdoutLines.push("[independent-cases] output omitted because redaction failed");
+        }
+      }
       if (casesRes.stderr.trim().length > 0) stderrLines.push(`[independent-cases] ${casesRes.stderr.trimEnd()}`);
 
       const postCasesIntegrity = await verifyWorkspaceUntouched("independent_cases");
@@ -1506,6 +1518,9 @@ export async function runProjectProfileVerification(
       } else if (casesRes.summary.cancelled) {
         casesFailureCode = "cancelled";
         casesError = "Independent cases script was cancelled.";
+      } else if (casesRes.summary.outputTruncated) {
+        casesFailureCode = "programmatic_verification_failed";
+        casesError = "Independent cases script output was truncated.";
       } else {
         const parsedCases = parseIndependentCasesOutput(casesRes.stdout);
         if (!parsedCases.ok) {

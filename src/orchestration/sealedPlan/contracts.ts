@@ -269,7 +269,7 @@ export function validateV02BSealedTestPlanContent(
   return { ok: true, plan };
 }
 
-function parseVerificationCaseResult(value: unknown): V02BVerificationCaseResult | null {
+export function parseVerificationCaseResult(value: unknown): V02BVerificationCaseResult | null {
   if (!isRecord(value)) return null;
   const caseId = value["caseId"];
   const criterionId = value["criterionId"];
@@ -295,7 +295,7 @@ function parseVerificationCaseResult(value: unknown): V02BVerificationCaseResult
 }
 
 export function validateV02BCasesAgainstPlan(
-  plan: V02BSealedTestPlan,
+  plan: Pick<V02BSealedTestPlan, "expectedCases">,
   execution: {
     readonly totalTests: number;
     readonly passedTests: number;

@@ -1430,7 +1430,8 @@ export class V02COrchestrator {
       exitConfirmed: input.exitConfirmed,
       artifactSealed: input.artifactSealed,
       failureCode: input.failureCode ?? null,
-      errorSummary: input.errorSummary ?? input.resultSummary ?? null,
+      errorSummary: input.errorSummary ??
+        (input.outcome === "completed" && input.failureCode == null ? null : input.resultSummary ?? null),
       finishedAt: nowIso,
       ...(resolvedCliVersion !== undefined ? { cliVersion: resolvedCliVersion } : {}),
       ...(resolvedRequestedModel !== undefined ? { requestedModel: resolvedRequestedModel } : {}),

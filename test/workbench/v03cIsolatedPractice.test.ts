@@ -9,6 +9,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { previewIsolatedPractice } from "../helpers/browser.js";
 import { verifyGeneratedCompanion } from "../v03cCompanion.js";
 import { applyConstraintsToPathPolicy } from "../../src/workspace/pathPolicy.js";
 import { resolveEvidencePath } from "../../src/security/redaction.js";
@@ -1602,13 +1603,26 @@ onMounted(() => {
 
         await page.setViewportSize({ width: 1440, height: 980 });
         await page.getByRole("button", { name: "＋ 新建离线任务" }).click();
+        await assert.rejects(previewIsolatedPractice(page), /仅允许在隔离项目演练中/);
         await page.locator("#task-execution-mode").selectOption(V03C_EXECUTION_MODE);
         await page.locator("#task-title").fill("FeedRelay 投递记录只看结果不确定筛选");
         await page.locator("#task-requirement").fill(FEEDRELAY_REQUIREMENT);
-        await page.locator("#budget-accept-count-time").check();
+        const budget = page.locator("#budget-accept-count-time");
+        assert.equal(await budget.isChecked(), false);
         await page.getByRole("button", { name: "检查项目、配置与预算" }).click();
-        await page.locator(".preview-panel").waitFor({ timeout: 15_000 });
-        await page.locator(".confirm-check input[type='checkbox']").check();
+        await page.locator(".preview-panel .blockers").waitFor({ timeout: 15_000 });
+        assert.match(await page.locator(".preview-panel .blockers").innerText(), /count_and_time_acceptance_required/);
+        const confirm = page.locator(".confirm-check input[type='checkbox']");
+        assert.equal(await confirm.isDisabled(), true);
+        await page.locator("#task-constraints").fill("仅允许修改 web/**。仅允许修改 test/**。");
+        await assert.rejects(previewIsolatedPractice(page), { message: "隔离演练预览被阻断（isolated_constraints_invalid）。" });
+        assert.equal(await confirm.isDisabled(), true);
+        await page.locator("#task-constraints").fill("");
+        await budget.uncheck();
+        await previewIsolatedPractice(page);
+        assert.equal(await budget.isChecked(), true);
+        assert.equal(await confirm.isChecked(), false);
+        await confirm.check();
         await page.getByRole("button", { name: "确认并启动隔离项目演练" }).click();
 
         await page.locator('[data-testid="pending-decision-card"]').waitFor({ timeout: 30_000 });

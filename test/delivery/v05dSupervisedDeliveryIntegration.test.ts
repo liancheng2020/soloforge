@@ -219,7 +219,7 @@ function createGreetingRoleProvider() {
         "const r2b = mod.greet('   ');",
         "const cases = [",
         "  { caseId: 'CASE-AC1', criterionId: 'AC-1', name: '非空名称保持问候输出', passed: r1 === 'Hello, SoloForge', minimalRepro: 'greet(\"SoloForge\")', expected: 'Hello, SoloForge', actual: String(r1), message: null },",
-        "  { caseId: 'CASE-AC2', criterionId: 'AC-2', name: '空白输入安全回退 world', passed: r2a === 'Hello, world' && r2b === 'Hello, world', minimalRepro: 'greet(\"   \")', expected: 'Hello, world', actual: `${r2a} / ${r2b}`, message: null },",
+        "  { caseId: 'CASE-AC2', criterionId: 'AC-2', name: '空白输入安全回退 world', passed: r2a === 'Hello, world' && r2b === 'Hello, world', minimalRepro: 'greet(\"   \")', expected: { fallback: 'Hello, world' }, actual: { empty: r2a, whitespace: r2b }, message: null },",
         "];",
         "process.stdout.write(JSON.stringify({ cases }) + '\\n');",
         "process.exit(cases.every((c) => c.passed) ? 0 : 1);",

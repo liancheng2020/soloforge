@@ -96,6 +96,10 @@ export function buildReviewTimeline(
       .sort((a, b) => a.attemptNo - b.attemptNo || a.startedAt.localeCompare(b.startedAt))
       .map((att) => {
         const prov = provenanceForAttempt(att);
+        // Older four-role runs copied the node result into the attempt error.
+        // A completed review may still carry a failure code and require action.
+        const duplicateSuccess = att.status === "completed" && att.failureCode === null &&
+          att.errorSummary === node.resultSummary;
         const ledgerMs = usageMsByAttemptId.get(att.attemptId);
         const ledgerEntry = usageEntryByAttemptId.get(att.attemptId);
         const computedMs = att.finishedAt !== null
@@ -128,7 +132,7 @@ export function buildReviewTimeline(
           exitConfirmed: att.exitConfirmed,
           artifactSealed: att.artifactSealed,
           failureCode: att.failureCode,
-          errorSummary: att.errorSummary !== null ? redactText(att.errorSummary) : null,
+          errorSummary: att.errorSummary !== null && !duplicateSuccess ? redactText(att.errorSummary) : null,
           evidenceIds: evidenceIdsByAttemptId.get(att.attemptId) ?? [],
         };
       });

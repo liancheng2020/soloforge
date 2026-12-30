@@ -325,14 +325,21 @@ it("external: reject missing authorization or changed connections before startin
 });
 
 for (const [mode, code] of [
+  ["stream_api_retry_timeout", "authentication_failed"],
   ["stream_false_success_401", "authentication_failed"], ["v02-429", "rate_limited"],
   ["v02-drift", "model_mismatch"], ["v02-forbidden", "hard_check_violation"], ["v02-overwrite", "hard_check_violation"], ["hang_with_child", "stage_timeout"],
 ] as const) {
   it("external: " + mode + " never triggers business rework", async t => {
     const options = await fixture(t, mode);
     if (mode === "hang_with_child") options.external.profiles.developer.policy.timeoutMs = 500;
+    if (mode === "stream_api_retry_timeout") options.external.profiles.developer.policy.timeoutMs = 800;
     const { report } = await runV02CFourRoleTask(options);
     assert.equal(report?.failureCode, code, report?.orchestratorDecision);
+    if (mode === "stream_api_retry_timeout") {
+      assert.match(report.orchestratorDecision, /timeout.*status=401/);
+      assert.equal(report.usage.roleStartsByRole.developer, 1);
+      assert.equal(report.usage.safeRetryAttempts, 0);
+    }
     assert.equal(report.deliveryEligible, false);
     assert.equal(report.usage.developerReworkRounds, 0);
     assert.equal(report.usage.programmaticVerifications, 0);
@@ -340,6 +347,17 @@ for (const [mode, code] of [
     assert.ok(!JSON.stringify(report).includes("synthetic-only-token"));
   });
 }
+
+it("external: an exhausted stage keeps its time limit and reports the preceding 401", async t => {
+  const options = await fixture(t, "stream_api_retry_timeout");
+  const { report } = await runV02CFourRoleTask({ ...options, limits: { maxStageMs: 2000 } });
+  assert.equal(report?.failureCode, "stage_timeout", report?.orchestratorDecision);
+  assert.match(report.orchestratorDecision, /HTTP 401/);
+  assert.equal(report.deliveryEligible, false);
+  assert.equal(report.usage.roleStartsByRole.developer, 1);
+  assert.equal(report.usage.roleStartsByRole.reviewer, 0);
+  assert.equal(report.usage.safeRetryAttempts, 0);
+});
 
 it("external: restart to supplement tests without replacing candidate or original scenarios", async t => {
   const options = await fixture(t);
@@ -426,16 +444,21 @@ it("external: strict policy cannot be satisfied by fake processes", async t => {
   assert.equal(report?.independence?.autoDowngraded, false);
 });
 
-it("external: subscription exhaustion stops at Designer without retry or delivery", async t => {
-  const options = await fixture(t);
-  Object.assign(options.external.testHooks.designer.fakeCliInvocation.extraEnv, { FAKE_CODEX_MODE: "subscription-limit" });
-  const { report } = await runV02CFourRoleTask(options);
-  assert.equal(report?.failureCode, "subscription_limit", report?.orchestratorDecision);
-  assert.match(report.orchestratorDecision, /1:01 AM/);
-  assert.equal(report.deliveryEligible, false);
-  assert.equal(report.usage.roleStarts, 1);
-  assert.equal(report.usage.developerReworkRounds, 0);
-});
+for (const [mode, reset] of [
+  ["subscription-limit", /1:01 AM/],
+  ["subscription-limit-curly", /6:02 AM/],
+] as const) {
+  it("external: " + mode + " stops at Designer without retry or delivery", async t => {
+    const options = await fixture(t);
+    Object.assign(options.external.testHooks.designer.fakeCliInvocation.extraEnv, { FAKE_CODEX_MODE: mode });
+    const { report } = await runV02CFourRoleTask(options);
+    assert.equal(report?.failureCode, "subscription_limit", report?.orchestratorDecision);
+    assert.match(report.orchestratorDecision, reset);
+    assert.equal(report.deliveryEligible, false);
+    assert.equal(report.usage.roleStarts, 1);
+    assert.equal(report.usage.developerReworkRounds, 0);
+  });
+}
 
 it("external: metered Codex providers do not inherit subscription reset guidance", async t => {
   const options = await fixture(t);

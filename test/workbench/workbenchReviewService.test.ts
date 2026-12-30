@@ -375,6 +375,30 @@ describe("V03-B2 WorkbenchReviewService", () => {
     });
   });
 
+  it("keeps successful summaries out of errors and reads legacy duplicates without rewriting history", async () => {
+    await withReviewFixture(async ({ seedScenarioTask, stateStore, reviewService }) => {
+      const taskId = await seedScenarioTask({ key: "review-attempt-summary-0001", title: "时间线诊断", scenario: "normal" });
+      const attempts = stateStore.listAttempts(taskId);
+      const successes = attempts.filter(a => a.status === "completed" && a.failureCode === null);
+      assert.deepEqual([...new Set(successes.map(a => a.role))].sort(), ["designer", "developer", "reviewer", "tester", "verifier"]);
+      for (const attempt of successes) assert.equal(attempt.errorSummary, null, attempt.role);
+
+      const nodes = reviewService.getReview(taskId).timeline.nodes;
+      const failed = nodes.flatMap(n => n.attempts).find(a => a.status === "failed");
+      assert.ok(failed?.failureCode && failed.errorSummary);
+      const design = nodes.find(n => n.role === "designer");
+      const attemptId = design?.attempts[0]?.attemptId;
+      assert.ok(attemptId && design?.resultSummary);
+      const readAttempt = () => reviewService.getReview(taskId).timeline.nodes
+        .flatMap(n => n.attempts).find(a => a.attemptId === attemptId);
+      stateStore.updateAttempt({ attemptId, errorSummary: design.resultSummary });
+      assert.equal(readAttempt()?.errorSummary, null);
+      assert.equal(stateStore.getAttempt(attemptId)?.errorSummary, design.resultSummary);
+      stateStore.updateAttempt({ attemptId, errorSummary: "Distinct diagnostic" });
+      assert.equal(readAttempt()?.errorSummary, "Distinct diagnostic");
+    });
+  });
+
   it("AC03: isolates supplemental test plan revisions so old-plan evidence cannot masquerade as current", async () => {
     await withReviewFixture(async (fixture) => {
       // Pause right after supplemental test_plan (v2) before verify(v2)
@@ -474,6 +498,8 @@ describe("V03-B2 WorkbenchReviewService", () => {
       assert.equal(ambigReview.task.status, "waiting_decision");
       assert.equal(ambigReview.deliverySummary.fixtureDeliveryEligible, false);
       assert.ok(ambigReview.timeline.decisions.some((d) => d.status === "pending"));
+      const reviewer = ambigReview.timeline.nodes.find(n => n.role === "reviewer")?.attempts.at(-1);
+      assert.ok(reviewer?.failureCode && reviewer.errorSummary, "completed review with a non-approval must retain its diagnostic");
       const ambigCand = ambigReview.candidates.at(-1)!;
       assert.equal(ambigCand.threeWayGate.reviewerJudgment.status, "insufficient_evidence");
       assert.equal(ambigCand.criteriaEvidence.find((c) => c.id === "AC-3")?.status, "insufficient_evidence");

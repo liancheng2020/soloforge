@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Page } from "playwright";
 import { existsSync } from "node:fs";
 import { chromium, type Browser } from "playwright";
+import { V03C_ISOLATED_PROJECT_MODE } from "../../shared/contracts/task.js";
 
 function browserExecutable(): { readonly path: string | null; readonly reason: string } {
   const configured = process.env["SOLOFORGE_BROWSER_PATH"] ?? process.env["PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH"];
@@ -29,6 +30,23 @@ export async function launchBrowser(t: { skip(message: string): void }): Promise
   const executable = browserExecutable();
   if (executable.path === null) { t.skip(executable.reason); return null; }
   return chromium.launch({ executablePath: executable.path, headless: true, args: ["--no-sandbox"] });
+}
+
+// Only the offline rehearsal may accept this budget. Starting still needs a separate confirmation.
+export async function previewIsolatedPractice(page: Page): Promise<void> {
+  if (await page.locator("#task-execution-mode").inputValue() !== V03C_ISOLATED_PROJECT_MODE) {
+    throw new Error("仅允许在隔离项目演练中确认次数与时间限额。");
+  }
+  await page.locator("#budget-accept-count-time").check();
+  await page.getByRole("button", { name: "检查项目、配置与预算", exact: true }).click();
+  const preview = page.locator(".preview-panel");
+  await preview.waitFor({ timeout: 20_000 });
+  if (await preview.locator(".confirm-check input").isDisabled()) {
+    // Do not copy repository paths or arbitrary server messages to the CLI.
+    const blockers = await preview.locator(".blockers li").allTextContents();
+    const codes = blockers.map(text => /^([a-z][a-z0-9_]{1,80}):/.exec(text)?.[1] ?? "unknown");
+    throw new Error(`隔离演练预览被阻断（${codes.join(", ") || "unknown"}）。`);
+  }
 }
 
 export async function assertNoHorizontalOverflow(page: Page, label: string): Promise<void> {

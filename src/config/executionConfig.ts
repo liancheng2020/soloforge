@@ -1279,6 +1279,19 @@ export async function inspectSessionHomeReference(
   };
 }
 
+// Check the original bytes before trimming so pasted control characters cannot
+// become an HTTP header. Preserve existing padding with ordinary ASCII spaces.
+function credentialIssue(raw: string, envVarName: string): string | null {
+  const value = raw.trim();
+  if (/[^\x20-\x7e]/.test(raw) || value.includes(" ")) {
+    return `Credential environment variable "${envVarName}" contains invalid HTTP token characters. Re-enter the raw key without a prefix, spaces or terminal control sequences.`;
+  }
+  if (value.length < MIN_RUNTIME_CREDENTIAL_LENGTH) {
+    return `Required credential environment variable "${envVarName}" is too short (minimum ${String(MIN_RUNTIME_CREDENTIAL_LENGTH)} characters) to safely inject and redact.`;
+  }
+  return null;
+}
+
 export function inspectCredentialReference(
   connection: ConnectionConfig,
   envSource: NodeJS.ProcessEnv = process.env,
@@ -1297,9 +1310,7 @@ export function inspectCredentialReference(
     };
   }
   const raw = envSource[envVarName];
-  const trimmed = typeof raw === "string" ? raw.trim() : "";
-  const present = trimmed.length > 0;
-  if (!present) {
+  if (typeof raw !== "string" || !raw.trim()) {
     return {
       required: true,
       envVarName,
@@ -1308,24 +1319,11 @@ export function inspectCredentialReference(
       reason: `Required credential environment variable "${envVarName}" is not set or is empty.`,
     };
   }
-  if (trimmed.length < MIN_RUNTIME_CREDENTIAL_LENGTH) {
-    return {
-      required: true,
-      envVarName,
-      present: true,
-      valid: false,
-      reason: `Required credential environment variable "${envVarName}" is too short (minimum ${String(MIN_RUNTIME_CREDENTIAL_LENGTH)} characters) to safely inject and redact.`,
-    };
-  }
-  return { required: true, envVarName, present: true, valid: true, reason: null };
+  const reason = credentialIssue(raw, envVarName);
+  return { required: true, envVarName, present: true, valid: reason === null, reason };
 }
 
-/**
- * Internal helper that reads the configured credential ONLY for passing into the
- * isolated child process environment. Never log or serialize its return value.
- * Rejects credentials shorter than MIN_RUNTIME_CREDENTIAL_LENGTH so overly short
- * tokens cannot be injected without safe redaction.
- */
+/** Only for isolated child injection. Revalidate even after preflight. Never log this value. */
 export function resolveCredentialValueForIsolatedChild(
   connection: ConnectionConfig,
   envSource: NodeJS.ProcessEnv = process.env,
@@ -1338,14 +1336,10 @@ export function resolveCredentialValueForIsolatedChild(
     return null;
   }
   const raw = envSource[connection.credentialEnvVar];
-  if (typeof raw !== "string") {
+  if (typeof raw !== "string" || credentialIssue(raw, connection.credentialEnvVar) !== null) {
     return null;
   }
-  const trimmed = raw.trim();
-  if (trimmed.length < MIN_RUNTIME_CREDENTIAL_LENGTH) {
-    return null;
-  }
-  return trimmed;
+  return raw.trim();
 }
 
 export interface ExecutionProfileOverrides {

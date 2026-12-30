@@ -1653,7 +1653,10 @@ async function runV02CInternal(options: V02CRunOptions): Promise<V02CRunResult> 
         if (liveAttempt?.status === "running") {
           const confirmedNotStarted = node.role !== "verifier" && runtime !== undefined &&
             (processConfirmedNotStarted || (stageErr instanceof RoleFailure && stageErr.preLaunch));
-          const budget = await settleStage({ node, attempt, startedClockMs, availableMs, plannedMs: null, confirmedNotStarted });
+          const budget = await settleStage({
+            node, attempt, startedClockMs, availableMs, plannedMs: null, confirmedNotStarted,
+            authenticationFailed: stageErr instanceof RoleFailure && stageErr.code === "authentication_failed",
+          });
           if (budget.timedOut) return budget.result;
           orchestrator.abortAttempt({ taskId: activeTaskId, nodeId: node.nodeId, attemptId: attempt.attemptId, leaseToken: attempt.leaseToken, outcome: timedOut ? "timed_out" : "failed", confirmedNotStarted, failureCode: stageCode, errorSummary: safe.message, resultSummary: safe.message, exitConfirmed: true, artifactSealed: false, elapsedMs: Math.max(0, clock.now() - startedClockMs) });
         }

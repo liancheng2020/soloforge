@@ -22,6 +22,7 @@ interface StageWindow {
   readonly allowWallTimeout?: boolean;
   readonly boundaryCountsAsTimeout?: boolean;
   readonly confirmedNotStarted?: boolean;
+  readonly authenticationFailed?: boolean;
 }
 
 export function createStageBudget({
@@ -49,11 +50,14 @@ export function createStageBudget({
     const policy = orchestrator.getPolicy(activeTaskId);
     const code = params.availableMs === policy.maxStageMs ? "stage_timeout" : "task_time_limit";
     const unconfirmed = unconfirmedTimeout;
-    const reason = unconfirmed
+    const timeoutReason = unconfirmed
       ? `Simulated ${params.node.nodeType} timeout could not confirm child-process exit; writer lease stays blocked for inspection.`
       : code === "stage_timeout"
         ? `Node ${params.node.nodeKey} exceeded the single-stage execution limit of ${String(policy.maxStageMs)}ms and was terminated with confirmed exit.`
         : `Task cumulative execution limit of ${String(policy.maxTaskMs)}ms was exhausted while executing ${params.node.nodeKey}; stage was terminated with confirmed exit.`;
+    const reason = params.authenticationFailed && !unconfirmed
+      ? timeoutReason + " The role reported HTTP 401 before timeout."
+      : timeoutReason;
     orchestrator.abortAttempt({
       taskId: activeTaskId,
       nodeId: params.node.nodeId,

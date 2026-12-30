@@ -257,6 +257,13 @@ describe("V03-B1 task creation and tracking in real Chrome", () => {
         await result.getByText("离线 Mock 演练通过", { exact: true }).waitFor();
         assert.match(await result.locator("p").innerText(), /离线 Mock 固定样例/);
         assert.doesNotMatch(await result.innerText(), /隔离项目演练/);
+        const timeline = detail.getByTestId("review-timeline");
+        await timeline.locator(".attempt-row").first().waitFor();
+        const successful = timeline.locator(".attempt-row").filter({ hasText: "已完成" });
+        assert.ok(await successful.count() >= 5);
+        assert.equal(await successful.locator(".node-error").count(), 0);
+        const failed = timeline.locator(".attempt-row").filter({ hasText: "失败" });
+        assert.match(await failed.locator(".node-error").first().innerText(), /异常原因/);
       };
       await checkFixtureResult();
       await takeScreenshot(page, tmp, "02-task-detail-desktop.png");
